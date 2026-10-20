@@ -5,6 +5,11 @@ set root [file normalize [file dirname [info script]]/..]
 set jobs [expr {[info exists ::env(JOBS)] ? $::env(JOBS) : 8}]
 
 open_project $root/build/core.xpr
+# Block design module references do not notice changes to their sources
+set refs [get_ips -quiet -filter {IPDEF =~ "*:module_ref:*"}]
+if {[llength $refs]} {
+    update_module_reference $refs
+}
 reset_run synth_1
 # Also write a .bin, the format the Linux FPGA manager loads
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]

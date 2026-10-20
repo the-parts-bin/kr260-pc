@@ -38,7 +38,7 @@ enum {
 
 static volatile uint32_t *regs;
 static uint8_t *buf;
-static uint64_t buf_phys, buf_size;
+static uint64_t regs_size, buf_phys, buf_size;
 
 static uint32_t rd(uint32_t off) { return regs[off / 4]; }
 static void wr(uint32_t off, uint32_t v) { regs[off / 4] = v; }
@@ -84,6 +84,9 @@ static int open_shell(void)
 		return -1;
 	}
 
+	snprintf(path, sizeof(path), "/sys/class/uio/uio%d/maps/map0/size", found);
+	if (read_sysfs_u64(path, &regs_size))
+		return -1;
 	snprintf(path, sizeof(path), "/sys/class/uio/uio%d/maps/map1/addr", found);
 	if (read_sysfs_u64(path, &buf_phys))
 		return -1;
@@ -98,7 +101,7 @@ static int open_shell(void)
 		return -1;
 	}
 	long page = sysconf(_SC_PAGESIZE);
-	regs = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	regs = mmap(NULL, regs_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	buf = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, page);
 	close(fd);
 	if (regs == MAP_FAILED || buf == MAP_FAILED) {
@@ -257,9 +260,9 @@ int main(int argc, char **argv)
 	} else if (!strcmp(cmd, "dump") && argc == 3) {
 		return dump(argv[2]);
 	} else if (!strcmp(cmd, "peek") && argc == 3) {
-		printf("%#010x\n", rd(strtoul(argv[2], NULL, 0) & 0xffc));
+		printf("%#010x\n", rd(strtoul(argv[2], NULL, 0) & (regs_size - 4)));
 	} else if (!strcmp(cmd, "poke") && argc == 4) {
-		wr(strtoul(argv[2], NULL, 0) & 0xffc, strtoul(argv[3], NULL, 0));
+		wr(strtoul(argv[2], NULL, 0) & (regs_size - 4), strtoul(argv[3], NULL, 0));
 	} else {
 		usage();
 		return 2;

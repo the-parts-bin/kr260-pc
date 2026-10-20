@@ -2,7 +2,12 @@
 //   - registers (shell_regs) on M_AXI_HPM0_LPD at 0x8002_0000
 //   - virtual monitor: captures the machine's raster into DDR over
 //     S_AXI_HP1_FPD and scans it out, scaled, into the DP live video stream
-//   - a test card that stands in for the machine's video card
+//   - two byte channels between Linux and machine devices (keyboard, mouse)
+//   - a disk mailbox through which Linux serves sectors of image files to
+//     the machine's disk controllers
+//   - a test card that stands in for the machine's video card; with it off
+//     (CTRL bit 2), the raster comes from the machine (m_vid_*, in the
+//     video card's own clock domain)
 //
 // Verilog-2001 top level so it can be a block design module reference; the
 // logic is in the SystemVerilog modules below it.
@@ -12,7 +17,7 @@ module pc_shell (
     input  wire         resetn,
 
     // Registers
-    input  wire  [11:0] s_axi_awaddr,
+    input  wire  [12:0] s_axi_awaddr,
     input  wire   [2:0] s_axi_awprot,
     input  wire         s_axi_awvalid,
     output wire         s_axi_awready,
@@ -23,7 +28,7 @@ module pc_shell (
     output wire   [1:0] s_axi_bresp,
     output wire         s_axi_bvalid,
     input  wire         s_axi_bready,
-    input  wire  [11:0] s_axi_araddr,
+    input  wire  [12:0] s_axi_araddr,
     input  wire   [2:0] s_axi_arprot,
     input  wire         s_axi_arvalid,
     output wire         s_axi_arready,
@@ -62,6 +67,41 @@ module pc_shell (
     input  wire         m_axi_vid_rlast,
     input  wire         m_axi_vid_rvalid,
     output wire         m_axi_vid_rready,
+
+    // Raster from the machine's video card, in its clock domain
+    input  wire         m_vid_clk,
+    input  wire         m_vid_ce,
+    input  wire         m_vid_hs,
+    input  wire         m_vid_vs,
+    input  wire         m_vid_blank,
+    input  wire  [23:0] m_vid_rgb,
+
+    // Byte channels to the machine's devices, in the machine's clock domain
+    // (channel 0: keyboard, 1: mouse)
+    input  wire         m_clk,
+    output wire   [1:0] m_in_valid,
+    output wire  [15:0] m_in_data,      // {channel 1, channel 0}
+    input  wire   [1:0] m_in_ready,
+    input  wire   [1:0] m_out_valid,
+    input  wire  [15:0] m_out_data,
+    output wire   [1:0] m_out_ready,
+
+    // Disk mailbox, machine side (m_clk domain), see blk_mailbox
+    input  wire         m_blk_req,
+    input  wire         m_blk_write,
+    input  wire   [1:0] m_blk_dev,
+    input  wire   [3:0] m_blk_count,
+    input  wire  [31:0] m_blk_lba,
+    output wire         m_blk_done,
+    output wire         m_blk_err,
+    output wire         m_blk_idle,
+    input  wire  [11:0] m_blk_addr,
+    input  wire         m_blk_we,
+    input  wire   [7:0] m_blk_wdata,
+    output wire   [7:0] m_blk_rdata,
+
+    // Interrupt to the PS: a disk request is pending
+    output wire         irq,
 
     // Video: the output timing source (video_pattern) in, DP live video out
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 vid_clk CLK" *)
@@ -103,6 +143,21 @@ module pc_shell (
     wire [23:0] m_frame_period;
     wire [31:0] m_frames, m_overruns, out_frames, out_underruns;
 
+    wire        t_ce, t_hs, t_vs, t_blank;
+    wire [23:0] t_rgb;
+
+    wire  [1:0] chan_in_push, chan_out_pop, chan_out_valid;
+    wire  [7:0] chan_in_data;
+    wire [15:0] chan_in_free, chan_out_data;
+
+    wire        blk_pending, blk_write, blk_ack, blk_err, blk_we;
+    wire  [1:0] blk_dev;
+    wire  [3:0] blk_count;
+    wire [31:0] blk_lba, blk_wdata, blk_rdata;
+    wire  [9:0] blk_addr;
+    wire        x_ce, x_hs, x_vs, x_blank, x_overflow;
+    wire [23:0] x_rgb;
+
     shell_regs regs (
         .clk(clk), .rst(rst),
         .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
@@ -122,16 +177,70 @@ module pc_shell (
         .tc_v_sync_start(tc_v_sync_start), .tc_v_sync_end(tc_v_sync_end),
         .tc_hs_neg(tc_hs_neg), .tc_vs_neg(tc_vs_neg), .tc_border(tc_border),
         .sig_valid(pub_valid), .hs_pol(hs_pol), .vs_pol(vs_pol), .cap_buf(pub_buf),
+        .raster_overflow(x_overflow),
         .cap_w(pub_w), .cap_h(pub_h),
         .m_htotal(m_htotal), .m_hstart(m_hstart), .m_vtotal(m_vtotal), .m_vstart(m_vstart),
         .m_line_period(m_line_period), .m_frame_period(m_frame_period),
         .m_frames(m_frames), .m_overruns(m_overruns),
-        .out_frames(out_frames), .out_underruns(out_underruns)
+        .out_frames(out_frames), .out_underruns(out_underruns),
+        .chan_in_push(chan_in_push), .chan_in_data(chan_in_data), .chan_in_free(chan_in_free),
+        .chan_out_pop(chan_out_pop), .chan_out_valid(chan_out_valid), .chan_out_data(chan_out_data),
+        .blk_pending(blk_pending), .blk_write(blk_write), .blk_dev(blk_dev),
+        .blk_count(blk_count), .blk_lba(blk_lba), .blk_ack(blk_ack), .blk_err(blk_err),
+        .blk_addr(blk_addr), .blk_we(blk_we), .blk_wdata(blk_wdata), .blk_rdata(blk_rdata)
     );
 
-    // Raster source (only the test card for now)
-    wire        r_ce, r_hs, r_vs, r_blank;
-    wire [23:0] r_rgb;
+    // Byte channels; the machine side is held in reset with the shell
+    wire m_rst;
+    cdc_sync #(.W(1), .INIT(1'b1)) m_rst_sync (.clk(m_clk), .d(rst), .q(m_rst));
+
+    blk_mailbox blk (
+        .clk(clk), .rst(rst),
+        .pending(blk_pending), .req_write(blk_write), .req_dev(blk_dev),
+        .req_count(blk_count), .req_lba(blk_lba), .ack(blk_ack), .ack_err(blk_err),
+        .h_addr(blk_addr), .h_we(blk_we), .h_wdata(blk_wdata), .h_rdata(blk_rdata),
+        .m_clk(m_clk), .m_rst(m_rst),
+        .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
+        .m_count(m_blk_count), .m_lba(m_blk_lba),
+        .m_done(m_blk_done), .m_err(m_blk_err), .m_idle(m_blk_idle),
+        .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
+    );
+    assign irq = blk_pending;
+
+    genvar ch;
+    generate
+        for (ch = 0; ch < 2; ch = ch + 1) begin : chan
+            wire [4:0] free;
+            host_chan #(.DEPTH_LOG2(4)) hc (
+                .clk(clk), .rst(rst),
+                .in_push(chan_in_push[ch]), .in_data(chan_in_data), .in_free(free),
+                .out_pop(chan_out_pop[ch]), .out_valid(chan_out_valid[ch]),
+                .out_data(chan_out_data[8*ch +: 8]),
+                .m_clk(m_clk), .m_rst(m_rst),
+                .m_in_valid(m_in_valid[ch]), .m_in_data(m_in_data[8*ch +: 8]),
+                .m_in_ready(m_in_ready[ch]),
+                .m_out_valid(m_out_valid[ch]), .m_out_data(m_out_data[8*ch +: 8]),
+                .m_out_ready(m_out_ready[ch])
+            );
+            assign chan_in_free[8*ch +: 8] = {3'd0, free};
+        end
+    endgenerate
+
+    // Raster source: test card or machine
+
+    raster_cdc mcdc (
+        .src_clk(m_vid_clk), .src_ce(m_vid_ce), .src_hs(m_vid_hs), .src_vs(m_vid_vs),
+        .src_blank(m_vid_blank), .src_rgb(m_vid_rgb),
+        .clk(clk), .rst(rst || tc_en),
+        .ce(x_ce), .hs(x_hs), .vs(x_vs), .blank(x_blank), .rgb(x_rgb),
+        .overflow(x_overflow)
+    );
+
+    wire        r_ce    = tc_en ? t_ce    : x_ce;
+    wire        r_hs    = tc_en ? t_hs    : x_hs;
+    wire        r_vs    = tc_en ? t_vs    : x_vs;
+    wire        r_blank = tc_en ? t_blank : x_blank;
+    wire [23:0] r_rgb   = tc_en ? t_rgb   : x_rgb;
 
     testcard tc (
         .clk(clk), .rst(rst), .enable(tc_en),
@@ -143,7 +252,7 @@ module pc_shell (
         .v_blank_start(tc_v_blank_start), .v_blank_end(tc_v_blank_end),
         .v_sync_start(tc_v_sync_start), .v_sync_end(tc_v_sync_end),
         .hs_neg(tc_hs_neg), .vs_neg(tc_vs_neg), .border(tc_border),
-        .ce(r_ce), .hs(r_hs), .vs(r_vs), .blank(r_blank), .rgb(r_rgb)
+        .ce(t_ce), .hs(t_hs), .vs(t_vs), .blank(t_blank), .rgb(t_rgb)
     );
 
     vmon_capture cap (

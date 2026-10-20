@@ -33,7 +33,7 @@
 
 	pcshell@80020000 {
 		compatible = "kr260,pc-shell";
-		reg = <0x0 0x80020000 0x0 0x1000>;
+		reg = <0x0 0x80020000 0x0 0x2000>;
 		memory-region = <&pc_pool>;
 		buffer-size = <0x0 0x8000000>;	/* 128 MiB */
 	};

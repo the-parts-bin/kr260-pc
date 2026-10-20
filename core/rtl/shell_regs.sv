@@ -4,9 +4,11 @@
 //
 //   0x000 ID            'PCSH' (0x50435348)
 //   0x004 VERSION
-//   0x008 CTRL          [0] capture  [1] scanout  [2] test card
+//   0x008 CTRL          [0] capture  [1] scanout
+//                       [2] test card (else the machine's raster)
 //   0x00C STATUS        [0] signal present  [1] hsync active low
-//                       [2] vsync active low  [5:4] last captured buffer
+//                       [2] vsync active low  [3] machine raster overflow
+//                       [5:4] last captured buffer
 //   0x010 FB_BASE_LO    frame buffer base (physical, 8 KiB aligned; three
 //   0x014 FB_BASE_HI    8 MiB buffers, see vmon_pkg)
 //   0x018 SCRATCH
@@ -28,6 +30,16 @@
 //   0x070 TC_V0..V2     same for lines (11 bits)
 //   0x07C TC_MISC       [0] hsync active low  [1] vsync active low
 //                       [31:8] border colour
+//   0x080 IN0           write: byte to the machine, channel 0 (keyboard)
+//   0x084 IN1           write: byte to the machine, channel 1 (mouse)
+//   0x088 OUT0          read: [8] valid  [7:0] byte from the machine,
+//   0x08C OUT1          channel 0/1 (the read takes it)
+//   0x090 CHAN_STATUS   [7:0] room in IN0  [15:8] room in IN1 (bytes)
+//   0x0A0 BLK_REQ       disk request: [0] pending  [1] write  [3:2] device
+//                       [7:4] sectors (1-8)
+//   0x0A4 BLK_LBA       its first sector
+//   0x0A8 BLK_DONE      write: request handled, [0] error
+//   0x1000-0x1FFF       sector buffer (see blk_mailbox)
 //
 // Clocks are the 100 MHz AXI clock. The test card defaults to IBM CGA
 // 80-column timing (14.318 MHz dot clock, 912 x 262).
@@ -39,7 +51,7 @@ module shell_regs #(
     input  wire         clk,
     input  wire         rst,
 
-    input  wire  [11:0] s_axi_awaddr,
+    input  wire  [12:0] s_axi_awaddr,
     input  wire         s_axi_awvalid,
     output logic        s_axi_awready,
     input  wire  [31:0] s_axi_wdata,
@@ -49,7 +61,7 @@ module shell_regs #(
     output logic  [1:0] s_axi_bresp,
     output logic        s_axi_bvalid,
     input  wire         s_axi_bready,
-    input  wire  [11:0] s_axi_araddr,
+    input  wire  [12:0] s_axi_araddr,
     input  wire         s_axi_arvalid,
     output logic        s_axi_arready,
     output logic [31:0] s_axi_rdata,
@@ -76,6 +88,7 @@ module shell_regs #(
     input  wire         sig_valid,
     input  wire         hs_pol, vs_pol,
     input  wire   [1:0] cap_buf,
+    input  wire         raster_overflow,
     input  wire  [11:0] cap_w,
     input  wire  [10:0] cap_h,
     input  wire  [11:0] m_htotal, m_hstart,
@@ -84,23 +97,61 @@ module shell_regs #(
     input  wire  [23:0] m_frame_period,
     input  wire  [31:0] m_frames, m_overruns,
     input  wire  [31:0] out_frames,             // other clock domain, debug only
-    input  wire  [31:0] out_underruns
+    input  wire  [31:0] out_underruns,
+
+    // Host <-> machine byte channels
+    output logic  [1:0] chan_in_push,
+    output logic  [7:0] chan_in_data,
+    input  wire  [15:0] chan_in_free,           // {channel 1, channel 0}
+    output logic  [1:0] chan_out_pop,
+    input  wire   [1:0] chan_out_valid,
+    input  wire  [15:0] chan_out_data,
+
+    // Disk mailbox
+    input  wire         blk_pending,
+    input  wire         blk_write,
+    input  wire   [1:0] blk_dev,
+    input  wire   [3:0] blk_count,
+    input  wire  [31:0] blk_lba,
+    output logic        blk_ack,
+    output logic        blk_err,
+    output logic  [9:0] blk_addr,
+    output logic        blk_we,
+    output logic [31:0] blk_wdata,
+    input  wire  [31:0] blk_rdata
 );
     logic [31:0] scratch;
 
-    // Write: take address and data together
+    // Write: take address and data together. The sector buffer has one
+    // port for both directions: writes go first.
     wire wr = s_axi_awvalid && s_axi_wvalid && !s_axi_bvalid;
+    wire rd = s_axi_arvalid && s_axi_arready;
+    logic rd_buf;           // buffer read in progress (data next cycle)
+
+    assign blk_addr  = wr ? s_axi_awaddr[11:2] : s_axi_araddr[11:2];
+    assign blk_we    = wr && s_axi_awaddr[12];
+    assign blk_wdata = s_axi_wdata;
     assign s_axi_awready = wr;
     assign s_axi_wready  = wr;
     assign s_axi_bresp   = 2'b00;
     assign s_axi_rresp   = 2'b00;
 
     always_ff @(posedge clk) begin
+        chan_in_push <= 0;
+        blk_ack <= 0;
         if (s_axi_bvalid && s_axi_bready)
             s_axi_bvalid <= 0;
         if (wr) begin
             s_axi_bvalid <= 1;
-            case (s_axi_awaddr[11:2])
+            if (!s_axi_awaddr[12]) case (s_axi_awaddr[11:2])
+            10'h02a: begin
+                blk_ack <= 1;
+                blk_err <= s_axi_wdata[0];
+            end
+            10'h020, 10'h021: begin
+                chan_in_push[s_axi_awaddr[2]] <= 1;
+                chan_in_data <= s_axi_wdata[7:0];
+            end
             10'h002: {tc_en, scan_en, cap_en} <= s_axi_wdata[2:0];
             10'h004: fb_base[31:0] <= s_axi_wdata & ~32'h1fff;
             10'h005: fb_base[39:32] <= s_axi_wdata[7:0];
@@ -121,6 +172,9 @@ module shell_regs #(
 
         if (rst) begin
             s_axi_bvalid <= 0;
+            chan_in_push <= 0;
+            blk_ack <= 0;
+            blk_err <= 0;
             cap_en <= 0;
             scan_en <= 0;
             tc_en <= 0;
@@ -153,17 +207,25 @@ module shell_regs #(
     end
 
     // Read
-    assign s_axi_arready = !s_axi_rvalid;
+    assign s_axi_arready = !s_axi_rvalid && !rd_buf && !wr;
     always_ff @(posedge clk) begin
+        chan_out_pop <= 0;
+        rd_buf <= 0;
         if (s_axi_rvalid && s_axi_rready)
             s_axi_rvalid <= 0;
-        if (s_axi_arvalid && s_axi_arready) begin
+        if (rd_buf) begin
+            s_axi_rvalid <= 1;
+            s_axi_rdata <= blk_rdata;
+        end
+        if (rd && s_axi_araddr[12]) begin
+            rd_buf <= 1;
+        end else if (rd) begin
             s_axi_rvalid <= 1;
             case (s_axi_araddr[11:2])
             10'h000: s_axi_rdata <= 32'h50435348;
             10'h001: s_axi_rdata <= VERSION;
             10'h002: s_axi_rdata <= {29'd0, tc_en, scan_en, cap_en};
-            10'h003: s_axi_rdata <= {26'd0, cap_buf, 1'b0, vs_pol, hs_pol, sig_valid};
+            10'h003: s_axi_rdata <= {26'd0, cap_buf, raster_overflow, vs_pol, hs_pol, sig_valid};
             10'h004: s_axi_rdata <= fb_base[31:0];
             10'h005: s_axi_rdata <= {24'd0, fb_base[39:32]};
             10'h006: s_axi_rdata <= scratch;
@@ -186,11 +248,21 @@ module shell_regs #(
             10'h01d: s_axi_rdata <= {5'd0, tc_v_blank_end, 5'd0, tc_v_blank_start};
             10'h01e: s_axi_rdata <= {5'd0, tc_v_sync_end, 5'd0, tc_v_sync_start};
             10'h01f: s_axi_rdata <= {tc_border, 6'd0, tc_vs_neg, tc_hs_neg};
+            10'h022, 10'h023: begin
+                s_axi_rdata <= {23'd0, chan_out_valid[s_axi_araddr[2]], chan_out_data[8*s_axi_araddr[2] +: 8]};
+                chan_out_pop[s_axi_araddr[2]] <= chan_out_valid[s_axi_araddr[2]];
+            end
+            10'h024: s_axi_rdata <= {16'd0, chan_in_free};
+            10'h028: s_axi_rdata <= {24'd0, blk_count, blk_dev, blk_write, blk_pending};
+            10'h029: s_axi_rdata <= blk_lba;
             default: s_axi_rdata <= 0;
             endcase
         end
-        if (rst)
+        if (rst) begin
             s_axi_rvalid <= 0;
+            chan_out_pop <= 0;
+            rd_buf <= 0;
+        end
     end
 endmodule
 

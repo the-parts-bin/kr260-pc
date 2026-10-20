@@ -1,12 +1,19 @@
 // Simulation top: the 1080p60 output timing (video_pattern) feeding the
 // platform shell, as in the block design. The C++ harness (tb_shell.cpp)
 // drives the clocks, the register bus and the frame buffer memory.
+//
+// A second test card in its own clock domain (m_clk) stands in for the
+// machine's video card: VGA 640x480 timing at 25.175 MHz. The byte
+// channels are looped back in the machine domain: channel 0 returns each
+// byte plus one, channel 1 its complement. blk_tester drives the disk
+// mailbox from the machine side.
 module tb_shell (
     input  wire         clk,
     input  wire         resetn,
     input  wire         dp_ref_clk,
+    input  wire         m_clk,
 
-    input  wire  [11:0] s_axi_awaddr,
+    input  wire  [12:0] s_axi_awaddr,
     input  wire         s_axi_awvalid,
     output wire         s_axi_awready,
     input  wire  [31:0] s_axi_wdata,
@@ -14,7 +21,7 @@ module tb_shell (
     output wire         s_axi_wready,
     output wire         s_axi_bvalid,
     input  wire         s_axi_bready,
-    input  wire  [11:0] s_axi_araddr,
+    input  wire  [12:0] s_axi_araddr,
     input  wire         s_axi_arvalid,
     output wire         s_axi_arready,
     output wire  [31:0] s_axi_rdata,
@@ -40,6 +47,10 @@ module tb_shell (
     input  wire         m_axi_rvalid,
     output wire         m_axi_rready,
 
+    output wire         blk_pass,
+    output wire         blk_fail,
+    output wire         irq,
+
     output wire         vid_clk,
     output wire         vid_hs,
     output wire         vid_vs,
@@ -53,6 +64,37 @@ module tb_shell (
         .ref_clk(dp_ref_clk), .vid_clk(vid_clk),
         .hsync(p_hs), .vsync(p_vs), .de(p_de), .pixel(p_pixel),
         .ctrl(32'hFFFFFF40), .status()
+    );
+
+    wire        m_ce, m_hs, m_vs, m_blank;
+    wire [23:0] m_rgb;
+    testcard mtc (
+        .clk(m_clk), .rst(!resetn), .enable(1'b1),
+        .dot_inc(32'(longint'(25.175 / 57.272727 * 4294967296.0))),
+        .h_total(800), .h_active(640), .h_blank_start(648), .h_blank_end(792),
+        .h_sync_start(656), .h_sync_end(752),
+        .v_total(525), .v_active(480), .v_blank_start(488), .v_blank_end(517),
+        .v_sync_start(490), .v_sync_end(492),
+        .hs_neg(1'b1), .vs_neg(1'b1), .border(24'haa0000),
+        .ce(m_ce), .hs(m_hs), .vs(m_vs), .blank(m_blank), .rgb(m_rgb)
+    );
+
+    wire  [1:0] m_in_valid, m_out_ready;
+    wire [15:0] m_in_data;
+    wire  [1:0] loop = m_in_valid & m_out_ready;
+
+    wire        b_req, b_write, b_done, b_err, b_idle, b_we;
+    wire  [3:0] b_count;
+    wire [31:0] b_lba;
+    wire [11:0] b_addr;
+    wire  [7:0] b_wdata, b_rdata;
+
+    blk_tester bt (
+        .clk(m_clk), .rst(!resetn),
+        .req(b_req), .write(b_write), .count(b_count), .lba(b_lba),
+        .done(b_done), .err(b_err), .idle(b_idle),
+        .addr(b_addr), .we(b_we), .wdata(b_wdata), .rdata(b_rdata),
+        .pass(blk_pass), .fail(blk_fail)
     );
 
     pc_shell shell (
@@ -75,6 +117,15 @@ module tb_shell (
         .m_axi_vid_arvalid(m_axi_arvalid), .m_axi_vid_arready(m_axi_arready),
         .m_axi_vid_rdata(m_axi_rdata), .m_axi_vid_rresp(2'd0), .m_axi_vid_rlast(m_axi_rlast),
         .m_axi_vid_rvalid(m_axi_rvalid), .m_axi_vid_rready(m_axi_rready),
+        .m_vid_clk(m_clk), .m_vid_ce(m_ce), .m_vid_hs(m_hs), .m_vid_vs(m_vs),
+        .m_vid_blank(m_blank), .m_vid_rgb(m_rgb),
+        .m_clk(m_clk), .m_in_valid(m_in_valid), .m_in_data(m_in_data), .m_in_ready(loop),
+        .m_out_valid(loop), .m_out_data({~m_in_data[15:8], m_in_data[7:0] + 8'd1}),
+        .m_out_ready(m_out_ready),
+        .m_blk_req(b_req), .m_blk_write(b_write), .m_blk_dev(2'd1), .m_blk_count(b_count),
+        .m_blk_lba(b_lba), .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),
+        .m_blk_addr(b_addr), .m_blk_we(b_we), .m_blk_wdata(b_wdata), .m_blk_rdata(b_rdata),
+        .irq(irq),
         .vid_clk(vid_clk),
         .vid_hs_i(p_hs), .vid_vs_i(p_vs), .vid_de_i(p_de), .vid_pixel_i(p_pixel),
         .vid_hs_o(vid_hs), .vid_vs_o(vid_vs), .vid_de_o(vid_de), .vid_pixel_o(vid_pixel)

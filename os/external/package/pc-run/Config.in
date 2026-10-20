@@ -1,0 +1,6 @@
+config BR2_PACKAGE_PC_RUN
+	bool "pc-run"
+	depends on BR2_INSTALL_LIBSTDCPP
+	help
+	  Board side of the emulated PC (sw/pc-run): serves disk images
+	  and feeds keyboard and mouse input into the machine.

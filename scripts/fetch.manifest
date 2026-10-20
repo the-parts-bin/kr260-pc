@@ -1,6 +1,8 @@
-# Third-party material that must not be committed to this repo (Intel
-# microcode recovered from silicon, vendor ROMs, ...). scripts/fetch.sh
-# downloads each entry into the cache directory (default: cache/).
+# Third-party material kept out of this repo: what must not be committed
+# (Intel microcode recovered from silicon, vendor ROMs, ...) and upstream
+# code used unmodified, pinned here. scripts/fetch.sh downloads each entry
+# into the cache directory (default: cache/). Once we modify upstream code,
+# it moves into the repo with its licence notices.
 #
 #   name   git   <url>  <commit>    clone pinned to a commit (git verifies it)
 #   name   file  <url>  <sha256>    single file, checked against its sha256
@@ -13,3 +15,16 @@ z386   git   https://github.com/nand2mario/z386.git   b8cd03f807af34d27841386ac7
 
 # 80486 core with x87 (successor of z386). Same licence split.
 z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd2c29ea0759ef83
+
+# MCL86 8088/8086 core (MIT; Ted Fried, refactored by Marcus Andrade) as
+# used in PCXT_MiSTer: bring-up CPU for the XT (docs/PLAN.md, M1)
+mcl86/mcl86_adder.sv    file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/mcl86_adder.sv 121871b84c528364975c24124b10a0111dadf1cfb5aa74d690fe80c1c20c0368
+mcl86/mcl86_biu_max.sv  file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/mcl86_biu_max.sv f1c0fbe1aa66fcd6860b54e8b0e6ba7d80349fbfc9b63d7a2a42c6885b8d6e38
+mcl86/mcl86_eu_core.sv  file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/mcl86_eu_core.sv da02b6c6a8250f58dc893e5582089c6795ad923274c4f8c5d5e1f02582252b00
+mcl86/mcl86_ucode.sv    file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/mcl86_ucode.sv 805fab34c53b7618c16efc071168b7869f59cdf7e4056eaa9fc3f7b471e094c9
+mcl86/mcl86_ucode.mem   file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/mcl86_ucode.mem 98c6a648c799fa656b44feba4747116a8ada91d964d1d1b0eda785fed28ec0d0
+mcl86/i8088.sv          file  https://raw.githubusercontent.com/MiSTer-devel/PCXT_MiSTer/efce7775a2ed748cf2ee93ef22ceb7d1a05955c4/rtl/8088/wrappers/i8088.sv d98caf279beb14d290f8f9758c98f2eaad0e5445db2503389b141c3824f097e1
+
+# GLaBIOS (GPL-3.0), open PC/XT BIOS: 8088, IBM 5160 build, and its listing
+bios/GLABIOS_0.4.2_8X.ROM file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.ROM c2bc9ec1893c0ea4098433c862b97e546c4877c6a21c5bc23792ea2b6639c7d4
+bios/GLABIOS_0.4.2_8X.lst file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.lst ec5daf0342ddec661ed91c69461d061682830617e8ec49851e0431dd157e2f8b

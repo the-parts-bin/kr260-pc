@@ -27,6 +27,10 @@ add_files -norecurse [list \
     $root/rtl/pc_shell.v \
     $root/rtl/shell_regs.sv \
     $top/rtl/common/cdc.sv \
+    $top/rtl/common/async_fifo.sv \
+    $top/rtl/io/host_chan.sv \
+    $top/rtl/io/blk_mailbox.sv \
+    $top/rtl/video/monitor/raster_cdc.sv \
     $top/rtl/video/monitor/vmon_pkg.sv \
     $top/rtl/video/monitor/vmon_capture.sv \
     $top/rtl/video/monitor/vmon_scanout.sv \
@@ -104,13 +108,16 @@ connect_bd_net [get_bd_pins shell/vid_pixel_o] [get_bd_pins zynq_ps/dp_live_vide
 
 # Shell registers at 0x8002_0000, frame buffers through S_AXI_HP1_FPD
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins shell/clk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk]
+# No machine yet: its clock inputs run from pl_clk0, its other inputs are
+# tied off (inactive)
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins shell/m_clk] [get_bd_pins shell/m_vid_clk]
 connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins shell/resetn]
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Master /zynq_ps/M_AXI_HPM0_LPD Slave /shell/s_axi \
     Clk_master /zynq_ps/pl_clk0 Clk_slave /zynq_ps/pl_clk0 Clk_xbar /zynq_ps/pl_clk0 \
     intc_ip Auto master_apm 0] [get_bd_intf_pins shell/s_axi]
 set_property offset 0x80020000 [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
-set_property range 4K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
+set_property range 8K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
 assign_bd_address -target_address_space /shell/m_axi_vid [get_bd_addr_segs zynq_ps/SAXIGP3/*]
 # Video control/status at 0x8001_0000 (owned by R5 core 1):

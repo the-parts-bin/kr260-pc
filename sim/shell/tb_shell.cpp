@@ -1,8 +1,12 @@
-// Verilator harness for the platform shell (tb_shell.sv): runs the test card
+// Verilator harness for the platform shell (tb_shell.sv): runs a raster
 // through capture, DDR (a C++ AXI memory model) and scanout, and writes the
 // DisplayPort output frames and the captured frame buffers as PPM images.
 //
-//   obj/Vtb_shell [frames] [outdir]      (see sim/Makefile)
+//   obj/Vtb_shell tc|ext [frames] [outdir]      (see sim/Makefile)
+//
+// tc:  the shell's own test card (CGA timing, 100 MHz clock domain)
+// ext: the machine raster input, from a test card in a 57.27 MHz domain
+//      (VGA 640x480 timing), through the clock domain crossing
 
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +23,7 @@ namespace {
 
 constexpr uint64_t CLK_HALF_PS = 5000;  // 100 MHz
 constexpr uint64_t VID_HALF_PS = 3367;  // 148.5 MHz
+constexpr uint64_t M_HALF_PS = 8730;    // 57.27 MHz
 
 constexpr uint64_t FB_BASE = 0x60000000;
 constexpr int STRIDE = 8192;
@@ -32,6 +37,8 @@ enum : uint32_t {
 	REG_CAP_SIZE = 0x020, REG_CAP_TOTAL = 0x024, REG_CAP_ORIGIN = 0x028,
 	REG_CAP_LINE = 0x02c, REG_CAP_FRAME = 0x030, REG_CAP_FRAMES = 0x034,
 	REG_CAP_OVERRUNS = 0x038, REG_OUT_FRAMES = 0x048, REG_OUT_UNDERRUNS = 0x04c,
+	REG_IN0 = 0x080, REG_OUT0 = 0x088, REG_CHAN_STATUS = 0x090,
+	REG_BLK_REQ = 0x0a0, REG_BLK_LBA = 0x0a4, REG_BLK_DONE = 0x0a8, REG_BLK_BUF = 0x1000,
 };
 
 struct Burst {
@@ -46,6 +53,7 @@ public:
 	{
 		top_.clk = 0;
 		top_.dp_ref_clk = 0;
+		top_.m_clk = 0;
 		top_.resetn = 0;
 		top_.eval();
 	}
@@ -53,8 +61,13 @@ public:
 	// Advances to the next clock edge (either clock)
 	void step()
 	{
-		uint64_t t_clk = next_clk_, t_vid = next_vid_;
-		if (t_clk <= t_vid) {
+		uint64_t t_clk = next_clk_, t_vid = next_vid_, t_m = next_m_;
+		if (t_m < t_clk && t_m < t_vid) {
+			now_ = t_m;
+			next_m_ += M_HALF_PS;
+			top_.m_clk = !top_.m_clk;
+			top_.eval();
+		} else if (t_clk <= t_vid) {
 			now_ = t_clk;
 			next_clk_ += CLK_HALF_PS;
 			if (!top_.clk) {
@@ -130,6 +143,9 @@ public:
 	}
 
 	int out_frames() const { return out_frames_; }
+	bool blk_pass() const { return top_.blk_pass; }
+	bool blk_fail() const { return top_.blk_fail; }
+	bool irq() const { return top_.irq; }
 	uint64_t now_ps() const { return now_; }
 
 	void dump_fb(int buf, int w, int h)
@@ -281,7 +297,7 @@ private:
 
 	Vtb_shell top_;
 	std::string outdir_;
-	uint64_t now_ = 0, next_clk_ = CLK_HALF_PS, next_vid_ = VID_HALF_PS;
+	uint64_t now_ = 0, next_clk_ = CLK_HALF_PS, next_vid_ = VID_HALF_PS, next_m_ = M_HALF_PS;
 	uint64_t cycle_ = 0;
 
 	std::vector<uint8_t> mem_;
@@ -300,13 +316,82 @@ int check(const char *what, uint32_t got, uint32_t want)
 	return ok ? 0 : 1;
 }
 
+// Disk mailbox: serves blk_tester's requests (tb_shell.sv) from a RAM disk,
+// the way pc-run serves image files
+int test_disk(Harness &h)
+{
+	std::vector<uint8_t> disk(512 * 256);
+	int requests = 0, bad = 0;
+	for (int i = 0; i < 200000 && !h.blk_pass() && !h.blk_fail(); i++) {
+		uint32_t req = h.read(REG_BLK_REQ);
+		if (!(req & 1))
+			continue;
+		if (!h.irq())
+			bad++;
+		bool write = req & 2;
+		unsigned dev = req >> 2 & 3, count = req >> 4 & 15;
+		uint32_t lba = h.read(REG_BLK_LBA);
+		printf("disk: dev %u %s lba %u count %u\n", dev, write ? "write" : "read", lba, count);
+		if (dev != 1 || count < 1 || count > 8 || (lba + count) * 512 > disk.size()) {
+			h.write(REG_BLK_DONE, 1);
+			bad++;
+			continue;
+		}
+		for (unsigned w = 0; w < count * 128; w++) {
+			uint8_t *p = &disk[lba * 512 + w * 4];
+			if (write) {
+				uint32_t v = h.read(REG_BLK_BUF + 4 * w);
+				memcpy(p, &v, 4);
+			} else {
+				uint32_t v;
+				memcpy(&v, p, 4);
+				h.write(REG_BLK_BUF + 4 * w, v);
+			}
+		}
+		h.write(REG_BLK_DONE, 0);
+		requests++;
+	}
+	// The written pattern, as blk_tester generates it
+	for (int n = 0; n < 1024; n++)
+		bad += disk[100 * 512 + n] != uint8_t(n * 7 + n / 251);
+	printf("disk: %d requests, tester %s, %d errors\n", requests,
+	       h.blk_pass() ? "passed" : h.blk_fail() ? "FAILED" : "timed out", bad);
+	return !h.blk_pass() || bad || requests != 3;
+}
+
+// Byte channels, looped back in the machine domain (tb_shell.sv): sends more
+// bytes than one FIFO holds, waiting for room, and checks what comes back
+int test_channels(Harness &h)
+{
+	int fail = check("CHAN_STATUS", h.read(REG_CHAN_STATUS), 0x1010);
+	for (int ch = 0; ch < 2; ch++) {
+		const int n = 40;
+		int sent = 0, got = 0, bad = 0;
+		for (int i = 0; i < 100000 && got < n; i++) {
+			uint32_t free = h.read(REG_CHAN_STATUS) >> (8 * ch) & 0xff;
+			if (sent < n && free > 0)
+				h.write(REG_IN0 + 4 * ch, uint8_t(sent++ * 7));
+			uint32_t v = h.read(REG_OUT0 + 4 * ch);
+			if (v & 0x100) {
+				uint8_t want = ch ? uint8_t(~(got * 7)) : uint8_t(got * 7 + 1);
+				bad += (v & 0xff) != want;
+				got++;
+			}
+		}
+		printf("channel %d: sent %d, got %d, %d wrong\n", ch, sent, got, bad);
+		fail += got != n || bad;
+	}
+	return fail;
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
-	int frames = argc > 1 ? atoi(argv[1]) : 4;
-	std::string outdir = argc > 2 ? argv[2] : ".";
+	bool ext = argc > 1 && !strcmp(argv[1], "ext");
+	int frames = argc > 2 ? atoi(argv[2]) : 4;
+	std::string outdir = argc > 3 ? argv[3] : ".";
 
 	Harness h(outdir);
 	h.reset();
@@ -314,26 +399,40 @@ int main(int argc, char **argv)
 	int fail = check("ID", h.read(REG_ID), 0x50435348);
 	h.write(REG_FB_LO, FB_BASE & 0xffffffff);
 	h.write(REG_FB_HI, FB_BASE >> 32);
-	h.write(REG_CTRL, 7);  // capture, scanout, test card
+	fail += test_channels(h);
+	fail += test_disk(h);
+	h.write(REG_CTRL, ext ? 3 : 7);  // capture, scanout (, test card)
 
 	while (h.out_frames() < frames)
 		h.clocks(10000);
 
 	uint32_t size = h.read(REG_CAP_SIZE);
+	uint32_t status = h.read(REG_STATUS);
 	int w = size & 0xfff, ht = (size >> 16) & 0x7ff;
 	printf("time %.1f ms, %d output frames\n", h.now_ps() / 1e9, h.out_frames());
-	printf("status %#x  size %dx%d  total %#x  origin %#x\n", h.read(REG_STATUS), w, ht,
+	printf("status %#x  size %dx%d  total %#x  origin %#x\n", status, w, ht,
 	       h.read(REG_CAP_TOTAL), h.read(REG_CAP_ORIGIN));
 	printf("line %u clk  frame %u clk  frames %u  overruns %u  out frames %u  underruns %u\n",
 	       h.read(REG_CAP_LINE), h.read(REG_CAP_FRAME), h.read(REG_CAP_FRAMES),
 	       h.read(REG_CAP_OVERRUNS), h.read(REG_OUT_FRAMES), h.read(REG_OUT_UNDERRUNS));
 
-	// CGA test card defaults: 752 x 248 visible (640 x 200 plus border),
-	// 912 x 262 total. Lines run from hsync to hsync: the first visible
-	// pixel is 136 after the hsync leading edge, in line 13 after vsync.
-	fail += check("CAP_SIZE", size, (248u << 16) | 752);
-	fail += check("CAP_TOTAL", h.read(REG_CAP_TOTAL), (262u << 16) | 912);
-	fail += check("CAP_ORIGIN", h.read(REG_CAP_ORIGIN), (13u << 16) | 136);
+	// Lines run from hsync to hsync, so the first visible line is the one
+	// whose hsync precedes the first unblanked pixel.
+	if (ext) {
+		// VGA 640x480 plus an 8-pixel border: 656 x 497 visible (the last
+		// line holds only the left border of active line 487, which follows
+		// its hsync), 800 x 525 total, active-low syncs
+		fail += check("CAP_SIZE", size, (497u << 16) | 656);
+		fail += check("CAP_TOTAL", h.read(REG_CAP_TOTAL), (525u << 16) | 800);
+		fail += check("CAP_ORIGIN", h.read(REG_CAP_ORIGIN), (26u << 16) | 136);
+		fail += check("STATUS", status & 0xf, 0x7);  // signal, -hsync, -vsync, no overflow
+	} else {
+		// CGA: 752 x 248 visible (640 x 200 plus border), 912 x 262 total
+		fail += check("CAP_SIZE", size, (248u << 16) | 752);
+		fail += check("CAP_TOTAL", h.read(REG_CAP_TOTAL), (262u << 16) | 912);
+		fail += check("CAP_ORIGIN", h.read(REG_CAP_ORIGIN), (13u << 16) | 136);
+		fail += check("STATUS", status & 0xf, 0x1);
+	}
 	fail += check("CAP_OVERRUNS", h.read(REG_CAP_OVERRUNS), 0);
 	fail += check("OUT_UNDERRUNS", h.read(REG_OUT_UNDERRUNS), 0);
 	fail += h.mem_errors != 0;

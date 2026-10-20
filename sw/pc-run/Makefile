@@ -1,0 +1,30 @@
+# pc-run: the board-side machine runner (Linux, AArch64; built by Buildroot).
+#   make          pc-run
+#   make test     host unit tests
+
+CXX      ?= g++
+CXXFLAGS ?= -O2 -g
+CXXFLAGS += -std=c++17 -Wall -Wextra
+
+.PHONY: all test install clean
+
+all: pc-run
+
+pc-run: main.cpp shell.cpp disk.cpp input.cpp shell.h disk.h input.h
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.cpp shell.cpp disk.cpp input.cpp
+
+install: pc-run
+	install -D -m 0755 pc-run $(DESTDIR)/usr/bin/pc-run
+
+test: test_input test_disk
+	./test_input
+	./test_disk
+
+test_input: test_input.cpp input.cpp input.h
+	$(CXX) $(CXXFLAGS) -o $@ test_input.cpp input.cpp
+
+test_disk: test_disk.cpp disk.cpp disk.h shell.h
+	$(CXX) $(CXXFLAGS) -o $@ test_disk.cpp disk.cpp
+
+clean:
+	rm -f pc-run test_input test_disk

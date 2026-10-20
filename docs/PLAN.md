@@ -301,9 +301,10 @@ abstraction first, then outward from the XT.
    MIT, BSD, LGPL and Apache-2.0 sources (MCL86, KFPC-XT, SPK286, z386/z486,
    zSST, opl3_fpga) can all be combined into it. So can 86Box, DOSBox-X,
    MAME and the Template_MiSTer `sys/` framework, which are all
-   GPL-2.0-or-later. These cannot: CC-BY-SA (graphics-gremlin) and repos with
-   no licence are reference only, and we reimplement from them rather than
-   copy. Patches to GPL-2.0-only projects (the Linux kernel,
+   GPL-2.0-or-later. CC-BY-SA-4.0 (Graphics Gremlin's CGA/MDA, also used by
+   PCXT_MiSTer) is one-way compatible with GPLv3, so it can be adapted too.
+   Repos with no licence are reference only: we reimplement from them rather
+   than copy. Patches to GPL-2.0-only projects (the Linux kernel,
    `os/external/patches/linux/`) keep that project's licence.
 2. **Original microcode.** *Decided:* not committed. z386/z486 ship a
    recovered Intel microcode ROM (`ucode.hex`, plus PLA tables) that is
@@ -357,7 +358,7 @@ means no licence file: read only, do not copy.
 
 | Project | Licence | Use |
 | --- | --- | --- |
-| [schlae/graphics-gremlin](https://github.com/schlae/graphics-gremlin) | CC-BY-SA-4.0 | FPGA ISA card: CGA + MDA in Verilog |
+| [schlae/graphics-gremlin](https://github.com/schlae/graphics-gremlin) | CC-BY-SA-4.0 (adaptable into GPLv3) | FPGA ISA card: CGA + MDA in Verilog |
 | PCXT_MiSTer / PCAT-286_MiSTer video | GPL-3.0 | CGA/HGC/EGA RTL |
 | [birdybro/ET4000AX_sv](https://github.com/birdybro/ET4000AX_sv) | MIT | ET4000AX reimplementation (early stage) |
 | [nand2mario/zSST](https://github.com/nand2mario/zSST) | Apache-2.0 | **Voodoo 1** in SystemVerilog, 33k LUTs on the K26. [Write-up](https://nand2mario.github.io/posts/2026/zsst-voodoo/) |
@@ -483,3 +484,28 @@ cache/             .gitignored; filled by scripts/fetch.sh (CPU cores with
                    non-free microcode, open BIOS builds)
 roms/              .gitignored; user-supplied (IBM and vendor ROMs)
 ```
+
+---
+
+## 7. Status
+
+**M0 (platform shell)**, built and simulated, not yet run on the board:
+
+- Virtual monitor: raster capture into triple-buffered DDR frames, scaled
+  scanout into the DP live video (`rtl/video/monitor`), a programmable test
+  card, a raster input from the machine's own clock domain.
+- Host <-> machine byte channels (keyboard, mouse) and the disk mailbox
+  (`rtl/io`), with Linux serving sectors of image files.
+- Linux: CMA pool, `pcshell` UIO driver, `pcctl`, `pc-run` (disk service,
+  evdev keyboard/mouse translation to set 1/set 2 scancodes and
+  Microsoft/PS2 mouse packets).
+- Tests: `make -C sim shell` (Verilator, both raster sources, channels,
+  mailbox), `make -C sw/pc-run test` (host unit tests).
+- Not started: DP audio (needs board experiments), interrupt line to the PS
+  (the shell has an `irq` output; pc-run polls for now).
+
+**CPU harness**: `make -C sim cpu8088` runs SingleStepTests at register level
+on any core with an 8088 bus (loader + register dump through I/O ports, see
+`sim/cpu/tb_cpu.cpp`). MCL86 passes the first 100 tests of 316 of the 320
+opcode files; MOVS/CMPS (A4-A7) leave the reserved FLAGS bit 3 set, which
+a real 8088 reads as 0.

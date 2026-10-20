@@ -1,0 +1,36 @@
+// Translation of Linux input events into what the emulated machine's
+// keyboard and mouse send: scancodes (XT set 1 or AT set 2) and mouse
+// packets (Microsoft serial or PS/2).
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace pc {
+
+enum class Scancodes {
+	XT83,   // IBM PC/XT 83-key keyboard: set 1 without E0 extensions
+	Set1,   // set 1 with the 101/102-key E0/E1 extensions
+	Set2,   // AT/PS/2 set 2 (the 8042 may translate it to set 1)
+};
+
+// Bytes the keyboard sends when the key with Linux code `key` (KEY_*) is
+// pressed (or auto-repeats) or released. Empty for keys the keyboard does
+// not have.
+std::vector<uint8_t> key_bytes(Scancodes set, unsigned key, bool down);
+
+enum class MouseProtocol {
+	Microsoft,  // 3-byte serial (1200 baud, 7N1), two buttons
+	PS2,        // 3-byte standard PS/2 packet, three buttons
+};
+
+struct MouseState {
+	int dx = 0, dy = 0;     // accumulated motion, +y down (Linux REL_Y)
+	bool left = false, right = false, middle = false;
+};
+
+// One packet for the accumulated motion, which it consumes (motion beyond
+// what one packet carries stays in `m` for the next).
+std::vector<uint8_t> mouse_packet(MouseProtocol proto, MouseState &m);
+
+}  // namespace pc

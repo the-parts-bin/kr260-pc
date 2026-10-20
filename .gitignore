@@ -37,3 +37,8 @@ __pycache__/
 # Simulation builds and outputs
 /sim/obj/
 /sim/out/
+
+# Host test binaries
+/sw/pc-run/test_*
+!/sw/pc-run/test_*.cpp
+/sw/pc-run/pc-run
