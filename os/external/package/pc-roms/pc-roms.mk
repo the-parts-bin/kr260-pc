@@ -1,0 +1,34 @@
+################################################################################
+#
+# pc-roms
+#
+################################################################################
+
+PC_ROMS_VERSION = local
+PC_ROMS_SITE = $(BR2_EXTERNAL_KR260_PATH)/../../scripts
+PC_ROMS_SITE_METHOD = local
+PC_ROMS_LICENSE = GPL-3.0 (GLaBIOS), GPL-2.0 (XTIDE Universal BIOS), GPL-2.0-or-later (font)
+
+PC_ROMS_TOP = $(BR2_EXTERNAL_KR260_PATH)/../..
+PC_ROMS_CACHE = $(or $(PC_CACHE),$(PC_ROMS_TOP)/cache)
+
+define PC_ROMS_BUILD_CMDS
+	$(PC_ROMS_TOP)/scripts/fetch.sh bios/GLABIOS_0.4.2_8X.ROM roms/ide_xt_r638.bin \
+		fonts/int10_memory.cpp
+	python3 -I $(PC_ROMS_TOP)/scripts/mkoptrom.py $(PC_ROMS_CACHE)/roms/ide_xt_r638.bin \
+		$(@D)/ide_xt.rom
+	python3 -I $(PC_ROMS_TOP)/scripts/mkfont.py $(PC_ROMS_CACHE)/fonts/int10_memory.cpp \
+		int10_font_08 $(@D)/cga8x8.bin
+	python3 -I $(PC_ROMS_TOP)/scripts/mkfont.py $(PC_ROMS_CACHE)/fonts/int10_memory.cpp \
+		int10_font_14 $(@D)/mda8x14.bin 16
+endef
+
+define PC_ROMS_INSTALL_TARGET_CMDS
+	$(INSTALL) -D -m 0644 $(PC_ROMS_CACHE)/bios/GLABIOS_0.4.2_8X.ROM \
+		$(TARGET_DIR)/usr/share/pc/glabios-xt.rom
+	$(INSTALL) -D -m 0644 $(@D)/ide_xt.rom $(TARGET_DIR)/usr/share/pc/ide_xt.rom
+	$(INSTALL) -D -m 0644 $(@D)/cga8x8.bin $(TARGET_DIR)/usr/share/pc/cga8x8.bin
+	$(INSTALL) -D -m 0644 $(@D)/mda8x14.bin $(TARGET_DIR)/usr/share/pc/mda8x14.bin
+endef
+
+$(eval $(generic-package))

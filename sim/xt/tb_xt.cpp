@@ -1,11 +1,12 @@
 // Verilator harness for the XT machine (machines/xt/xt_machine.sv).
 //
-//   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--ms N]
+//   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
 //                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N]
-//                 [--iotrace N] [--warm]
+//                 [--iotrace N] [--warm] [--hd IMG] [--sw1 HEX]
 //
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
-// the memory test.
+// the memory test. --hd serves IMG (raw) as the XT-IDE disk through the disk
+// mailbox, as pc-run does on the board.
 //
 // Loads the ROMs and the font through the machine's load port, runs N
 // milliseconds of machine time, logs POST codes (port 80h) and writes every
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "Vtb_xt.h"
@@ -25,7 +27,7 @@
 
 namespace {
 
-constexpr double CLK_HZ = 8 * 14318180.0;
+constexpr double CLK_HZ = 4 * 14318180.0;   // xt_machine OSC_DIV = 4
 constexpr int FW = 1024, FH = 320;      // frame canvas
 
 struct Machine {
@@ -90,13 +92,15 @@ int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
 	std::vector<std::pair<std::string, uint32_t>> roms;
-	std::string font, frames;
+	std::string font, mdafont, frames;
 	double ms = 1000;
 	int every = 50;
 	std::string keys;
 	double keys_at = 0;
 	long trace = 0, iotrace = 0;
 	bool warm = false;
+	std::string hd;
+	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
 
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
@@ -107,6 +111,8 @@ int main(int argc, char **argv)
 			roms.push_back({ s.substr(0, at), uint32_t(strtoul(s.c_str() + at + 1, nullptr, 16)) });
 		} else if (a == "--font" && more) {
 			font = argv[++i];
+		} else if (a == "--mdafont" && more) {
+			mdafont = argv[++i];
 		} else if (a == "--ms" && more) {
 			ms = atof(argv[++i]);
 		} else if (a == "--frames" && more) {
@@ -118,6 +124,10 @@ int main(int argc, char **argv)
 			size_t at = s.rfind('@');
 			keys = s.substr(0, at);
 			keys_at = at == std::string::npos ? 0 : atof(s.c_str() + at + 1);
+		} else if (a == "--sw1" && more) {
+			sw1 = strtol(argv[++i], nullptr, 16);
+		} else if (a == "--hd" && more) {
+			hd = argv[++i];
 		} else if (a == "--warm") {
 			warm = true;
 		} else if (a == "--iotrace" && more) {
@@ -132,8 +142,25 @@ int main(int argc, char **argv)
 
 	Machine m;
 	auto &t = m.top;
-	// XT switches: no 8087, 640K, CGA 80x25, one drive, no drive IPL loop
-	t.sw1 = 0x2d;
+
+	// Disk image, served through the mailbox
+	FILE *hdf = nullptr;
+	if (!hd.empty()) {
+		hdf = fopen(hd.c_str(), "r+b");
+		if (!hdf) {
+			perror(hd.c_str());
+			return 1;
+		}
+		fseek(hdf, 0, SEEK_END);
+		t.hd_sectors = ftell(hdf) / 512;
+		printf("disk %s: %u sectors\n", hd.c_str(), (unsigned)t.hd_sectors);
+	}
+	enum { MB_IDLE, MB_FILL, MB_DRAIN, MB_ACK, MB_WAIT } mb = MB_IDLE;
+	std::vector<uint32_t> mb_buf;
+	unsigned mb_i = 0, mb_n = 0;
+	uint32_t mb_lba = 0;
+	bool mb_err = false;
+	t.sw1 = sw1;
 	t.rst = 1;
 	for (int i = 0; i < 16; i++)
 		m.tick();
@@ -152,14 +179,18 @@ int main(int argc, char **argv)
 		}
 		printf("loaded %s at %05x (%zu bytes)\n", path.c_str(), addr, d.size());
 	}
-	if (!font.empty()) {
+	// Fonts: CGA at font address 0, MDA at 1000h
+	for (auto [path, base, max] : { std::tuple<std::string, uint32_t, size_t>{ font, 0, 2048 },
+					{ mdafont, 0x1000, 4096 } }) {
+		if (path.empty())
+			continue;
 		std::vector<uint8_t> d;
-		if (!read_file(font, d))
+		if (!read_file(path, d))
 			return 1;
-		for (size_t i = 0; i < d.size() && i < 2048; i++) {
+		for (size_t i = 0; i < d.size() && i < max; i++) {
 			t.ld_we = 1;
 			t.ld_font = 1;
-			t.ld_addr = i;
+			t.ld_addr = base + i;
 			t.ld_data = d[i];
 			m.tick();
 		}
@@ -189,6 +220,64 @@ int main(int argc, char **argv)
 
 	while (m.cycles < end) {
 		m.tick();
+
+		// Disk mailbox, host side: one buffer word per cycle
+		t.blk_we = 0;
+		t.blk_ack = 0;
+		switch (mb) {
+		case MB_IDLE:
+			if (t.blk_pending) {
+				mb_n = t.blk_count * 128;
+				mb_lba = t.blk_lba;
+				mb_buf.assign(mb_n, 0);
+				mb_i = 0;
+				mb_err = !hdf || t.blk_dev != 2 || t.blk_count < 1 || t.blk_count > 8 ||
+					 mb_lba + t.blk_count > t.hd_sectors;
+				if (mb_err) {
+					mb = MB_ACK;
+				} else if (t.blk_write) {
+					t.blk_addr = 0;
+					mb = MB_DRAIN;
+				} else {
+					fseek(hdf, long(mb_lba) * 512, SEEK_SET);
+					mb_err = fread(mb_buf.data(), 4, mb_n, hdf) != mb_n;
+					mb = mb_err ? MB_ACK : MB_FILL;
+				}
+				if (trace > 0 || iotrace > 0)
+					printf("disk: %s lba %u count %u%s\n", t.blk_write ? "write" : "read",
+					       mb_lba, (unsigned)t.blk_count, mb_err ? " ERROR" : "");
+			}
+			break;
+		case MB_FILL:
+			t.blk_we = 1;
+			t.blk_addr = mb_i;
+			t.blk_wdata = mb_buf[mb_i];
+			if (++mb_i == mb_n)
+				mb = MB_ACK;
+			break;
+		case MB_DRAIN:
+			// h_rdata follows blk_addr by a cycle
+			if (mb_i > 0)
+				mb_buf[mb_i - 1] = t.blk_rdata;
+			if (mb_i == mb_n) {
+				fseek(hdf, long(mb_lba) * 512, SEEK_SET);
+				mb_err = fwrite(mb_buf.data(), 4, mb_n, hdf) != mb_n;
+				fflush(hdf);
+				mb = MB_ACK;
+			} else {
+				t.blk_addr = ++mb_i < mb_n ? mb_i : 0;
+			}
+			break;
+		case MB_ACK:
+			t.blk_ack = 1;
+			t.blk_err = mb_err;
+			mb = MB_WAIT;
+			break;
+		case MB_WAIT:
+			if (!t.blk_pending)
+				mb = MB_IDLE;
+			break;
+		}
 
 		bool io = t.dbg_type == 1 || t.dbg_type == 2 || t.dbg_type == 0;
 		if (t.dbg_cyc && (trace > 0 || (iotrace > 0 && io))) {

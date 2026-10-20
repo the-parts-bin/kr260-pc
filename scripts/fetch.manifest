@@ -30,3 +30,13 @@ bios/GLABIOS_0.4.2_8X.lst file  https://github.com/640-KB/GLaBIOS/releases/downl
 # DOSBox-X video BIOS fonts (GPL-2.0-or-later): source of the 8x8 CGA
 # character generator (scripts/mkfont.py extracts it)
 fonts/int10_memory.cpp file  https://raw.githubusercontent.com/joncampbell123/dosbox-x/479c00d62c9fc1a335ee336446a9231acf088477/src/ints/int10_memory.cpp aefb117deafef68a4998db972ca9f44c8f7d2bc47fd1bc3d40938465879eff0e
+
+# XTIDE Universal BIOS r638 (GPL-2.0), XT build; unpadded, see
+# scripts/mkoptrom.py
+roms/ide_xt_r638.bin file  https://www.xtideuniversalbios.org/binaries/r638/ide_xt.bin db1f48300a0acc16c101f53417ad8a1824f16b83bc2b2ec081d576b9b009501c
+
+# FreeDOS (GPL-2.0-or-later) for test disk images (tools/dosimg): the 8086
+# FAT16 kernel, FreeCOM, and the kernel's boot sector sources
+freedos/ke2046_86f16.zip file  https://github.com/FDOS/kernel/releases/download/ke2046/ke2046_86f16.zip 3fc4adb1f693526089df3d46a6512f2c2201d6cffdda40eac4b99d666dcd356a
+freedos/command086.zip file  https://github.com/FDOS/freecom/releases/download/com086/command.zip b0cbfc65f58a2f0f2b88f172bf2a99a306b761ed5b10edcc668f9f047cf42f68
+fdkernel git   https://github.com/FDOS/kernel.git  d6791add2043c9d7b584d840a8ffaf8829fd2bdc  boot

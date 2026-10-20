@@ -5,6 +5,7 @@
 //   - two byte channels between Linux and machine devices (keyboard, mouse)
 //   - a disk mailbox through which Linux serves sectors of image files to
 //     the machine's disk controllers
+//   - machine control: reset, configuration words, a load port for ROMs
 //   - a test card that stands in for the machine's video card; with it off
 //     (CTRL bit 2), the raster comes from the machine (m_vid_*, in the
 //     video card's own clock domain)
@@ -100,6 +101,18 @@ module pc_shell (
     input  wire   [7:0] m_blk_wdata,
     output wire   [7:0] m_blk_rdata,
 
+    // Machine control (m_clk domain): m_rst holds the machine in reset;
+    // m_cfg0/1 are quasi-static configuration words; the load port writes
+    // ROM, RAM or font bytes (while the machine is in reset)
+    output wire         m_rst_o,
+    output wire  [31:0] m_cfg0,
+    output wire  [31:0] m_cfg1,
+    input  wire   [7:0] m_post,
+    output wire         m_ld_we,
+    output wire         m_ld_font,
+    output wire  [19:0] m_ld_addr,
+    output wire   [7:0] m_ld_data,
+
     // Interrupt to the PS: a disk request is pending
     output wire         irq,
 
@@ -150,6 +163,11 @@ module pc_shell (
     wire  [7:0] chan_in_data;
     wire [15:0] chan_in_free, chan_out_data;
 
+    wire        mach_run, ld_push, ld_full;
+    wire [31:0] mach_cfg0, mach_cfg1;
+    wire [20:0] ld_word;
+    wire  [7:0] ld_byte, mach_post;
+
     wire        blk_pending, blk_write, blk_ack, blk_err, blk_we;
     wire  [1:0] blk_dev;
     wire  [3:0] blk_count;
@@ -187,8 +205,28 @@ module pc_shell (
         .chan_out_pop(chan_out_pop), .chan_out_valid(chan_out_valid), .chan_out_data(chan_out_data),
         .blk_pending(blk_pending), .blk_write(blk_write), .blk_dev(blk_dev),
         .blk_count(blk_count), .blk_lba(blk_lba), .blk_ack(blk_ack), .blk_err(blk_err),
-        .blk_addr(blk_addr), .blk_we(blk_we), .blk_wdata(blk_wdata), .blk_rdata(blk_rdata)
+        .blk_addr(blk_addr), .blk_we(blk_we), .blk_wdata(blk_wdata), .blk_rdata(blk_rdata),
+        .mach_run(mach_run), .mach_cfg0(mach_cfg0), .mach_cfg1(mach_cfg1),
+        .mach_post(mach_post),
+        .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full)
     );
+
+    // Machine control into the machine's clock domain
+    wire m_run;
+    cdc_sync run_sync (.clk(m_clk), .d(mach_run && !rst), .q(m_run));
+    assign m_rst_o = !m_run;
+    cdc_sync #(.W(64)) cfg_sync (.clk(m_clk), .d({mach_cfg1, mach_cfg0}), .q({m_cfg1, m_cfg0}));
+    cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
+
+    wire        ld_empty;
+    wire [28:0] ld_q;
+    async_fifo #(.W(29), .DEPTH_LOG2(4)) ld_fifo (
+        .wr_clk(clk), .wr_rst(rst), .wr_en(ld_push), .wr_data({ld_word, ld_byte}),
+        .wr_full(ld_full), .wr_count(),
+        .rd_clk(m_clk), .rd_rst(1'b0), .rd_en(!ld_empty), .rd_data(ld_q), .rd_empty(ld_empty)
+    );
+    assign m_ld_we = !ld_empty;
+    assign {m_ld_font, m_ld_addr, m_ld_data} = ld_q;
 
     // Byte channels; the machine side is held in reset with the shell
     wire m_rst;

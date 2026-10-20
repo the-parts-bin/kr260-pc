@@ -1,27 +1,43 @@
 // IBM PC/XT (5160) compatible machine, bring-up version (docs/PLAN.md, M1):
-// MCL86 8088, KFPC-XT chipset chips, CGA, XT keyboard interface.
+// MCL86 8088, KFPC-XT chipset chips, CGA and Hercules (MDA) cards, XT
+// keyboard interface, XT-IDE disk.
 //
-// Everything runs in one clock, clk = 8 x 14.31818 MHz, with clock enables:
+// Everything runs in one clock, clk = OSC_DIV x 14.31818 MHz (4: 57.27 MHz,
+// 8: 114.5 MHz; MCL86 wants its core clock at 4x its pin clock or more),
+// with clock enables:
 //   osc  14.31818 MHz   (CGA dot clock)
 //   CLK  4.77 MHz       osc / 3, 33% duty, as from the 8284 (the CPU's pin
 //                       clock, edge-detected by MCL86)
 //   PCLK 2.386 MHz      CLK / 2; the 8253 counts at PCLK / 2 = 1.193 MHz
 //
 // Memory map: 00000-9FFFF RAM, B8000-BFFFF CGA (16 KiB, mirrored),
-// C8000-CFFFF option ROM (32 KiB), F0000-FFFFF system ROM (64 KiB). ROMs and
-// the CGA font are written by the host through the load port (ld_*):
+// C8000-CFFFF option ROM (32 KiB), F0000-FFFFF system ROM (64 KiB);
+// B0000-B7FFF Hercules (B8000-BFFFF too when its second page is enabled).
+// ROMs and the fonts are written by the host through the load port (ld_*):
 //   ld_font = 0: ld_addr is a physical address in RAM or a ROM area
-//   ld_font = 1: ld_addr[10:0] is a font byte (character * 8 + row)
+//   ld_font = 1: ld_addr[12] = 0: CGA font byte (character * 8 + row),
+//                ld_addr[12] = 1: MDA font byte (character * 16 + row)
+//
+// Both display cards run; the one the switches name as the primary display
+// (SW1 bits 5-4: 11 monochrome) drives the raster output.
 //
 // I/O: 00-0F 8237 DMA (registers only: no transfers yet), 20-21 8259 PIC,
+// 3B0-3BF Hercules,
 // 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
-// 3D0-3DF CGA. The last value written to port 80h is on post_code.
+// 300-31F XT-IDE (XT-CF layout, the XTIDE Universal BIOS default) with one
+// ATA disk, 3D0-3DF CGA. The last value
+// written to port 80h is on post_code.
+//
+// The disk's sectors come from the host through the disk mailbox (m_blk_*,
+// device 2); hd_sectors is its size (0: no disk).
 //
 // Bus: the 8088 runs in maximum mode; its S2-S0 status is decoded here like
 // an 8288. No wait states yet, no DMA refresh (M2).
 `default_nettype none
 
-module xt_machine (
+module xt_machine #(
+    parameter int OSC_DIV = 4
+) (
     input  wire         clk,
     input  wire         rst,
 
@@ -45,6 +61,21 @@ module xt_machine (
     output logic        vid_blank,
     output logic [23:0] vid_rgb,
 
+    // Disk mailbox, machine side (see rtl/io/blk_mailbox.sv)
+    input  wire  [27:0] hd_sectors,
+    output logic        m_blk_req,
+    output logic        m_blk_write,
+    output logic  [1:0] m_blk_dev,
+    output logic  [3:0] m_blk_count,
+    output logic [31:0] m_blk_lba,
+    input  wire         m_blk_done,
+    input  wire         m_blk_err,
+    input  wire         m_blk_idle,
+    output logic [11:0] m_blk_addr,
+    output logic        m_blk_we,
+    output logic  [7:0] m_blk_wdata,
+    input  wire   [7:0] m_blk_rdata,
+
     output logic        speaker,
     output logic  [7:0] post_code,
 
@@ -58,15 +89,15 @@ module xt_machine (
     // =====================================================================
     // Clock enables
 
-    logic [2:0] div8;
+    logic [3:0] divo;
     logic [1:0] div3;
     logic [2:0] div6;
     logic       osc_ce, cpu_clk, timer_clk;
     logic       cpu_ce_pos, cpu_ce_neg, pclk_ce;
 
     always_ff @(posedge clk) begin
-        div8 <= div8 + 1'b1;
-        osc_ce <= div8 == 3'd6;
+        divo <= divo == 4'(OSC_DIV - 1) ? 4'd0 : divo + 1'b1;
+        osc_ce <= divo == 4'(OSC_DIV - 2);
         cpu_ce_pos <= 0;
         cpu_ce_neg <= 0;
         pclk_ce <= 0;
@@ -81,7 +112,7 @@ module xt_machine (
         if (pclk_ce)
             timer_clk <= !timer_clk;
         if (rst) begin
-            div8 <= 0;
+            divo <= 0;
             div3 <= 0;
             div6 <= 0;
             cpu_clk <= 0;
@@ -182,7 +213,10 @@ module xt_machine (
 
     // Memory decode
     wire sel_ram  = cyc_addr < 20'ha0000;
-    wire sel_cga  = cyc_addr[19:15] == 5'b10111;        // B8000-BFFFF
+    wire sel_b0   = cyc_addr[19:16] == 4'hb;            // B0000-BFFFF
+    logic mda_mem_sel;                                  // Hercules claims it
+    wire sel_mda  = sel_b0 && mda_mem_sel;
+    wire sel_cga  = cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
     wire sel_romc = cyc_addr[19:15] == 5'b11001;        // C8000-CFFFF
     wire sel_romf = cyc_addr[19:16] == 4'hf;            // F0000-FFFFF
 
@@ -194,11 +228,12 @@ module xt_machine (
     wire sel_page = port[9:4] == 6'h08;
     wire sel_nmi  = port[9:4] == 6'h0a;
     wire sel_cgai = port[9:4] == 6'h3d;
+    wire sel_mdai = port[9:4] == 6'h3b;
+    wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
 
     // =====================================================================
     // Memory
 
-    logic [7:0] ram [0:20'h9ffff];
     logic [7:0] rom_c [0:16'h7fff];
     logic [7:0] rom_f [0:16'hffff];
     logic [7:0] ram_q, romc_q, romf_q;
@@ -208,13 +243,16 @@ module xt_machine (
         for (int i = 0; i < 65536; i++) rom_f[i] = 8'hff;
     end
 
-    always_ff @(posedge clk) begin
-        if (mem_wr && sel_ram)
-            ram[cyc_addr] <= wr_data;
-        else if (ld_we && !ld_font && ld_addr < 20'ha0000)
-            ram[ld_addr] <= ld_data;
-        ram_q <= ram[cyc_addr < 20'ha0000 ? cyc_addr : 20'h0];
-    end
+    // RAM: one port, shared with the host load port (used while the CPU is
+    // held in reset)
+    wire ld_ram = ld_we && !ld_font && ld_addr < 20'ha0000;
+    byte_ram #(.BYTES(655360), .READ_LATENCY(2)) ram (
+        .clk(clk),
+        .addr(ld_ram ? ld_addr : cyc_addr),
+        .we(ld_ram || (mem_wr && sel_ram)),
+        .wdata(ld_ram ? ld_data : wr_data),
+        .rdata(ram_q)
+    );
 
     always_ff @(posedge clk) begin
         if (ld_we && !ld_font && ld_addr[19:15] == 5'b11001)
@@ -321,16 +359,75 @@ module xt_machine (
     end
 
     // =====================================================================
-    // CGA
+    // Display cards
 
-    cga video (
+    logic        c_ce, c_hs, c_vs, c_blank, h_ce, h_hs, h_vs, h_blank;
+    logic [23:0] c_rgb, h_rgb;
+    logic  [7:0] mda_io_q, mda_mem_q;
+
+    cga cga_card (
         .clk(clk), .rst(rst), .dce(osc_ce),
         .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
         .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
         .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),
         .mem_rdata(cga_mem_q),
-        .font_wr(ld_we && ld_font), .font_a(ld_addr[10:0]), .font_wdata(ld_data),
-        .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb)
+        .font_wr(ld_we && ld_font && !ld_addr[12]), .font_a(ld_addr[10:0]),
+        .font_wdata(ld_data),
+        .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
+    );
+
+    // Hercules dot clock: 16.257 MHz from clk by a phase accumulator
+    localparam logic [31:0] MDA_INC = 32'(longint'(16.257e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] mda_phase;
+    logic        mda_ce;
+    always_ff @(posedge clk)
+        {mda_ce, mda_phase} <= {1'b0, mda_phase} + {1'b0, MDA_INC};
+
+    mda #(.HERCULES(1)) mda_card (
+        .clk(clk), .rst(rst), .dce(mda_ce),
+        .io_wr(io_wr && sel_mdai && wr_cnt == 2), .io_rd(io_rd && sel_mdai),
+        .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(mda_io_q),
+        .mem_wr(mem_wr && sel_mda), .mem_a(cyc_addr[15:0]), .mem_wdata(wr_data),
+        .mem_rdata(mda_mem_q), .mem_sel(mda_mem_sel),
+        .font_wr(ld_we && ld_font && ld_addr[12]), .font_a(ld_addr[11:0]),
+        .font_wdata(ld_data),
+        .ce(h_ce), .hs(h_hs), .vs(h_vs), .blank(h_blank), .rgb(h_rgb)
+    );
+
+    // The primary display (SW1 bits 5-4 = 11: monochrome)
+    wire mono = sw1[5:4] == 2'b11;
+    assign vid_ce    = mono ? h_ce    : c_ce;
+    assign vid_hs    = mono ? h_hs    : c_hs;
+    assign vid_vs    = mono ? h_vs    : c_vs;
+    assign vid_blank = mono ? h_blank : c_blank;
+    assign vid_rgb   = mono ? h_rgb   : c_rgb;
+
+    // =====================================================================
+    // XT-IDE and disk
+
+    logic [7:0]  ide_q;
+    logic        ide_cs1, ide_cs3, ide_rd_n, ide_wr_n;
+    logic [2:0]  ide_a;
+    logic [15:0] ide_wdata, ide_rdata;
+
+    xtide xtide (
+        .clk(clk), .rst(rst), .mode(2'd2),
+        .cs(io_cyc && sel_ide), .a(port[4:0]),
+        .ior_n(!(io_rd && sel_ide)), .iow_n(!(io_wr && sel_ide)),
+        .wdata(wr_data), .rdata(ide_q),
+        .ide_cs1(ide_cs1), .ide_cs3(ide_cs3), .ide_a(ide_a),
+        .ide_rd_n(ide_rd_n), .ide_wr_n(ide_wr_n),
+        .ide_wdata(ide_wdata), .ide_rdata(ide_rdata)
+    );
+
+    ata_disk #(.DEV(2'd2)) hd (
+        .clk(clk), .rst(rst), .sectors(hd_sectors),
+        .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
+        .wdata(ide_wdata), .rdata(ide_rdata), .irq(),
+        .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
+        .m_count(m_blk_count), .m_lba(m_blk_lba), .m_done(m_blk_done),
+        .m_err(m_blk_err), .m_idle(m_blk_idle), .m_addr(m_blk_addr),
+        .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
     );
 
     // =====================================================================
@@ -341,6 +438,7 @@ module xt_machine (
         case (cyc_type)
         S_CODE, S_MEMR:
             if (sel_ram)       din = ram_q;
+            else if (sel_mda)  din = mda_mem_q;
             else if (sel_cga)  din = cga_mem_q;
             else if (sel_romc) din = romc_q;
             else if (sel_romf) din = romf_q;
@@ -350,6 +448,8 @@ module xt_machine (
             else if (sel_ppi)  din = ppi_q;
             else if (sel_dma)  din = dma_q;
             else if (sel_cgai) din = cga_io_q;
+            else if (sel_mdai) din = mda_io_q;
+            else if (sel_ide)  din = ide_q;
         S_INTA:
             din = pic_q;
         default: ;

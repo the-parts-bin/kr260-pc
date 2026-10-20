@@ -7,9 +7,12 @@
 #   make cpu8088 [OPS="00 01 ..."] [N=200]
 #                    SingleStepTests 8088 suite on MCL86 (register level),
 #                    N tests per opcode (all opcodes if OPS is not given)
-#   make xt [MS=2000] [XTFLAGS=--warm]
-#                    XT machine with GLaBIOS: POST codes, video frames in
-#                    out/xt (--warm skips the memory test)
+#   make xt [MS=2000] [XTFLAGS=--warm] [HD=disk.img]
+#                    XT machine with GLaBIOS and the XTIDE Universal BIOS,
+#                    booting HD (default: a boot sector that prints a line);
+#                    video frames in out/xt (--warm skips the memory test)
+#   make xt-freedos [FD_MS=20000]
+#                    the same with a FreeDOS disk (tools/dosimg)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -36,7 +39,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell cpu8088 xt clean
+.PHONY: shell cpu8088 xt xt-freedos clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -83,17 +86,39 @@ XT_RTL   := $(MCL86) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8255/HDL/*.sv)) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
             $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
-            $(ROOT)/rtl/chipset/xt/xt_kbd.sv $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
+            $(ROOT)/rtl/video/mda/mda.sv \
+            $(ROOT)/rtl/chipset/xt/xt_kbd.sv \
+            $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
+            $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
+            $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
 XT_INC   := -I$(KF)/KF8259/HDL -I$(KF)/KF8253/HDL -I$(KF)/KF8255/HDL -I$(KF)/KF8237/HDL
 BIOS     := $(CACHE)/bios/GLABIOS_0.4.2_8X.ROM
 FONT     := $(CACHE)/fonts/cga8x8.bin
+MDAFONT  := $(CACHE)/fonts/mda8x14.bin
 
 $(BIOS):
 	$(ROOT)/scripts/fetch.sh bios/GLABIOS_0.4.2_8X.ROM
 
+XUB      := $(CACHE)/roms/ide_xt_r638.rom
+
+$(XUB):
+	$(ROOT)/scripts/fetch.sh roms/ide_xt_r638.bin
+	python3 -I $(ROOT)/scripts/mkoptrom.py $(CACHE)/roms/ide_xt_r638.bin $@
+
+# Test disk: 4 MiB with a boot sector that prints a line
+out/hello.img: xt/hello_mbr.asm
+	mkdir -p out
+	nasm -f bin -o out/hello_mbr.bin $<
+	dd if=/dev/zero of=$@ bs=1M count=4 status=none
+	dd if=out/hello_mbr.bin of=$@ conv=notrunc status=none
+
 $(FONT):
 	$(ROOT)/scripts/fetch.sh fonts/int10_memory.cpp
 	python3 -I $(ROOT)/scripts/mkfont.py $(CACHE)/fonts/int10_memory.cpp int10_font_08 $@
+
+$(MDAFONT):
+	$(ROOT)/scripts/fetch.sh fonts/int10_memory.cpp
+	python3 -I $(ROOT)/scripts/mkfont.py $(CACHE)/fonts/int10_memory.cpp int10_font_14 $@ 16
 
 obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 	mkdir -p obj/xt
@@ -104,7 +129,20 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 
 MS ?= 2000
 
-xt: obj/xt/Vtb_xt $(BIOS) $(FONT)
+HD ?= out/hello.img
+
+xt: obj/xt/Vtb_xt $(BIOS) $(FONT) $(MDAFONT) $(XUB) $(HD)
 	rm -rf out/xt && mkdir -p out/xt
-	cd obj/xt && ./Vtb_xt --rom $(BIOS)@fe000 --font $(FONT) --ms $(MS) --frames ../../out/xt --every 25 $(XTFLAGS)
+	cd obj/xt && ./Vtb_xt --rom $(BIOS)@fe000 --rom $(XUB)@c8000 --font $(FONT) --mdafont $(MDAFONT) \
+		--hd $(abspath $(HD)) --ms $(MS) --frames ../../out/xt --every 25 $(XTFLAGS)
 	for f in out/xt/*.ppm; do convert "$$f" "$${f%.ppm}.png" && rm "$$f"; done
+
+FREEDOS := $(ROOT)/tools/dosimg/out/freedos.img
+
+$(FREEDOS):
+	$(MAKE) -C $(ROOT)/tools/dosimg freedos
+
+FD_MS ?= 20000
+
+xt-freedos: $(FREEDOS)
+	$(MAKE) xt HD=$(abspath $(FREEDOS)) MS=$(FD_MS) XTFLAGS=--warm

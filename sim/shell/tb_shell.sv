@@ -126,6 +126,8 @@ module tb_shell (
         .m_blk_lba(b_lba), .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),
         .m_blk_addr(b_addr), .m_blk_we(b_we), .m_blk_wdata(b_wdata), .m_blk_rdata(b_rdata),
         .irq(irq),
+        .m_rst_o(), .m_cfg0(), .m_cfg1(), .m_post(8'd0),
+        .m_ld_we(), .m_ld_font(), .m_ld_addr(), .m_ld_data(),
         .vid_clk(vid_clk),
         .vid_hs_i(p_hs), .vid_vs_i(p_vs), .vid_de_i(p_de), .vid_pixel_i(p_pixel),
         .vid_hs_o(vid_hs), .vid_vs_o(vid_vs), .vid_de_o(vid_de), .vid_pixel_o(vid_pixel)

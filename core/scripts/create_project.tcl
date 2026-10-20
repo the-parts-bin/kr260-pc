@@ -3,7 +3,7 @@
 #   0x8000_0000  AXI GPIO for the R5s: channel 1 drives the two user LEDs,
 #                channel 2 reads the pl_counter cycle counter
 #   0x8001_0000  AXI GPIO: video_pattern control/status (R5 core 1)
-#   0x8002_0000  pc_shell registers (Linux, sw/kmod/pcshell.c)
+#   0x8002_0000  pc_core (shell) registers (Linux, sw/kmod/pcshell.c)
 # video_pattern generates the 1080p60 DisplayPort timing (clocked by
 # dp_video_ref_clk) and a test pattern; pc_shell replaces the pattern with
 # the captured picture (frame buffers in DDR through S_AXI_HP1_FPD) before
@@ -21,13 +21,21 @@ set_property board_connections {som240_1_connector xilinx.com:kr260_carrier:som2
 set_property target_language Verilog [current_project]
 
 set top [file normalize $root/..]
-add_files -norecurse [list \
+set cache [expr {[info exists ::env(PC_CACHE)] ? $::env(PC_CACHE) : "$top/cache"}]
+set pcxt $cache/pcxt/rtl
+if {![file exists $pcxt/8088/mcl86_ucode.mem]} {
+    error "$pcxt missing: run scripts/fetch.sh pcxt"
+}
+set kf $pcxt/KFPC-XT/HDL
+add_files -norecurse [concat [list \
     $root/rtl/pl_counter.v \
     $root/rtl/video_pattern.v \
+    $root/rtl/pc_core.v \
     $root/rtl/pc_shell.v \
     $root/rtl/shell_regs.sv \
     $top/rtl/common/cdc.sv \
     $top/rtl/common/async_fifo.sv \
+    $top/rtl/common/byte_ram.sv \
     $top/rtl/io/host_chan.sv \
     $top/rtl/io/blk_mailbox.sv \
     $top/rtl/video/monitor/raster_cdc.sv \
@@ -35,7 +43,24 @@ add_files -norecurse [list \
     $top/rtl/video/monitor/vmon_capture.sv \
     $top/rtl/video/monitor/vmon_scanout.sv \
     $top/rtl/video/testcard/testcard.sv \
-]
+    $top/rtl/video/cga/crtc6845.sv \
+    $top/rtl/video/cga/cga.sv \
+    $top/rtl/video/mda/mda.sv \
+    $top/rtl/chipset/xt/xt_kbd.sv \
+    $top/rtl/storage/ata_disk.sv \
+    $top/rtl/storage/xtide.sv \
+    $top/machines/xt/xt_machine.sv \
+    $pcxt/8088/mcl86_adder.sv \
+    $pcxt/8088/mcl86_ucode.sv \
+    $pcxt/8088/mcl86_eu_core.sv \
+    $pcxt/8088/mcl86_biu_max.sv \
+    $pcxt/8088/wrappers/i8088.sv \
+    $pcxt/8088/mcl86_ucode.mem \
+] [lsearch -all -inline -not [glob $kf/KF8259/HDL/*.sv $kf/KF8253/HDL/*.sv \
+    $kf/KF8255/HDL/*.sv $kf/KF8237/HDL/*.sv] *_inst.sv] [glob $kf/KF*/HDL/*.svh]]
+set_property include_dirs [list $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+    [current_fileset]
+
 add_files -fileset constrs_1 -norecurse [list $root/constraints/kr260.xdc $root/constraints/timing_impl.xdc]
 set_property USED_IN_SYNTHESIS false [get_files timing_impl.xdc]
 
@@ -94,7 +119,7 @@ make_bd_pins_external -name led [get_bd_pins gpio/gpio_io_o]
 # Live video into the DP subsystem through pc_shell; the pixel clock loops
 # PS -> PL -> PS
 create_bd_cell -type module -reference video_pattern vpg
-create_bd_cell -type module -reference pc_shell shell
+create_bd_cell -type module -reference pc_core shell
 connect_bd_net [get_bd_pins zynq_ps/dp_video_ref_clk] [get_bd_pins vpg/ref_clk]
 connect_bd_net [get_bd_pins vpg/vid_clk] [get_bd_pins zynq_ps/dp_video_in_clk] [get_bd_pins shell/vid_clk]
 connect_bd_net [get_bd_pins vpg/hsync] [get_bd_pins shell/vid_hs_i]
@@ -108,9 +133,17 @@ connect_bd_net [get_bd_pins shell/vid_pixel_o] [get_bd_pins zynq_ps/dp_live_vide
 
 # Shell registers at 0x8002_0000, frame buffers through S_AXI_HP1_FPD
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins shell/clk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk]
-# No machine yet: its clock inputs run from pl_clk0, its other inputs are
-# tied off (inactive)
-connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins shell/m_clk] [get_bd_pins shell/m_vid_clk]
+# The machine clock: 4 x 14.31818 MHz = 57.2727 MHz from pl_clk0 (the
+# wizard picks the MMCM settings; the result is within a few ppm)
+create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz mclk
+set_property -dict [list \
+    CONFIG.PRIM_IN_FREQ.VALUE_SRC PROPAGATED \
+    CONFIG.CLKOUT1_REQUESTED_OUT_FREQ 57.272727 \
+    CONFIG.USE_LOCKED false \
+    CONFIG.USE_RESET false \
+] [get_bd_cells mclk]
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins mclk/clk_in1]
+connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins shell/m_clk]
 connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins shell/resetn]
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Master /zynq_ps/M_AXI_HPM0_LPD Slave /shell/s_axi \

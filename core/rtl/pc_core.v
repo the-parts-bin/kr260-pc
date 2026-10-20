@@ -1,0 +1,201 @@
+// The FPGA application: the platform shell (pc_shell) and the emulated
+// machine, here the PC/XT (machines/xt). The machine runs on m_clk,
+// 4 x 14.31818 MHz = 57.2727 MHz.
+//
+// Verilog-2001 top level for the block design module reference; the ports
+// are pc_shell's, minus those between the shell and the machine.
+module pc_core (
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
+    input  wire         m_clk,
+
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_vid, ASSOCIATED_RESET resetn" *)
+    input  wire         clk,
+    input  wire         resetn,
+
+    // Registers
+    input  wire  [12:0] s_axi_awaddr,
+    input  wire   [2:0] s_axi_awprot,
+    input  wire         s_axi_awvalid,
+    output wire         s_axi_awready,
+    input  wire  [31:0] s_axi_wdata,
+    input  wire   [3:0] s_axi_wstrb,
+    input  wire         s_axi_wvalid,
+    output wire         s_axi_wready,
+    output wire   [1:0] s_axi_bresp,
+    output wire         s_axi_bvalid,
+    input  wire         s_axi_bready,
+    input  wire  [12:0] s_axi_araddr,
+    input  wire   [2:0] s_axi_arprot,
+    input  wire         s_axi_arvalid,
+    output wire         s_axi_arready,
+    output wire  [31:0] s_axi_rdata,
+    output wire   [1:0] s_axi_rresp,
+    output wire         s_axi_rvalid,
+    input  wire         s_axi_rready,
+
+    // Frame buffer memory (AXI4, 128 bit)
+    output wire  [39:0] m_axi_vid_awaddr,
+    output wire   [7:0] m_axi_vid_awlen,
+    output wire   [2:0] m_axi_vid_awsize,
+    output wire   [1:0] m_axi_vid_awburst,
+    output wire   [3:0] m_axi_vid_awcache,
+    output wire   [2:0] m_axi_vid_awprot,
+    output wire         m_axi_vid_awvalid,
+    input  wire         m_axi_vid_awready,
+    output wire [127:0] m_axi_vid_wdata,
+    output wire  [15:0] m_axi_vid_wstrb,
+    output wire         m_axi_vid_wlast,
+    output wire         m_axi_vid_wvalid,
+    input  wire         m_axi_vid_wready,
+    input  wire   [1:0] m_axi_vid_bresp,
+    input  wire         m_axi_vid_bvalid,
+    output wire         m_axi_vid_bready,
+    output wire  [39:0] m_axi_vid_araddr,
+    output wire   [7:0] m_axi_vid_arlen,
+    output wire   [2:0] m_axi_vid_arsize,
+    output wire   [1:0] m_axi_vid_arburst,
+    output wire   [3:0] m_axi_vid_arcache,
+    output wire   [2:0] m_axi_vid_arprot,
+    output wire         m_axi_vid_arvalid,
+    input  wire         m_axi_vid_arready,
+    input  wire [127:0] m_axi_vid_rdata,
+    input  wire   [1:0] m_axi_vid_rresp,
+    input  wire         m_axi_vid_rlast,
+    input  wire         m_axi_vid_rvalid,
+    output wire         m_axi_vid_rready,
+
+    // Raster from the machine's video card, in its clock domain
+
+    // Byte channels to the machine's devices, in the machine's clock domain
+    // (channel 0: keyboard, 1: mouse)
+
+    // Disk mailbox, machine side (m_clk domain), see blk_mailbox
+
+    // Machine control (m_clk domain): m_rst holds the machine in reset;
+    // m_cfg0/1 are quasi-static configuration words; the load port writes
+    // ROM, RAM or font bytes (while the machine is in reset)
+
+    // Interrupt to the PS: a disk request is pending
+    output wire         irq,
+
+    // Video: the output timing source (video_pattern) in, DP live video out
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 vid_clk CLK" *)
+    (* X_INTERFACE_PARAMETER = "FREQ_HZ 148500000" *)
+    input  wire         vid_clk,
+    input  wire         vid_hs_i,
+    input  wire         vid_vs_i,
+    input  wire         vid_de_i,
+    input  wire  [35:0] vid_pixel_i,
+    output wire         vid_hs_o,
+    output wire         vid_vs_o,
+    output wire         vid_de_o,
+    output wire  [35:0] vid_pixel_o
+);
+    wire        m_rst;
+    wire [31:0] m_cfg0, m_cfg1;
+    wire  [7:0] m_post;
+    wire        m_ld_we, m_ld_font;
+    wire [19:0] m_ld_addr;
+    wire  [7:0] m_ld_data;
+    wire        m_vid_ce, m_vid_hs, m_vid_vs, m_vid_blank;
+    wire [23:0] m_vid_rgb;
+    wire  [1:0] m_in_valid, m_out_ready;
+    wire [15:0] m_in_data;
+    wire        kbd_ready;
+    wire        m_blk_req, m_blk_write, m_blk_done, m_blk_err, m_blk_idle, m_blk_we;
+    wire  [1:0] m_blk_dev;
+    wire  [3:0] m_blk_count;
+    wire [31:0] m_blk_lba;
+    wire [11:0] m_blk_addr;
+    wire  [7:0] m_blk_wdata, m_blk_rdata;
+
+    pc_shell shell (
+        .clk(clk),
+        .resetn(resetn),
+        .s_axi_awaddr(s_axi_awaddr),
+        .s_axi_awprot(s_axi_awprot),
+        .s_axi_awvalid(s_axi_awvalid),
+        .s_axi_awready(s_axi_awready),
+        .s_axi_wdata(s_axi_wdata),
+        .s_axi_wstrb(s_axi_wstrb),
+        .s_axi_wvalid(s_axi_wvalid),
+        .s_axi_wready(s_axi_wready),
+        .s_axi_bresp(s_axi_bresp),
+        .s_axi_bvalid(s_axi_bvalid),
+        .s_axi_bready(s_axi_bready),
+        .s_axi_araddr(s_axi_araddr),
+        .s_axi_arprot(s_axi_arprot),
+        .s_axi_arvalid(s_axi_arvalid),
+        .s_axi_arready(s_axi_arready),
+        .s_axi_rdata(s_axi_rdata),
+        .s_axi_rresp(s_axi_rresp),
+        .s_axi_rvalid(s_axi_rvalid),
+        .s_axi_rready(s_axi_rready),
+        .m_axi_vid_awaddr(m_axi_vid_awaddr),
+        .m_axi_vid_awlen(m_axi_vid_awlen),
+        .m_axi_vid_awsize(m_axi_vid_awsize),
+        .m_axi_vid_awburst(m_axi_vid_awburst),
+        .m_axi_vid_awcache(m_axi_vid_awcache),
+        .m_axi_vid_awprot(m_axi_vid_awprot),
+        .m_axi_vid_awvalid(m_axi_vid_awvalid),
+        .m_axi_vid_awready(m_axi_vid_awready),
+        .m_axi_vid_wdata(m_axi_vid_wdata),
+        .m_axi_vid_wstrb(m_axi_vid_wstrb),
+        .m_axi_vid_wlast(m_axi_vid_wlast),
+        .m_axi_vid_wvalid(m_axi_vid_wvalid),
+        .m_axi_vid_wready(m_axi_vid_wready),
+        .m_axi_vid_bresp(m_axi_vid_bresp),
+        .m_axi_vid_bvalid(m_axi_vid_bvalid),
+        .m_axi_vid_bready(m_axi_vid_bready),
+        .m_axi_vid_araddr(m_axi_vid_araddr),
+        .m_axi_vid_arlen(m_axi_vid_arlen),
+        .m_axi_vid_arsize(m_axi_vid_arsize),
+        .m_axi_vid_arburst(m_axi_vid_arburst),
+        .m_axi_vid_arcache(m_axi_vid_arcache),
+        .m_axi_vid_arprot(m_axi_vid_arprot),
+        .m_axi_vid_arvalid(m_axi_vid_arvalid),
+        .m_axi_vid_arready(m_axi_vid_arready),
+        .m_axi_vid_rdata(m_axi_vid_rdata),
+        .m_axi_vid_rresp(m_axi_vid_rresp),
+        .m_axi_vid_rlast(m_axi_vid_rlast),
+        .m_axi_vid_rvalid(m_axi_vid_rvalid),
+        .m_axi_vid_rready(m_axi_vid_rready),
+        .irq(irq),
+        .vid_clk(vid_clk),
+        .vid_hs_i(vid_hs_i),
+        .vid_vs_i(vid_vs_i),
+        .vid_de_i(vid_de_i),
+        .vid_pixel_i(vid_pixel_i),
+        .vid_hs_o(vid_hs_o),
+        .vid_vs_o(vid_vs_o),
+        .vid_de_o(vid_de_o),
+        .vid_pixel_o(vid_pixel_o),
+        .m_vid_clk(m_clk), .m_vid_ce(m_vid_ce), .m_vid_hs(m_vid_hs), .m_vid_vs(m_vid_vs),
+        .m_vid_blank(m_vid_blank), .m_vid_rgb(m_vid_rgb),
+        .m_clk(m_clk), .m_in_valid(m_in_valid), .m_in_data(m_in_data),
+        .m_in_ready({1'b0, kbd_ready}), .m_out_valid(2'b00), .m_out_data(16'd0),
+        .m_out_ready(m_out_ready),
+        .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
+        .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
+        .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_post(m_post),
+        .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data)
+    );
+
+    xt_machine #(.OSC_DIV(4)) machine (
+        .clk(m_clk), .rst(m_rst),
+        .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr(m_ld_addr), .ld_data(m_ld_data),
+        .sw1(m_cfg0[7:0]),
+        .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
+        .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
+        .vid_rgb(m_vid_rgb),
+        .hd_sectors(m_cfg1[27:0]),
+        .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
+        .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
+        .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .speaker(), .post_code(m_post),
+        .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data()
+    );
+endmodule

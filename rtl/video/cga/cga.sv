@@ -185,39 +185,37 @@ module cga (
     // The pixel at the current dot of the displayed character
     wire  [3:0] pdot = dot;
     logic [3:0] px;             // RGBI
+    logic [2:0] bit_i;          // text: glyph bit
+    logic       fg_on;
+    logic       b;              // 640: pixel bit
+    logic [1:0] p;              // 320: pixel value
+    logic [2:0] pi;             // 320: pixel within the word
     always_comb begin
-        if (!gfx) begin
-            // Text: 80 columns one dot per glyph bit, 40 columns two
-            logic [2:0] bit_i;
-            logic fg_on;
-            logic [3:0] fg, bg;
-            bit_i = hres ? 3'd7 - pdot[2:0] : 3'd7 - pdot[3:1];
-            fg = c_attr[3:0];
-            bg = blink_en ? {1'b0, c_attr[6:4]} : c_attr[7:4];
-            fg_on = glyph[bit_i];
-            if (blink_en && c_attr[7] && !blink_cnt[4])
-                fg_on = 0;
-            if (c_cursor)
-                fg_on = 1;
-            px = fg_on ? fg : bg;
-        end else if (hres_gfx) begin
-            // 640x200: one bit per dot, foreground from the colour register
-            logic b;
-            b = pdot[3] ? c_attr[7 - pdot[2:0]] : c_chr[7 - pdot[2:0]];
+        // Text: 80 columns one dot per glyph bit, 40 columns two
+        bit_i = hres ? 3'd7 - pdot[2:0] : 3'd7 - pdot[3:1];
+        fg_on = glyph[bit_i];
+        if (blink_en && c_attr[7] && !blink_cnt[4])
+            fg_on = 0;
+        if (c_cursor)
+            fg_on = 1;
+
+        // 640x200: one bit per dot, foreground from the colour register
+        b = pdot[3] ? c_attr[3'd7 - pdot[2:0]] : c_chr[3'd7 - pdot[2:0]];
+
+        // 320x200: two bits per pixel, two dots per pixel
+        pi = pdot[3:1];
+        p = pi[2] ? c_attr[3'd7 - {pi[1:0], 1'b0} -: 2] : c_chr[3'd7 - {pi[1:0], 1'b0} -: 2];
+
+        if (!gfx)
+            px = fg_on ? c_attr[3:0] : (blink_en ? {1'b0, c_attr[6:4]} : c_attr[7:4]);
+        else if (hres_gfx)
             px = b ? color[3:0] : 4'd0;
-        end else begin
-            // 320x200: two bits per pixel, two dots per pixel
-            logic [1:0] p;
-            logic [2:0] pi;
-            pi = pdot[3:1];             // pixel 0..7 within the word
-            p = pi[2] ? c_attr[7 - 2*pi[1:0] -: 2] : c_chr[7 - 2*pi[1:0] -: 2];
-            // Palette 0: green/red/brown, 1: cyan/magenta/white, with the
-            // colour burst off (B/W) and palette 0: cyan/red/white
-            if (p == 0)
-                px = color[3:0];
-            else
-                px = {color[4], p[1], p[0], color[5] ? 1'b1 : bw && p[0]};
-        end
+        // Palette 0: green/red/brown, 1: cyan/magenta/white, with the
+        // colour burst off (B/W) and palette 0: cyan/red/white
+        else if (p == 0)
+            px = color[3:0];
+        else
+            px = {color[4], p[1], p[0], color[5] ? 1'b1 : bw && p[0]};
     end
 
     // RGBI to 24-bit, with the 5153 monitor's brown

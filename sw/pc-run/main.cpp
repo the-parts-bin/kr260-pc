@@ -1,12 +1,16 @@
-// pc-run: runs the board side of an emulated PC. It serves the disk images
-// to the machine's disk controllers (disk mailbox) and feeds keyboard and
-// mouse input from Linux input devices into the machine (byte channels 0
-// and 1).
+// pc-run: runs the board side of an emulated PC. It loads the machine's
+// ROMs and character generator, configures and starts it, then serves the
+// disk images to its disk controllers (disk mailbox) and feeds keyboard and
+// mouse input from Linux input devices into it (byte channels 0 and 1).
 //
-//   pc-run [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
+//   pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]
+//          [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
+// Without --rom the machine is not touched (only disks and input are
+// served). On exit the machine is held in reset and the display returns to
+// the test card.
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -82,8 +86,36 @@ std::vector<InputDev> open_inputs(bool grab)
 void usage()
 {
 	fprintf(stderr,
-		"usage: pc-run [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
+		"usage: pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]\n"
+		"              [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n");
+}
+
+bool read_file(const std::string &path, std::vector<uint8_t> &data)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) {
+		perror(path.c_str());
+		return false;
+	}
+	uint8_t buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		data.insert(data.end(), buf, buf + n);
+	fclose(f);
+	return true;
+}
+
+// Writes bytes through the shell's load port (the machine must be in reset)
+void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data)
+{
+	regs.write(reg::LD_ADDR, addr | (font ? 0x80000000u : 0));
+	for (size_t i = 0; i < data.size(); i++) {
+		if ((i & 7) == 0)
+			while (regs.read(reg::LD_STATUS) & 1) {
+			}
+		regs.write(reg::LD_DATA, data[i]);
+	}
 }
 
 }  // namespace
@@ -92,13 +124,30 @@ int main(int argc, char **argv)
 {
 	const char *images[DiskService::DEVICES] = {};
 	bool read_only = false, grab = false, use_mouse = true;
+	std::vector<std::pair<std::string, uint32_t>> roms;
+	std::string font, mdafont;
+	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	Scancodes kbd = Scancodes::XT83;
 	MouseProtocol mouse = MouseProtocol::Microsoft;
 
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		bool has_arg = i + 1 < argc;
-		if ((a == "--fd0" || a == "--fd1" || a == "--hd0" || a == "--hd1") && has_arg) {
+		if (a == "--rom" && has_arg) {
+			std::string r = argv[++i];
+			size_t at = r.rfind('@');
+			if (at == std::string::npos) {
+				usage();
+				return 2;
+			}
+			roms.push_back({ r.substr(0, at), uint32_t(strtoul(r.c_str() + at + 1, nullptr, 16)) });
+		} else if (a == "--font" && has_arg) {
+			font = argv[++i];
+		} else if (a == "--mdafont" && has_arg) {
+			mdafont = argv[++i];
+		} else if (a == "--sw1" && has_arg) {
+			sw1 = strtoul(argv[++i], nullptr, 16);
+		} else if ((a == "--fd0" || a == "--fd1" || a == "--hd0" || a == "--hd1") && has_arg) {
 			unsigned dev = (a[2] == 'h' ? 2 : 0) + (a[4] - '0');
 			images[dev] = argv[++i];
 		} else if (a == "--ro") {
@@ -137,6 +186,37 @@ int main(int argc, char **argv)
 		printf("disk %u: %s, %llu sectors%s\n", dev, images[dev],
 		       (unsigned long long)img->sectors(), img->read_only() ? ", read-only" : "");
 		disks.attach(dev, std::move(img));
+	}
+
+	// Machine bring-up: reset, ROMs and font, configuration, video from the
+	// machine, run
+	if (!roms.empty()) {
+		shell.write(reg::MACH_CTRL, 0);
+		for (auto &[path, addr] : roms) {
+			std::vector<uint8_t> d;
+			if (!read_file(path, d))
+				return 1;
+			load(shell, addr, false, d);
+			printf("rom: %s at %05x\n", path.c_str(), addr);
+		}
+		// Character generators: CGA at font address 0, MDA at 1000h
+		for (auto &[path, base] : { std::pair<std::string, uint32_t>{ font, 0 }, { mdafont, 0x1000 } }) {
+			if (path.empty())
+				continue;
+			std::vector<uint8_t> d;
+			if (!read_file(path, d))
+				return 1;
+			load(shell, base, true, d);
+		}
+		DiskImage *hd0 = disks.image(2);
+		shell.write(reg::MACH_CFG0, sw1);
+		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
+		shell.write(reg::CTRL, 0);
+		shell.write(reg::FB_LO, uint32_t(shell.buffer_phys()));
+		shell.write(reg::FB_HI, uint32_t(shell.buffer_phys() >> 32));
+		shell.write(reg::CTRL, 3);      // capture + scanout, raster from the machine
+		shell.write(reg::MACH_CTRL, 1);
+		printf("machine running\n");
 	}
 
 	std::vector<InputDev> inputs = open_inputs(grab);
@@ -203,6 +283,10 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (!roms.empty()) {
+		shell.write(reg::MACH_CTRL, 0);
+		shell.write(reg::CTRL, 7);      // back to the test card
+	}
 	for (const InputDev &d : inputs) {
 		if (grab)
 			ioctl(d.fd, EVIOCGRAB, 0);

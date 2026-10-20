@@ -1,0 +1,7 @@
+config BR2_PACKAGE_PC_ROMS
+	bool "pc-roms"
+	help
+	  Open firmware for the emulated machines, installed into
+	  /usr/share/pc: GLaBIOS (XT BIOS), the XTIDE Universal BIOS and the
+	  8x8 character generator. Fetched with scripts/fetch.sh (pinned,
+	  checksummed) into the repository's cache when building.

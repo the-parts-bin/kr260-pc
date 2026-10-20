@@ -39,6 +39,13 @@
 //                       [7:4] sectors (1-8)
 //   0x0A4 BLK_LBA       its first sector
 //   0x0A8 BLK_DONE      write: request handled, [0] error
+//   0x0B0 MACH_CTRL     [0] machine running (0: held in reset)
+//   0x0B4 MACH_CFG0     machine configuration word 0 (XT: [7:0] switches)
+//   0x0B8 MACH_CFG1     machine configuration word 1 (XT: disk sectors)
+//   0x0BC MACH_STATUS   [7:0] last POST code (port 80h)
+//   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
+//   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
+//   0x0C8 LD_STATUS     [0] load FIFO full
 //   0x1000-0x1FFF       sector buffer (see blk_mailbox)
 //
 // Clocks are the 100 MHz AXI clock. The test card defaults to IBM CGA
@@ -118,8 +125,20 @@ module shell_regs #(
     output logic  [9:0] blk_addr,
     output logic        blk_we,
     output logic [31:0] blk_wdata,
-    input  wire  [31:0] blk_rdata
+    input  wire  [31:0] blk_rdata,
+
+    // Machine control
+    output logic        mach_run,
+    output logic [31:0] mach_cfg0,
+    output logic [31:0] mach_cfg1,
+    input  wire   [7:0] mach_post,
+    output logic        ld_push,
+    output logic [20:0] ld_word,        // {font, address}
+    output logic  [7:0] ld_byte,
+    input  wire         ld_full
 );
+    logic [19:0] ld_addr;
+    logic        ld_font;
     logic [31:0] scratch;
 
     // Write: take address and data together. The sector buffer has one
@@ -139,6 +158,7 @@ module shell_regs #(
     always_ff @(posedge clk) begin
         chan_in_push <= 0;
         blk_ack <= 0;
+        ld_push <= 0;
         if (s_axi_bvalid && s_axi_bready)
             s_axi_bvalid <= 0;
         if (wr) begin
@@ -147,6 +167,16 @@ module shell_regs #(
             10'h02a: begin
                 blk_ack <= 1;
                 blk_err <= s_axi_wdata[0];
+            end
+            10'h02c: mach_run <= s_axi_wdata[0];
+            10'h02d: mach_cfg0 <= s_axi_wdata;
+            10'h02e: mach_cfg1 <= s_axi_wdata;
+            10'h030: {ld_font, ld_addr} <= {s_axi_wdata[31], s_axi_wdata[19:0]};
+            10'h031: begin
+                ld_push <= 1;
+                ld_word <= {ld_font, ld_addr};
+                ld_byte <= s_axi_wdata[7:0];
+                ld_addr <= ld_addr + 1'b1;
             end
             10'h020, 10'h021: begin
                 chan_in_push[s_axi_awaddr[2]] <= 1;
@@ -175,6 +205,12 @@ module shell_regs #(
             chan_in_push <= 0;
             blk_ack <= 0;
             blk_err <= 0;
+            ld_push <= 0;
+            ld_addr <= 0;
+            ld_font <= 0;
+            mach_run <= 0;
+            mach_cfg0 <= 0;
+            mach_cfg1 <= 0;
             cap_en <= 0;
             scan_en <= 0;
             tc_en <= 0;
@@ -255,6 +291,12 @@ module shell_regs #(
             10'h024: s_axi_rdata <= {16'd0, chan_in_free};
             10'h028: s_axi_rdata <= {24'd0, blk_count, blk_dev, blk_write, blk_pending};
             10'h029: s_axi_rdata <= blk_lba;
+            10'h02c: s_axi_rdata <= {31'd0, mach_run};
+            10'h02d: s_axi_rdata <= mach_cfg0;
+            10'h02e: s_axi_rdata <= mach_cfg1;
+            10'h02f: s_axi_rdata <= {24'd0, mach_post};
+            10'h030: s_axi_rdata <= {ld_font, 11'd0, ld_addr};
+            10'h032: s_axi_rdata <= {31'd0, ld_full};
             default: s_axi_rdata <= 0;
             endcase
         end
