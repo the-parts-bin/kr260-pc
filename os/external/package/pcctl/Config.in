@@ -1,0 +1,5 @@
+config BR2_PACKAGE_PCCTL
+	bool "pcctl"
+	help
+	  Command line control of the PC platform shell (sw/pcctl):
+	  status, test card modes, frame dumps.

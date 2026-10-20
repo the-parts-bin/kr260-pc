@@ -1,9 +1,14 @@
 # Creates the Vivado project in build/ with a block design containing the
-# Zynq UltraScale+ PS (KR260 board preset) and an AXI GPIO on M_AXI_HPM0_LPD
-# (0x8000_0000) for the R5s: channel 1 drives the two user LEDs, channel 2
-# reads the pl_counter cycle counter. video_pattern drives the DisplayPort
-# live video input (1080p60 test pattern, clocked by dp_video_ref_clk), which
-# Linux overlays with its graphics plane.
+# Zynq UltraScale+ PS (KR260 board preset) and, on M_AXI_HPM0_LPD:
+#   0x8000_0000  AXI GPIO for the R5s: channel 1 drives the two user LEDs,
+#                channel 2 reads the pl_counter cycle counter
+#   0x8001_0000  AXI GPIO: video_pattern control/status (R5 core 1)
+#   0x8002_0000  pc_shell registers (Linux, sw/kmod/pcshell.c)
+# video_pattern generates the 1080p60 DisplayPort timing (clocked by
+# dp_video_ref_clk) and a test pattern; pc_shell replaces the pattern with
+# the captured picture (frame buffers in DDR through S_AXI_HP1_FPD) before
+# it reaches the DP live video input, which Linux overlays with its graphics
+# plane.
 #   vivado -mode batch -source scripts/create_project.tcl
 
 set root  [file normalize [file dirname [info script]]/..]
@@ -15,7 +20,18 @@ set_property board_part xilinx.com:kr260_som:part0:2.0 [current_project]
 set_property board_connections {som240_1_connector xilinx.com:kr260_carrier:som240_1_connector:2.0 som240_2_connector xilinx.com:kr260_carrier:som240_2_connector:2.0} [current_project]
 set_property target_language Verilog [current_project]
 
-add_files -norecurse [list $root/rtl/pl_counter.v $root/rtl/video_pattern.v]
+set top [file normalize $root/..]
+add_files -norecurse [list \
+    $root/rtl/pl_counter.v \
+    $root/rtl/video_pattern.v \
+    $root/rtl/pc_shell.v \
+    $root/rtl/shell_regs.sv \
+    $top/rtl/common/cdc.sv \
+    $top/rtl/video/monitor/vmon_pkg.sv \
+    $top/rtl/video/monitor/vmon_capture.sv \
+    $top/rtl/video/monitor/vmon_scanout.sv \
+    $top/rtl/video/testcard/testcard.sv \
+]
 add_files -fileset constrs_1 -norecurse [list $root/constraints/kr260.xdc $root/constraints/timing_impl.xdc]
 set_property USED_IN_SYNTHESIS false [get_files timing_impl.xdc]
 
@@ -25,11 +41,14 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e zynq_ps
 apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
     -config {apply_board_preset 1} [get_bd_cells zynq_ps]
 # Only the LPD master (M_AXI_HPM0_LPD), which the R5s reach with the lowest
-# latency
+# latency, and one 128-bit HP slave (S_AXI_HP1_FPD = GP3) for the frame
+# buffers
 set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP0 0 \
     CONFIG.PSU__USE__M_AXI_GP1 0 \
     CONFIG.PSU__USE__M_AXI_GP2 1 \
+    CONFIG.PSU__USE__S_AXI_GP3 1 \
+    CONFIG.PSU__SAXIGP3__DATA_WIDTH 128 \
     CONFIG.PSU__USE__VIDEO 1 \
     CONFIG.PSU__CRF_APB__DP_VIDEO_REF_CTRL__FREQMHZ 148.5 \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
@@ -68,14 +87,32 @@ connect_bd_net [get_bd_pins counter/count] [get_bd_pins gpio/gpio2_io_i]
 
 make_bd_pins_external -name led [get_bd_pins gpio/gpio_io_o]
 
-# Live video into the DP subsystem; the pixel clock loops PS -> PL -> PS
+# Live video into the DP subsystem through pc_shell; the pixel clock loops
+# PS -> PL -> PS
 create_bd_cell -type module -reference video_pattern vpg
+create_bd_cell -type module -reference pc_shell shell
 connect_bd_net [get_bd_pins zynq_ps/dp_video_ref_clk] [get_bd_pins vpg/ref_clk]
-connect_bd_net [get_bd_pins vpg/vid_clk] [get_bd_pins zynq_ps/dp_video_in_clk]
-connect_bd_net [get_bd_pins vpg/hsync] [get_bd_pins zynq_ps/dp_live_video_in_hsync]
-connect_bd_net [get_bd_pins vpg/vsync] [get_bd_pins zynq_ps/dp_live_video_in_vsync]
-connect_bd_net [get_bd_pins vpg/de] [get_bd_pins zynq_ps/dp_live_video_in_de]
-connect_bd_net [get_bd_pins vpg/pixel] [get_bd_pins zynq_ps/dp_live_video_in_pixel1]
+connect_bd_net [get_bd_pins vpg/vid_clk] [get_bd_pins zynq_ps/dp_video_in_clk] [get_bd_pins shell/vid_clk]
+connect_bd_net [get_bd_pins vpg/hsync] [get_bd_pins shell/vid_hs_i]
+connect_bd_net [get_bd_pins vpg/vsync] [get_bd_pins shell/vid_vs_i]
+connect_bd_net [get_bd_pins vpg/de] [get_bd_pins shell/vid_de_i]
+connect_bd_net [get_bd_pins vpg/pixel] [get_bd_pins shell/vid_pixel_i]
+connect_bd_net [get_bd_pins shell/vid_hs_o] [get_bd_pins zynq_ps/dp_live_video_in_hsync]
+connect_bd_net [get_bd_pins shell/vid_vs_o] [get_bd_pins zynq_ps/dp_live_video_in_vsync]
+connect_bd_net [get_bd_pins shell/vid_de_o] [get_bd_pins zynq_ps/dp_live_video_in_de]
+connect_bd_net [get_bd_pins shell/vid_pixel_o] [get_bd_pins zynq_ps/dp_live_video_in_pixel1]
+
+# Shell registers at 0x8002_0000, frame buffers through S_AXI_HP1_FPD
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins shell/clk] [get_bd_pins zynq_ps/saxihp1_fpd_aclk]
+connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins shell/resetn]
+apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
+    Master /zynq_ps/M_AXI_HPM0_LPD Slave /shell/s_axi \
+    Clk_master /zynq_ps/pl_clk0 Clk_slave /zynq_ps/pl_clk0 Clk_xbar /zynq_ps/pl_clk0 \
+    intc_ip Auto master_apm 0] [get_bd_intf_pins shell/s_axi]
+set_property offset 0x80020000 [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
+set_property range 4K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
+connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+assign_bd_address -target_address_space /shell/m_axi_vid [get_bd_addr_segs zynq_ps/SAXIGP3/*]
 # Video control/status at 0x8001_0000 (owned by R5 core 1):
 #   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio vpg_ctl

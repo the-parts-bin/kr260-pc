@@ -1,6 +1,7 @@
 // Device tree overlay that has the Linux FPGA manager load core.bin into the
-// PL and keeps the 100 MHz PL clock (pl_clk0) running. The AXI GPIO at
-// 0x80000000 is deliberately not described: it belongs to the R5s.
+// PL, keeps the 100 MHz PL clock (pl_clk0) running and binds the platform
+// shell's driver (sw/kmod/pcshell.c). The AXI GPIOs at 0x80000000 and
+// 0x80010000 are deliberately not described: they belong to the R5s.
 //
 // Applied at boot by /etc/init.d/S80pl.
 
@@ -20,12 +21,20 @@
 	};
 
 	/*
-	 * M_AXI_HPM0_LPD is 32 bits wide in this design. The Kria boot firmware
-	 * leaves it at 128 bits (AFIFS_SS2 = 0x200), which makes every register
-	 * but offset 0 read as zero.
+	 * Port widths, which the Kria boot firmware does not set for this
+	 * design. M_AXI_HPM0_LPD is 32 bits wide: left at 128 bits (AFIFS_SS2
+	 * = 0x200), every register but offset 0 reads as zero.
 	 */
 	afi0: afi0 {
 		compatible = "xlnx,afi-fpga";
-		config-afi = <15 0x000>;	/* AFIFS_SS2: 32-bit */
+		config-afi = <15 0x000>,	/* AFIFS_SS2 (HPM0_LPD): 32-bit */
+			     <6 0>, <7 0>;	/* AFIFM3 (S_AXI_HP1) rd/wr: 128-bit */
+	};
+
+	pcshell@80020000 {
+		compatible = "kr260,pc-shell";
+		reg = <0x0 0x80020000 0x0 0x1000>;
+		memory-region = <&pc_pool>;
+		buffer-size = <0x0 0x8000000>;	/* 128 MiB */
 	};
 };

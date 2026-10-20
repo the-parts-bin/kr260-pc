@@ -33,3 +33,7 @@ __pycache__/
 
 # Fetched third-party material (scripts/fetch.sh)
 /cache/
+
+# Simulation builds and outputs
+/sim/obj/
+/sim/out/

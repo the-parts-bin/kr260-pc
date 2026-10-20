@@ -1,0 +1,6 @@
+config BR2_PACKAGE_PCSHELL_KMOD
+	bool "pcshell-kmod"
+	depends on BR2_LINUX_KERNEL
+	help
+	  UIO driver for the PC platform shell in the PL (sw/kmod):
+	  maps its registers and a DMA buffer from a dedicated CMA pool.

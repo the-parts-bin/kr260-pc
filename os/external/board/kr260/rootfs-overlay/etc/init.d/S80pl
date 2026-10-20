@@ -1,8 +1,10 @@
 #!/bin/sh
 #
 # Loads the PL bitstream through the FPGA manager by applying its device
-# tree overlay (/lib/firmware/core.dtbo, which names core.bin), then switches
-# the DisplayPort to the PL's live video (shown under the graphics plane).
+# tree overlay (/lib/firmware/core.dtbo, which names core.bin), starts the
+# platform shell (pcctl start: test card -> capture -> scanout) once its
+# driver is up, then switches the DisplayPort to the PL's live video (shown
+# under the graphics plane).
 #
 
 OVERLAY=/lib/firmware/core.dtbo
@@ -21,6 +23,19 @@ live_video() {
 	fi
 }
 
+# The pcshell driver binds to the overlay's node (udev loads the module)
+start_shell() {
+	command -v pcctl >/dev/null || return 0
+	modprobe pcshell 2>/dev/null
+	i=0
+	until grep -qs pcshell /sys/class/uio/uio*/name; do
+		i=$((i + 1))
+		[ $i -lt 20 ] || { echo "pcshell driver did not appear"; return 1; }
+		usleep 100000
+	done
+	pcctl start
+}
+
 case "$1" in
 start)
 	[ -f "$OVERLAY" ] || exit 0
@@ -32,6 +47,7 @@ start)
 	if [ "$(cat "$CFG/status")" = applied ] &&
 	   [ "$(cat /sys/class/fpga_manager/fpga0/state)" = operating ]; then
 		echo OK
+		start_shell
 		live_video 1
 	else
 		echo FAIL
@@ -40,8 +56,9 @@ start)
 	;;
 stop)
 	# The R5s must stop touching the PL first (S90r5 stop sends "pl off"),
-	# and the display must stop using the PL's clock
+	# the display must stop using the PL's clock and the shell its DMA
 	live_video 0
+	command -v pcctl >/dev/null && pcctl stop 2>/dev/null
 	[ -d "$CFG" ] && rmdir "$CFG"
 	;;
 restart)

@@ -54,3 +54,6 @@ BR2_PACKAGE_SDL2_OPENGLES=y
 BR2_PACKAGE_KR260_UI=y
 # eudev provides libudev, which SDL2 needs to find (and hotplug) input devices
 BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_EUDEV=y
+# PC platform shell: UIO driver and control tool
+BR2_PACKAGE_PCSHELL_KMOD=y
+BR2_PACKAGE_PCCTL=y

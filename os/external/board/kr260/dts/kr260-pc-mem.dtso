@@ -1,0 +1,18 @@
+// Memory for the PC platform shell in the PL (frame buffers, later guest
+// RAM): a dedicated CMA pool below 2 GiB. Linux can use it for movable
+// pages while the shell's driver (sw/kmod/pcshell.c, bound through
+// core/dts/core.dtso) does not hold it.
+// Applied on top of the kernel's KR260 device tree by post-image.sh.
+
+/dts-v1/;
+/plugin/;
+
+&{/reserved-memory} {
+	pc_pool: pc-pool {
+		compatible = "shared-dma-pool";
+		reusable;
+		size = <0x0 0x10000000>;		/* 256 MiB */
+		alignment = <0x0 0x200000>;
+		alloc-ranges = <0x0 0x0 0x0 0x80000000>;
+	};
+};
