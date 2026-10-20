@@ -1,0 +1,15 @@
+# Third-party material that must not be committed to this repo (Intel
+# microcode recovered from silicon, vendor ROMs, ...). scripts/fetch.sh
+# downloads each entry into the cache directory (default: cache/).
+#
+#   name   git   <url>  <commit>    clone pinned to a commit (git verifies it)
+#   name   file  <url>  <sha256>    single file, checked against its sha256
+#
+# Entries are fetched into cache/<name>/ (git) or cache/<name> (file).
+
+# 80386 core built around the original Intel microcode. RTL is Apache-2.0;
+# ucode/PLA hex files are not covered by that licence.
+z386   git   https://github.com/nand2mario/z386.git   b8cd03f807af34d27841386ac7c4f092e742c9a1
+
+# 80486 core with x87 (successor of z386). Same licence split.
+z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd2c29ea0759ef83

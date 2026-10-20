@@ -296,17 +296,22 @@ abstraction first, then outward from the XT.
 
 ## 4. Decisions to make before M0/M1
 
-1. **Repository licence.** Much of the best material is GPL-3.0 (MiSTer cores,
-   jtopl, GLaBIOS, PCAT-286), and the nand2mario cores are Apache-2.0, which
-   can be combined into GPL-3.0 but not the other way round. The options are:
-   - GPL-3.0-or-later for the whole repo, which lets us include anything; or
-   - MIT/Apache for our own code, with GPL parts kept as optional submodules
-     and reimplemented when needed.
-2. **Original microcode.** z386/z486 ship a recovered Intel microcode ROM
-   (`ucode.hex`) that is explicitly **not** covered by their licence. That is
-   fine for personal use, but the repo should fetch it at build time rather
-   than commit it. The same applies to IBM BIOS/EGA/VGA ROMs (user-supplied,
-   with open fallbacks: GLaBIOS, SeaBIOS, LGPL VGABIOS).
+1. **Repository licence.** *Decided:* GPL-3.0-or-later (`LICENSE`). Much of
+   the best material is GPL-3.0 (MiSTer cores, jtopl, GLaBIOS, PCAT-286). The
+   MIT, BSD, LGPL and Apache-2.0 sources (MCL86, KFPC-XT, SPK286, z386/z486,
+   zSST, opl3_fpga) can all be combined into it. So can 86Box, DOSBox-X,
+   MAME and the Template_MiSTer `sys/` framework, which are all
+   GPL-2.0-or-later. These cannot: CC-BY-SA (graphics-gremlin) and repos with
+   no licence are reference only, and we reimplement from them rather than
+   copy. Patches to GPL-2.0-only projects (the Linux kernel,
+   `os/external/patches/linux/`) keep that project's licence.
+2. **Original microcode.** *Decided:* not committed. z386/z486 ship a
+   recovered Intel microcode ROM (`ucode.hex`, plus PLA tables) that is
+   explicitly **not** covered by their licence. `scripts/fetch.sh` fetches
+   such material, pinned in `scripts/fetch.manifest` (git commit or sha256),
+   into the uncommitted `cache/` directory (`PC_CACHE` overrides it). IBM
+   BIOS/EGA/VGA ROMs stay user-supplied in `roms/`. The open fallbacks
+   (GLaBIOS, SeaBIOS, LGPL VGABIOS) go into the manifest.
 3. **Reuse vs rewrite for the XT CPU.** Accepting MCL86 as-is may not reach
    cycle exactness (its microcode is its own design, not Intel's). The plan
    assumes we write an exact 8088 in M2 and keep MCL86 only for bring-up.
@@ -462,7 +467,7 @@ benchmarks), the MiSTer forum (ao486/PCXT threads), the
 core/              → platform/kr260/   shell: PS config, DDR bridge, scanout,
                                        audio out, mailboxes, constraints
 rtl/common/        bus abstraction, clock-enable generators, FIFOs, CDC
-rtl/cpu/{i8088,i286,i386,i486,p5}/     (third-party cores as submodules)
+rtl/cpu/{i8088,i286,i386,i486,p5}/     (third-party cores come from cache/)
 rtl/chipset/{xt,at,pci}/
 rtl/video/{crtc6845,mda_hgc,cga,ega,vga,et4000,cirrus,s3,voodoo}/
 rtl/video/monitor/ virtual monitor (raster capture), composite decoder
@@ -473,9 +478,8 @@ machines/{xt,at,386,486,p5}/   top-levels + build variants
 sim/               Verilator harness, MartyPC lockstep bridge, test runners
 sw/pc-run/         Linux daemon;  ui/ (existing) gains the OSD
 r5/                existing; device helpers later
-third_party/       git submodules (pinned)
-roms/              .gitignored; fetched or user-supplied
+scripts/fetch.sh   fetches third-party material listed in scripts/fetch.manifest
+cache/             .gitignored; filled by scripts/fetch.sh (CPU cores with
+                   non-free microcode, open BIOS builds)
+roms/              .gitignored; user-supplied (IBM and vendor ROMs)
 ```
-
-The repo is not under git yet. It should be before third-party submodules
-come in.
