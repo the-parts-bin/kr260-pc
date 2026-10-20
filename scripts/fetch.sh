@@ -27,11 +27,13 @@ wanted() {
 	[ "$only" = "  " ] || case $only in *" $1 "*) ;; *) return 1 ;; esac
 }
 
-# Clones $url at $rev into $dst; a no-op if it is already there
+# Clones $url at $rev into $dst; a no-op if it is already there. With
+# paths, only those directories are checked out (and downloaded).
 fetch_git() {
-	name=$1 url=$2 rev=$3 dst=$cache/$1
+	name=$1 url=$2 rev=$3 paths=$4 dst=$cache/$1
 	have=$(git -C "$dst" rev-parse -q --verify HEAD 2>/dev/null || true)
-	if [ "$have" = "$rev" ]; then
+	have_paths=$(cat "$dst/.git/fetch-paths" 2>/dev/null || true)
+	if [ "$have" = "$rev" ] && [ "$have_paths" = "$paths" ]; then
 		echo "$name: ok ($rev)"
 		return 0
 	fi
@@ -40,12 +42,26 @@ fetch_git() {
 		status=1
 		return 0
 	fi
-	echo "$name: fetching $url @ $rev"
-	[ -d "$dst/.git" ] || { rm -rf "$dst"; git init -q "$dst"; }
-	git -C "$dst" fetch -q --depth 1 "$url" "$rev"
+	echo "$name: fetching $url @ $rev${paths:+ ($paths)}"
+	if [ ! -d "$dst/.git" ]; then
+		rm -rf "$dst"
+		git init -q "$dst"
+		git -C "$dst" remote add origin "$url"
+	fi
+	if [ -n "$paths" ]; then
+		# Partial clone: blobs outside the paths are never downloaded
+		git -C "$dst" config remote.origin.promisor true
+		git -C "$dst" config remote.origin.partialclonefilter blob:none
+		git -C "$dst" sparse-checkout set --no-cone $(printf '/%s/ ' $(echo "$paths" | tr , ' '))
+		git -C "$dst" fetch -q --depth 1 --filter=blob:none origin "$rev"
+	else
+		git -C "$dst" sparse-checkout disable 2>/dev/null || true
+		git -C "$dst" fetch -q --depth 1 origin "$rev"
+	fi
 	git -C "$dst" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
 	git -C "$dst" clean -qfdx
-	git -C "$dst" submodule -q update --init --depth 1 --recursive
+	[ -n "$paths" ] || git -C "$dst" submodule -q update --init --depth 1 --recursive
+	echo "$paths" > "$dst/.git/fetch-paths"
 }
 
 # Downloads $url to $dst and checks its sha256
@@ -78,10 +94,10 @@ done
 mkdir -p "$cache"
 status=0
 grep -v '^[[:space:]]*\(#\|$\)' "$manifest" | {
-	while read -r name kind url ref; do
+	while read -r name kind url ref paths; do
 		wanted "$name" || continue
 		case $kind in
-		git)  fetch_git "$name" "$url" "$ref" ;;
+		git)  fetch_git "$name" "$url" "$ref" "$paths" ;;
 		file) fetch_file "$name" "$url" "$ref" ;;
 		*)    echo "$manifest: $name: unknown kind '$kind'" >&2; exit 1 ;;
 		esac

@@ -1,0 +1,360 @@
+// IBM PC/XT (5160) compatible machine, bring-up version (docs/PLAN.md, M1):
+// MCL86 8088, KFPC-XT chipset chips, CGA, XT keyboard interface.
+//
+// Everything runs in one clock, clk = 8 x 14.31818 MHz, with clock enables:
+//   osc  14.31818 MHz   (CGA dot clock)
+//   CLK  4.77 MHz       osc / 3, 33% duty, as from the 8284 (the CPU's pin
+//                       clock, edge-detected by MCL86)
+//   PCLK 2.386 MHz      CLK / 2; the 8253 counts at PCLK / 2 = 1.193 MHz
+//
+// Memory map: 00000-9FFFF RAM, B8000-BFFFF CGA (16 KiB, mirrored),
+// C8000-CFFFF option ROM (32 KiB), F0000-FFFFF system ROM (64 KiB). ROMs and
+// the CGA font are written by the host through the load port (ld_*):
+//   ld_font = 0: ld_addr is a physical address in RAM or a ROM area
+//   ld_font = 1: ld_addr[10:0] is a font byte (character * 8 + row)
+//
+// I/O: 00-0F 8237 DMA (registers only: no transfers yet), 20-21 8259 PIC,
+// 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
+// 3D0-3DF CGA. The last value written to port 80h is on post_code.
+//
+// Bus: the 8088 runs in maximum mode; its S2-S0 status is decoded here like
+// an 8288. No wait states yet, no DMA refresh (M2).
+`default_nettype none
+
+module xt_machine (
+    input  wire         clk,
+    input  wire         rst,
+
+    // Host load port (ROMs, font)
+    input  wire         ld_we,
+    input  wire         ld_font,
+    input  wire  [19:0] ld_addr,
+    input  wire   [7:0] ld_data,
+
+    input  wire   [7:0] sw1,            // configuration switch block 1
+
+    // Keyboard bytes from the host
+    input  wire         kbd_valid,
+    input  wire   [7:0] kbd_data,
+    output logic        kbd_ready,
+
+    // Raster (14.31818 MHz pixel enable)
+    output logic        vid_ce,
+    output logic        vid_hs,
+    output logic        vid_vs,
+    output logic        vid_blank,
+    output logic [23:0] vid_rgb,
+
+    output logic        speaker,
+    output logic  [7:0] post_code,
+
+    // Debug: one pulse per completed bus cycle, with its type, address and
+    // data (read: what the CPU got, write: what it wrote)
+    output logic        dbg_cyc,
+    output logic  [2:0] dbg_type,
+    output logic [19:0] dbg_addr,
+    output logic  [7:0] dbg_data
+);
+    // =====================================================================
+    // Clock enables
+
+    logic [2:0] div8;
+    logic [1:0] div3;
+    logic [2:0] div6;
+    logic       osc_ce, cpu_clk, timer_clk;
+    logic       cpu_ce_pos, cpu_ce_neg, pclk_ce;
+
+    always_ff @(posedge clk) begin
+        div8 <= div8 + 1'b1;
+        osc_ce <= div8 == 3'd6;
+        cpu_ce_pos <= 0;
+        cpu_ce_neg <= 0;
+        pclk_ce <= 0;
+        if (osc_ce) begin
+            div3 <= div3 == 2'd2 ? 2'd0 : div3 + 1'b1;
+            cpu_clk <= div3 == 2'd2;            // high for one osc in three
+            cpu_ce_pos <= div3 == 2'd2;
+            cpu_ce_neg <= div3 == 2'd0;
+            div6 <= div6 == 3'd5 ? 3'd0 : div6 + 1'b1;
+            pclk_ce <= div6 == 3'd5;
+        end
+        if (pclk_ce)
+            timer_clk <= !timer_clk;
+        if (rst) begin
+            div8 <= 0;
+            div3 <= 0;
+            div6 <= 0;
+            cpu_clk <= 0;
+            timer_clk <= 0;
+        end
+    end
+
+    // =====================================================================
+    // CPU
+
+    logic [19:0] ad;
+    logic  [7:0] dout, din;
+    logic  [2:0] status;
+    logic        intr;
+
+    i8088 cpu (
+        .CORE_CLK(clk), .CLK(cpu_clk), .RESET(rst),
+        .READY(1'b1), .INTR(intr), .NMI(1'b0),
+        .ad_out(ad), .dout(dout), .din(din),
+        .lock_n(), .s6_3_mux(), .s2_s0_out(status), .SEGMENT(), .biu_done(),
+        .cycle_accrate(1'b1),
+        .clock_cycle_counter_division_ratio(8'd0),
+        .clock_cycle_counter_decrement_value(8'd1),
+        .shift_read_timing(1'b0),
+        .is8086(1'b0), .fake286_flags(1'b0),
+        .word_read_request(), .word_write_request(), .data_bus_word_out(),
+        .data_bus_word(16'd0), .word_access_possible(1'b0)
+    );
+
+    // =====================================================================
+    // Bus cycles (8288)
+
+    localparam logic [2:0] S_INTA = 3'd0, S_IOR = 3'd1, S_IOW = 3'd2, S_HALT = 3'd3,
+                           S_CODE = 3'd4, S_MEMR = 3'd5, S_MEMW = 3'd6, S_PASV = 3'd7;
+
+    logic  [2:0] status_d;
+    logic  [2:0] cyc_type;
+    logic [19:0] cyc_addr;
+    logic        cyc_active;    // command active (8288 RD/WR/INTA)
+    logic        cyc_ending;    // status passive: the command ends at T4
+    logic  [2:0] end_cnt;
+    logic        wr_strobe;     // write pulse after a write cycle
+    logic  [7:0] wr_data;
+    logic  [1:0] wr_cnt;
+
+    // The CPU takes read data at the first CLK rising edge after its status
+    // goes passive (T3 -> T4); the command stays active a few clocks past
+    // that edge, so the device's data (e.g. the 8253's LSB/MSB toggle on
+    // the end of a read) does not change before it has been taken.
+    always_ff @(posedge clk) begin
+        status_d <= status;
+        dbg_cyc <= 0;
+        if (status != S_PASV && status != status_d) begin
+            cyc_type <= status;
+            cyc_addr <= ad;
+            cyc_active <= 1;
+            cyc_ending <= 0;
+        end else if (status == S_PASV && status_d != S_PASV) begin
+            cyc_ending <= 1;
+            end_cnt <= 0;
+            if (cyc_type == S_MEMW || cyc_type == S_IOW) begin
+                wr_data <= dout;
+                wr_cnt <= 2;
+            end
+        end else if (cyc_ending) begin
+            if (cpu_ce_pos && end_cnt == 0)
+                end_cnt <= 1;
+            else if (end_cnt != 0)
+                end_cnt <= end_cnt + 1'b1;
+            if (end_cnt == 3'd4) begin
+                cyc_active <= 0;
+                cyc_ending <= 0;
+                dbg_cyc <= 1;
+                dbg_type <= cyc_type;
+                dbg_addr <= cyc_addr;
+                dbg_data <= cyc_type == S_MEMW || cyc_type == S_IOW ? wr_data : din;
+            end
+        end
+        if (wr_cnt != 0)
+            wr_cnt <= wr_cnt - 1'b1;
+        if (rst) begin
+            status_d <= S_PASV;
+            cyc_type <= S_PASV;
+            cyc_active <= 0;
+            cyc_ending <= 0;
+            wr_cnt <= 0;
+        end
+    end
+    assign wr_strobe = wr_cnt != 0;
+
+    wire mem_cyc = cyc_type == S_MEMR || cyc_type == S_CODE || cyc_type == S_MEMW;
+    wire io_cyc = cyc_type == S_IOR || cyc_type == S_IOW;
+    wire io_rd = cyc_active && cyc_type == S_IOR;
+    wire io_wr = wr_strobe && cyc_type == S_IOW;
+    wire mem_wr = wr_strobe && cyc_type == S_MEMW && wr_cnt == 2;
+    wire inta = cyc_active && cyc_type == S_INTA;
+    wire [15:0] port = cyc_addr[15:0];
+
+    // Memory decode
+    wire sel_ram  = cyc_addr < 20'ha0000;
+    wire sel_cga  = cyc_addr[19:15] == 5'b10111;        // B8000-BFFFF
+    wire sel_romc = cyc_addr[19:15] == 5'b11001;        // C8000-CFFFF
+    wire sel_romf = cyc_addr[19:16] == 4'hf;            // F0000-FFFFF
+
+    // I/O decode (the XT decodes only A0-A9)
+    wire sel_dma  = port[9:4] == 6'h00;
+    wire sel_pic  = port[9:4] == 6'h02;
+    wire sel_pit  = port[9:4] == 6'h04;
+    wire sel_ppi  = port[9:4] == 6'h06;
+    wire sel_page = port[9:4] == 6'h08;
+    wire sel_nmi  = port[9:4] == 6'h0a;
+    wire sel_cgai = port[9:4] == 6'h3d;
+
+    // =====================================================================
+    // Memory
+
+    logic [7:0] ram [0:20'h9ffff];
+    logic [7:0] rom_c [0:16'h7fff];
+    logic [7:0] rom_f [0:16'hffff];
+    logic [7:0] ram_q, romc_q, romf_q;
+
+    initial begin
+        for (int i = 0; i < 32768; i++) rom_c[i] = 8'hff;
+        for (int i = 0; i < 65536; i++) rom_f[i] = 8'hff;
+    end
+
+    always_ff @(posedge clk) begin
+        if (mem_wr && sel_ram)
+            ram[cyc_addr] <= wr_data;
+        else if (ld_we && !ld_font && ld_addr < 20'ha0000)
+            ram[ld_addr] <= ld_data;
+        ram_q <= ram[cyc_addr < 20'ha0000 ? cyc_addr : 20'h0];
+    end
+
+    always_ff @(posedge clk) begin
+        if (ld_we && !ld_font && ld_addr[19:15] == 5'b11001)
+            rom_c[ld_addr[14:0]] <= ld_data;
+        if (ld_we && !ld_font && ld_addr[19:16] == 4'hf)
+            rom_f[ld_addr[15:0]] <= ld_data;
+        romc_q <= rom_c[cyc_addr[14:0]];
+        romf_q <= rom_f[cyc_addr[15:0]];
+    end
+
+    // =====================================================================
+    // Chipset
+
+    logic [7:0] pic_q, pit_q, ppi_q, dma_q, cga_io_q, cga_mem_q;
+    logic [7:0] irq;
+    logic [2:0] timer_out;
+    logic [7:0] port_b_out, port_a_in, port_c_in;
+    logic       port_b_io;
+    logic [7:0] kbd_byte;
+    logic       kbd_irq;
+    logic [3:0] dma_page [4];
+    logic       nmi_mask;
+
+    // KF chips latch a write on the rising edge of write_enable_n while
+    // chip_select_n is low; cyc_addr (and so the selects) stays valid until
+    // the next bus cycle.
+    wire io_read_n = !io_rd;
+    wire io_write_n = !io_wr;
+
+    KF8259 pic (
+        .clock(clk), .reset(rst),
+        .chip_select_n(!(io_cyc && sel_pic)), .read_enable_n(io_read_n),
+        .write_enable_n(io_write_n), .address(port[0]),
+        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(pic_q), .data_bus_io(),
+        .cascade_in(3'd0), .cascade_out(), .cascade_io(),
+        .slave_program_n(1'b1), .buffer_enable(), .slave_program_or_enable_buffer(),
+        .interrupt_acknowledge_n(!inta), .interrupt_to_cpu(intr),
+        .interrupt_request(irq)
+    );
+
+    KF8253 pit (
+        .clock(clk), .reset(rst),
+        .chip_select_n(!(io_cyc && sel_pit)), .read_enable_n(io_read_n),
+        .write_enable_n(io_write_n), .address(port[1:0]),
+        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(pit_q),
+        .counter_0_clock(timer_clk), .counter_0_gate(1'b1), .counter_0_out(timer_out[0]),
+        .counter_1_clock(timer_clk), .counter_1_gate(1'b1), .counter_1_out(timer_out[1]),
+        .counter_2_clock(timer_clk), .counter_2_gate(port_b_out[0] && !port_b_io),
+        .counter_2_out(timer_out[2])
+    );
+
+    KF8255 ppi (
+        .clock(clk), .reset(rst),
+        .chip_select_n(!(io_cyc && sel_ppi)), .read_enable_n(io_read_n),
+        .write_enable_n(io_write_n), .address(port[1:0]),
+        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(ppi_q),
+        .port_a_in(port_a_in), .port_a_out(), .port_a_io(),
+        .port_b_in(8'hff), .port_b_out(port_b_out), .port_b_io(port_b_io),
+        .port_c_in(port_c_in), .port_c_out(), .port_c_io()
+    );
+
+    wire [7:0] pb = port_b_io ? 8'h00 : port_b_out;
+
+    // Port A: keyboard data, or the switches with PB7 set. Port C: switch
+    // nibble (PB3 selects high or low), timer 2 output, no parity errors.
+    assign port_a_in = pb[7] ? sw1 : kbd_byte;
+    assign port_c_in = {2'b00, timer_out[2], 1'b0, pb[3] ? sw1[7:4] : sw1[3:0]};
+    assign speaker = timer_out[2] && pb[1];
+
+    xt_kbd kbd (
+        .clk(clk), .rst(rst), .osc_ce(osc_ce),
+        .clk_line(pb[6]), .clear(pb[7]),
+        .host_valid(kbd_valid), .host_data(kbd_data), .host_ready(kbd_ready),
+        .data(kbd_byte), .irq(kbd_irq)
+    );
+
+    assign irq = {6'd0, kbd_irq, timer_out[0]};
+
+    // DMA controller: registers only (the BIOS programs and tests them)
+    KF8237 dma (
+        .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
+        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(1'b0),
+        .dma_request(4'd0), .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(dma_q),
+        .io_read_n_in(io_read_n), .io_read_n_out(), .io_read_n_io(),
+        .io_write_n_in(io_write_n), .io_write_n_out(), .io_write_n_io(),
+        .end_of_process_n_in(1'b1), .end_of_process_n_out(),
+        .address_in(port[3:0]), .address_out(), .output_highst_address(),
+        .hold_request(), .dma_acknowledge(), .address_enable(), .address_strobe(),
+        .memory_read_n(), .memory_write_n()
+    );
+
+    always_ff @(posedge clk) begin
+        if (io_wr && sel_page) begin
+            dma_page[port[1:0]] <= wr_data[3:0];
+            if (port[1:0] == 2'd0)
+                post_code <= wr_data;
+        end
+        if (io_wr && sel_nmi)
+            nmi_mask <= wr_data[7];
+        if (rst) begin
+            post_code <= 0;
+            nmi_mask <= 0;
+        end
+    end
+
+    // =====================================================================
+    // CGA
+
+    cga video (
+        .clk(clk), .rst(rst), .dce(osc_ce),
+        .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
+        .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
+        .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),
+        .mem_rdata(cga_mem_q),
+        .font_wr(ld_we && ld_font), .font_a(ld_addr[10:0]), .font_wdata(ld_data),
+        .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb)
+    );
+
+    // =====================================================================
+    // Read data to the CPU
+
+    always_comb begin
+        din = 8'hff;
+        case (cyc_type)
+        S_CODE, S_MEMR:
+            if (sel_ram)       din = ram_q;
+            else if (sel_cga)  din = cga_mem_q;
+            else if (sel_romc) din = romc_q;
+            else if (sel_romf) din = romf_q;
+        S_IOR:
+            if (sel_pic)       din = pic_q;
+            else if (sel_pit)  din = pit_q;
+            else if (sel_ppi)  din = ppi_q;
+            else if (sel_dma)  din = dma_q;
+            else if (sel_cgai) din = cga_io_q;
+        S_INTA:
+            din = pic_q;
+        default: ;
+        endcase
+    end
+endmodule
+
+`default_nettype wire

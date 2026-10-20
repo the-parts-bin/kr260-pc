@@ -7,6 +7,9 @@
 #   make cpu8088 [OPS="00 01 ..."] [N=200]
 #                    SingleStepTests 8088 suite on MCL86 (register level),
 #                    N tests per opcode (all opcodes if OPS is not given)
+#   make xt [MS=2000] [XTFLAGS=--warm]
+#                    XT machine with GLaBIOS: POST codes, video frames in
+#                    out/xt (--warm skips the memory test)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -29,10 +32,11 @@ SHELL_RTL := $(ROOT)/rtl/common/cdc.sv \
              shell/sim_prims.v shell/blk_tester.sv shell/tb_shell.sv
 
 CACHE    ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
-MCL86    := $(addprefix $(CACHE)/mcl86/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
-            mcl86_biu_max.sv i8088.sv)
+PCXT     := $(CACHE)/pcxt/rtl
+MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
+            mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell cpu8088 clean
+.PHONY: shell cpu8088 xt clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -51,14 +55,14 @@ clean:
 # CPU harness. MCL86 comes from the fetch cache (scripts/fetch.sh); its
 # microcode file is read from the working directory.
 $(MCL86):
-	$(ROOT)/scripts/fetch.sh $(subst $(CACHE)/,,$@)
+	$(ROOT)/scripts/fetch.sh pcxt
 
 obj/mcl86/Vtb_mcl86: $(MCL86) cpu/tb_mcl86.sv cpu/tb_cpu.cpp
 	mkdir -p obj/mcl86
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		--top-module tb_mcl86 -Mdir obj/mcl86 $(MCL86) cpu/tb_mcl86.sv cpu/tb_cpu.cpp \
 		-o Vtb_mcl86
-	cp $(CACHE)/mcl86/mcl86_ucode.mem obj/mcl86/
+	cp $(PCXT)/8088/mcl86_ucode.mem obj/mcl86/
 
 N   ?= 200
 OPS ?= $(shell python3 -I cpu/singlestep.py list 8088)
@@ -70,3 +74,37 @@ cpu8088: obj/mcl86/Vtb_mcl86
 		if (cd obj/mcl86 && ./Vtb_mcl86 ../../out/cpu8088/$$op.sst) > out/cpu8088/$$op.log 2>&1; \
 		then pass=$$((pass+1)); else fail=$$((fail+1)); echo "$$op: $$(tail -1 out/cpu8088/$$op.log)"; fi; \
 	done; echo "opcodes passed: $$pass, failed: $$fail"
+
+# XT machine (machines/xt)
+KF       := $(PCXT)/KFPC-XT/HDL
+XT_RTL   := $(MCL86) \
+            $(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
+            $(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
+            $(filter-out %_inst.sv,$(wildcard $(KF)/KF8255/HDL/*.sv)) \
+            $(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
+            $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
+            $(ROOT)/rtl/chipset/xt/xt_kbd.sv $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
+XT_INC   := -I$(KF)/KF8259/HDL -I$(KF)/KF8253/HDL -I$(KF)/KF8255/HDL -I$(KF)/KF8237/HDL
+BIOS     := $(CACHE)/bios/GLABIOS_0.4.2_8X.ROM
+FONT     := $(CACHE)/fonts/cga8x8.bin
+
+$(BIOS):
+	$(ROOT)/scripts/fetch.sh bios/GLABIOS_0.4.2_8X.ROM
+
+$(FONT):
+	$(ROOT)/scripts/fetch.sh fonts/int10_memory.cpp
+	python3 -I $(ROOT)/scripts/mkfont.py $(CACHE)/fonts/int10_memory.cpp int10_font_08 $@
+
+obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
+	mkdir -p obj/xt
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) \
+		--top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+	cp $(PCXT)/8088/mcl86_ucode.mem obj/xt/
+
+MS ?= 2000
+
+xt: obj/xt/Vtb_xt $(BIOS) $(FONT)
+	rm -rf out/xt && mkdir -p out/xt
+	cd obj/xt && ./Vtb_xt --rom $(BIOS)@fe000 --font $(FONT) --ms $(MS) --frames ../../out/xt --every 25 $(XTFLAGS)
+	for f in out/xt/*.ppm; do convert "$$f" "$${f%.ppm}.png" && rm "$$f"; done
