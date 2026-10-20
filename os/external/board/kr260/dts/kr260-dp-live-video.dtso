@@ -1,0 +1,53 @@
+// DisplayPort live video underlay: the PL's video_pattern block (see
+// core/rtl/video_pattern.v) feeds the DP subsystem's live video input, shown
+// under the graphics plane (with per-pixel alpha). Needs the
+// "live video underlay" kernel patch (patches/linux/0001-*).
+//
+// The pixel clock is DP_VIDEO_REF from the PS, looped through the PL back
+// into dp_video_in_clk, so it is named dp_live_video_in_clk here and Linux
+// still sets its rate for the mode. Live video is switched on at runtime
+// (/sys/devices/platform/axi/fd4a0000.display/live_video) once the bitstream
+// is loaded; until then the display runs from the PS clock as usual.
+
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	pl_video_source: pl-video-source {
+		/* No driver: stands for the PL video_pattern block */
+
+		/* Its fixed timings, CEA-861 1080p60; the only mode offered */
+		panel-timing {
+			clock-frequency = <148500000>;
+			hactive = <1920>;
+			hfront-porch = <88>;
+			hsync-len = <44>;
+			hback-porch = <148>;
+			vactive = <1080>;
+			vfront-porch = <4>;
+			vsync-len = <5>;
+			vback-porch = <36>;
+			hsync-active = <1>;
+			vsync-active = <1>;
+		};
+
+		port {
+			pl_video_out: endpoint {
+				remote-endpoint = <&dpsub_live_video_in>;
+			};
+		};
+	};
+};
+
+&zynqmp_dpsub {
+	clock-names = "dp_apb_clk", "dp_aud_clk", "dp_live_video_in_clk";
+	xlnx,live-video-underlay;
+	/* The video source node has no driver: don't wait for it to probe */
+	post-init-providers = <&pl_video_source>;
+};
+
+&live_video {
+	dpsub_live_video_in: endpoint {
+		remote-endpoint = <&pl_video_out>;
+	};
+};

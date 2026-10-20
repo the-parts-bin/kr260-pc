@@ -1,0 +1,13 @@
+# eth0: PS GEM1 (RGMII), eth1: PS GEM0 (SGMII). DHCP on both; udhcpc goes
+# to the background if no lease arrives, so an unplugged port doesn't stall
+# boot.
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet dhcp
+	udhcpc_opts -b
+
+auto eth1
+iface eth1 inet dhcp
+	udhcpc_opts -b

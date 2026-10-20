@@ -1,0 +1,122 @@
+// Runs both Cortex-R5F cores in split mode, each with its own 128 KiB of TCM
+// (64 KiB ATCM at 0x0 + 64 KiB BTCM at 0x20000 in the R5's local map), and
+// sets up RPMsg between Linux and each core:
+//   - APU IPI channel 7 <-> RPU0 IPI channel 1 / RPU1 IPI channel 2
+//   - per core: two 16 KiB vrings + 1 MiB of RPMsg buffers in DDR
+// Applied on top of the kernel's KR260 device tree by post-image.sh.
+
+/dts-v1/;
+/plugin/;
+
+&{/reserved-memory} {
+	rpu0vdev0vring0: vdev0vring0@3ed40000 {
+		no-map;
+		reg = <0x0 0x3ed40000 0x0 0x4000>;
+	};
+	rpu0vdev0vring1: vdev0vring1@3ed44000 {
+		no-map;
+		reg = <0x0 0x3ed44000 0x0 0x4000>;
+	};
+	rpu0vdev0buffer: vdev0buffer@3ed48000 {
+		compatible = "shared-dma-pool";
+		no-map;
+		reg = <0x0 0x3ed48000 0x0 0x100000>;
+	};
+
+	rpu1vdev0vring0: vdev0vring0@3ef40000 {
+		no-map;
+		reg = <0x0 0x3ef40000 0x0 0x4000>;
+	};
+	rpu1vdev0vring1: vdev0vring1@3ef44000 {
+		no-map;
+		reg = <0x0 0x3ef44000 0x0 0x4000>;
+	};
+	rpu1vdev0buffer: vdev0buffer@3ef48000 {
+		compatible = "shared-dma-pool";
+		no-map;
+		reg = <0x0 0x3ef48000 0x0 0x100000>;
+	};
+};
+
+&{/} {
+	/* APU side of the IPI: channel 7 (GIC SPI 29) */
+	zynqmp-ipi-rpu {
+		compatible = "xlnx,zynqmp-ipi-mailbox";
+		interrupt-parent = <&gic>;
+		interrupts = <0 29 4>;		/* GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH */
+		xlnx,ipi-id = <7>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Buffers: APU ch7 block 0xff990600, RPU0 block 0xff990000 */
+		ipi_mailbox_rpu0: mailbox@ff990600 {
+			compatible = "xlnx,zynqmp-ipi-dest-mailbox";
+			reg = <0x0 0xff990600 0x0 0x20>,
+			      <0x0 0xff990620 0x0 0x20>,
+			      <0x0 0xff9900c0 0x0 0x20>,
+			      <0x0 0xff9900e0 0x0 0x20>;
+			reg-names = "local_request_region",
+				    "local_response_region",
+				    "remote_request_region",
+				    "remote_response_region";
+			#mbox-cells = <1>;
+			xlnx,ipi-id = <1>;
+		};
+
+		/* Buffers: APU ch7 block 0xff990600, RPU1 block 0xff990200 */
+		ipi_mailbox_rpu1: mailbox@ff990640 {
+			compatible = "xlnx,zynqmp-ipi-dest-mailbox";
+			reg = <0x0 0xff990640 0x0 0x20>,
+			      <0x0 0xff990660 0x0 0x20>,
+			      <0x0 0xff9902c0 0x0 0x20>,
+			      <0x0 0xff9902e0 0x0 0x20>;
+			reg-names = "local_request_region",
+				    "local_response_region",
+				    "remote_request_region",
+				    "remote_response_region";
+			#mbox-cells = <1>;
+			xlnx,ipi-id = <2>;
+		};
+	};
+
+	remoteproc@ffe00000 {
+		compatible = "xlnx,zynqmp-r5fss";
+		xlnx,cluster-mode = <0>;	/* split */
+		xlnx,tcm-mode = <0>;		/* split */
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x0 0x0     0x0 0xffe00000 0x0 0x10000>,
+			 <0x0 0x20000 0x0 0xffe20000 0x0 0x10000>,
+			 <0x1 0x0     0x0 0xffe90000 0x0 0x10000>,
+			 <0x1 0x20000 0x0 0xffeb0000 0x0 0x10000>;
+
+		r5f@0 {
+			compatible = "xlnx,zynqmp-r5f";
+			reg = <0x0 0x0 0x0 0x10000>, <0x0 0x20000 0x0 0x10000>;
+			reg-names = "atcm0", "btcm0";
+			/* PD_RPU_0, PD_R5_0_ATCM, PD_R5_0_BTCM */
+			power-domains = <&zynqmp_firmware 7>,
+					<&zynqmp_firmware 15>,
+					<&zynqmp_firmware 16>;
+			memory-region = <&rproc_0_fw_image>, <&rpu0vdev0buffer>,
+					<&rpu0vdev0vring0>, <&rpu0vdev0vring1>;
+			mboxes = <&ipi_mailbox_rpu0 0>, <&ipi_mailbox_rpu0 1>;
+			mbox-names = "tx", "rx";
+		};
+
+		r5f@1 {
+			compatible = "xlnx,zynqmp-r5f";
+			reg = <0x1 0x0 0x0 0x10000>, <0x1 0x20000 0x0 0x10000>;
+			reg-names = "atcm0", "btcm0";
+			/* PD_RPU_1, PD_R5_1_ATCM, PD_R5_1_BTCM */
+			power-domains = <&zynqmp_firmware 8>,
+					<&zynqmp_firmware 17>,
+					<&zynqmp_firmware 18>;
+			memory-region = <&rproc_1_fw_image>, <&rpu1vdev0buffer>,
+					<&rpu1vdev0vring0>, <&rpu1vdev0vring1>;
+			mboxes = <&ipi_mailbox_rpu1 0>, <&ipi_mailbox_rpu1 1>;
+			mbox-names = "tx", "rx";
+		};
+	};
+};

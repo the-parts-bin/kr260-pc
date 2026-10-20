@@ -1,0 +1,36 @@
+#!/bin/sh
+#
+# Starts the full-screen UI (kr260-ui) on the DisplayPort output, over the
+# PL's live video. Runs after S80pl (bitstream) and S90r5 (R5 firmware).
+#
+
+DAEMON=/usr/bin/kr260-ui
+PIDFILE=/var/run/kr260-ui.pid
+
+case "$1" in
+start)
+	[ -x "$DAEMON" ] || exit 0
+	printf 'Starting kr260-ui: '
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x "$DAEMON" && echo OK || echo FAIL
+	;;
+stop)
+	[ -f "$PIDFILE" ] || exit 0
+	printf 'Stopping kr260-ui: '
+	# Gone already if it exited itself (Quit, or Power off: it execs poweroff)
+	if kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+		start-stop-daemon -K -q -p "$PIDFILE" && echo OK || echo FAIL
+	else
+		echo "not running"
+	fi
+	rm -f "$PIDFILE"
+	;;
+restart)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

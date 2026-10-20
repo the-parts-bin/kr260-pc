@@ -1,0 +1,91 @@
+#!/bin/sh
+#
+# Mounts the SD card's "data" partition (ext4) on /data, growing it to fill
+# the card on first boot. The root filesystem is an initramfs, so this is the
+# only filesystem on the card that is mounted; unmounting it at shutdown
+# keeps the card clean even though the USB card reader disappears before the
+# kernel powers off.
+#
+
+LABEL=data
+MNT=/data
+
+find_part() {
+	# The card reader sits behind the carrier's USB hub and only shows up
+	# a few seconds into boot. Only probe /dev/sd*: findfs would also read
+	# the QSPI flash partitions, which is very slow.
+	i=0
+	while [ $i -lt 50 ]; do
+		for d in /dev/sd[a-z][0-9]*; do
+			[ -b "$d" ] || continue
+			if [ "$(blkid -s LABEL -o value "$d")" = "$LABEL" ]; then
+				PART=$d
+				return 0
+			fi
+		done
+		usleep 200000
+		i=$((i + 1))
+	done
+	return 1
+}
+
+grow() {
+	name=${PART##*/}
+	disk=$(basename "$(readlink -f /sys/class/block/$name/..)")
+	num=$(cat /sys/class/block/$name/partition)
+	end=$(( $(cat /sys/class/block/$name/start) + $(cat /sys/class/block/$name/size) ))
+	free=$(( $(cat /sys/class/block/$disk/size) - end ))
+	# Nothing to do if it already ends within 1 MiB of the end of the card
+	[ $free -gt 2048 ] || return 0
+
+	echo "Growing $PART to fill the card"
+	echo ", +" | sfdisk -q -N "$num" "/dev/$disk" || return 1
+	find_part || return 1
+	e2fsck -fy "$PART" >/dev/null
+	resize2fs "$PART"
+}
+
+start() {
+	if ! find_part; then
+		echo "No partition labelled '$LABEL', $MNT not mounted"
+		return 0
+	fi
+	grow
+	e2fsck -p "$PART"
+	[ $? -le 1 ] || echo "e2fsck $PART found problems, check it by hand"
+	mkdir -p "$MNT"
+	printf 'Mounting %s on %s: ' "$PART" "$MNT"
+	mount -t ext4 -o noatime "$PART" "$MNT" && echo OK || { echo FAIL; return 1; }
+
+	# Persistent SSH host keys (dropbear generates them on first start)
+	mkdir -p "$MNT/etc/dropbear"
+	rm -f /etc/dropbear
+	ln -s "$MNT/etc/dropbear" /etc/dropbear
+}
+
+stop() {
+	grep -q " $MNT " /proc/mounts || return 0
+	printf 'Unmounting %s: ' "$MNT"
+	sync
+	if ! umount "$MNT" 2>/dev/null; then
+		# Something still has files open there: stop it, then retry
+		fuser -km "$MNT" >/dev/null 2>&1
+		sleep 1
+		umount "$MNT" 2>/dev/null || { echo FAIL; return 1; }
+	fi
+	echo OK
+}
+
+case "$1" in
+start|stop)
+	"$1"
+	;;
+restart)
+	stop
+	start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

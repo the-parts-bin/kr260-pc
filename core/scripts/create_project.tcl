@@ -1,0 +1,114 @@
+# Creates the Vivado project in build/ with a block design containing the
+# Zynq UltraScale+ PS (KR260 board preset) and an AXI GPIO on M_AXI_HPM0_LPD
+# (0x8000_0000) for the R5s: channel 1 drives the two user LEDs, channel 2
+# reads the pl_counter cycle counter. video_pattern drives the DisplayPort
+# live video input (1080p60 test pattern, clocked by dp_video_ref_clk), which
+# Linux overlays with its graphics plane.
+#   vivado -mode batch -source scripts/create_project.tcl
+
+set root  [file normalize [file dirname [info script]]/..]
+set proj  core
+set build $root/build
+
+create_project $proj $build -part xck26-sfvc784-2LV-c -force
+set_property board_part xilinx.com:kr260_som:part0:2.0 [current_project]
+set_property board_connections {som240_1_connector xilinx.com:kr260_carrier:som240_1_connector:2.0 som240_2_connector xilinx.com:kr260_carrier:som240_2_connector:2.0} [current_project]
+set_property target_language Verilog [current_project]
+
+add_files -norecurse [list $root/rtl/pl_counter.v $root/rtl/video_pattern.v]
+add_files -fileset constrs_1 -norecurse [list $root/constraints/kr260.xdc $root/constraints/timing_impl.xdc]
+set_property USED_IN_SYNTHESIS false [get_files timing_impl.xdc]
+
+# Block design
+create_bd_design system
+create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e zynq_ps
+apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
+    -config {apply_board_preset 1} [get_bd_cells zynq_ps]
+# Only the LPD master (M_AXI_HPM0_LPD), which the R5s reach with the lowest
+# latency
+set_property -dict [list \
+    CONFIG.PSU__USE__M_AXI_GP0 0 \
+    CONFIG.PSU__USE__M_AXI_GP1 0 \
+    CONFIG.PSU__USE__M_AXI_GP2 1 \
+    CONFIG.PSU__USE__VIDEO 1 \
+    CONFIG.PSU__CRF_APB__DP_VIDEO_REF_CTRL__FREQMHZ 148.5 \
+    CONFIG.PSU__FPGA_PL0_ENABLE 1 \
+    CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ 100 \
+] [get_bd_cells zynq_ps]
+
+# Reset comes from proc_sys_reset's own power-on sequence after
+# configuration, independent of whoever loads the bitstream (JTAG, FSBL or
+# the Linux FPGA manager) and of the state of pl_resetn0.
+create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant rst_const
+set_property CONFIG.CONST_VAL 1 [get_bd_cells rst_const]
+create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset rst_pl
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins rst_pl/slowest_sync_clk]
+connect_bd_net [get_bd_pins rst_const/dout] [get_bd_pins rst_pl/ext_reset_in]
+
+create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio gpio
+set_property -dict [list \
+    CONFIG.C_GPIO_WIDTH 2 \
+    CONFIG.C_ALL_OUTPUTS 1 \
+    CONFIG.C_IS_DUAL 1 \
+    CONFIG.C_GPIO2_WIDTH 32 \
+    CONFIG.C_ALL_INPUTS_2 1 \
+] [get_bd_cells gpio]
+apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
+    Master /zynq_ps/M_AXI_HPM0_LPD Slave /gpio/S_AXI \
+    Clk_master /zynq_ps/pl_clk0 Clk_slave /zynq_ps/pl_clk0 Clk_xbar /zynq_ps/pl_clk0 \
+    intc_ip Auto master_apm 0] [get_bd_intf_pins gpio/S_AXI]
+# (automation reuses rst_pl for the AXI resets since it is on pl_clk0)
+set_property offset 0x80000000 [get_bd_addr_segs zynq_ps/Data/SEG_gpio_Reg]
+set_property range 64K [get_bd_addr_segs zynq_ps/Data/SEG_gpio_Reg]
+
+create_bd_cell -type module -reference pl_counter counter
+connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins counter/clk]
+connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins counter/resetn]
+connect_bd_net [get_bd_pins counter/count] [get_bd_pins gpio/gpio2_io_i]
+
+make_bd_pins_external -name led [get_bd_pins gpio/gpio_io_o]
+
+# Live video into the DP subsystem; the pixel clock loops PS -> PL -> PS
+create_bd_cell -type module -reference video_pattern vpg
+connect_bd_net [get_bd_pins zynq_ps/dp_video_ref_clk] [get_bd_pins vpg/ref_clk]
+connect_bd_net [get_bd_pins vpg/vid_clk] [get_bd_pins zynq_ps/dp_video_in_clk]
+connect_bd_net [get_bd_pins vpg/hsync] [get_bd_pins zynq_ps/dp_live_video_in_hsync]
+connect_bd_net [get_bd_pins vpg/vsync] [get_bd_pins zynq_ps/dp_live_video_in_vsync]
+connect_bd_net [get_bd_pins vpg/de] [get_bd_pins zynq_ps/dp_live_video_in_de]
+connect_bd_net [get_bd_pins vpg/pixel] [get_bd_pins zynq_ps/dp_live_video_in_pixel1]
+# Video control/status at 0x8001_0000 (owned by R5 core 1):
+#   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v
+create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio vpg_ctl
+set_property -dict [list \
+    CONFIG.C_GPIO_WIDTH 32 \
+    CONFIG.C_ALL_INPUTS 1 \
+    CONFIG.C_IS_DUAL 1 \
+    CONFIG.C_GPIO2_WIDTH 32 \
+    CONFIG.C_ALL_OUTPUTS_2 1 \
+    CONFIG.C_DOUT_DEFAULT_2 0xFFFFFF40 \
+] [get_bd_cells vpg_ctl]
+apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
+    Master /zynq_ps/M_AXI_HPM0_LPD Slave /vpg_ctl/S_AXI \
+    Clk_master /zynq_ps/pl_clk0 Clk_slave /zynq_ps/pl_clk0 Clk_xbar /zynq_ps/pl_clk0 \
+    intc_ip Auto master_apm 0] [get_bd_intf_pins vpg_ctl/S_AXI]
+set_property offset 0x80010000 [get_bd_addr_segs zynq_ps/Data/SEG_vpg_ctl_Reg]
+set_property range 64K [get_bd_addr_segs zynq_ps/Data/SEG_vpg_ctl_Reg]
+connect_bd_net [get_bd_pins vpg/status] [get_bd_pins vpg_ctl/gpio_io_i]
+connect_bd_net [get_bd_pins vpg_ctl/gpio2_io_o] [get_bd_pins vpg/ctrl]
+
+# The live graphics input is unused (graphics come from memory)
+create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant gfx_zero
+set_property -dict [list CONFIG.CONST_WIDTH 36 CONFIG.CONST_VAL 0] [get_bd_cells gfx_zero]
+connect_bd_net [get_bd_pins gfx_zero/dout] [get_bd_pins zynq_ps/dp_live_gfx_pixel1_in]
+create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant alpha_zero
+set_property -dict [list CONFIG.CONST_WIDTH 8 CONFIG.CONST_VAL 0] [get_bd_cells alpha_zero]
+connect_bd_net [get_bd_pins alpha_zero/dout] [get_bd_pins zynq_ps/dp_live_gfx_alpha_in]
+
+validate_bd_design
+save_bd_design
+
+set wrapper [make_wrapper -files [get_files system.bd] -top]
+add_files -norecurse $wrapper
+set_property top system_wrapper [current_fileset]
+update_compile_order -fileset sources_1
+close_project

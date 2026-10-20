@@ -1,0 +1,17 @@
+config BR2_PACKAGE_R5_FIRMWARE
+	bool "r5-firmware"
+	help
+	  Bare-metal firmware for the two Cortex-R5F cores (split mode),
+	  built from the r5/ directory next to os/ and installed as
+	  /lib/firmware/r5_0.elf and r5_1.elf.
+
+if BR2_PACKAGE_R5_FIRMWARE
+
+config BR2_PACKAGE_R5_FIRMWARE_CROSS
+	string "bare-metal ARM toolchain prefix"
+	default "arm-none-eabi-"
+	help
+	  Prefix of the host's arm-none-eabi toolchain (e.g. the
+	  gcc-arm-none-eabi distro package).
+
+endif

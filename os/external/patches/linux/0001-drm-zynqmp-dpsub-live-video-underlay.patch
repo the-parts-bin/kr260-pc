@@ -1,0 +1,399 @@
+From: ThePartsBin
+Subject: [PATCH] drm: xlnx: zynqmp_dpsub: live video underlay (hybrid mode)
+
+Show the PL live video input on the video layer underneath the graphics
+layer, which stays a regular DMA-fed DRM (primary) plane with per-pixel
+alpha. Enabled with the "xlnx,live-video-underlay" DT property and a
+connected live video port; the dp_live_video_in_clk clock is the PS
+DP_VIDEO_REF clock, looped back through the PL.
+
+The "live_video" sysfs attribute switches the underlay on (PL clock and
+timing, live layer enabled) or off (PS clock, internal timing) at the
+next CRTC enable, so the display works before the bitstream is loaded.
+
+If the live video source node has a "panel-timing" child, only that mode
+is offered, since the PL generates fixed timings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/gpu/drm/xlnx/zynqmp_disp.c b/drivers/gpu/drm/xlnx/zynqmp_disp.c
+--- a/drivers/gpu/drm/xlnx/zynqmp_disp.c	2026-10-19 13:27:56.384879131 +0200
++++ b/drivers/gpu/drm/xlnx/zynqmp_disp.c	2026-10-19 13:27:56.399615718 +0200
+@@ -1299,10 +1299,15 @@
+ 		layer->id = i;
+ 		layer->disp = disp;
+ 		/*
+-		 * For now assume dpsub works in either live or non-live mode for both layers.
+-		 * Hybrid mode is not supported yet.
++		 * Both layers are either live or non-live, except for the live
++		 * video underlay, where the video layer is live and the
++		 * graphics layer non-live.
+ 		 */
+-		if (disp->dpsub->dma_enabled) {
++		if (disp->dpsub->live_video_underlay &&
++		    i == ZYNQMP_DPSUB_LAYER_VID) {
++			layer->mode = ZYNQMP_DPSUB_LAYER_LIVE;
++			layer->info = &live_layer_info;
++		} else if (disp->dpsub->dma_enabled) {
+ 			layer->mode = ZYNQMP_DPSUB_LAYER_NONLIVE;
+ 			layer->info = &layer_info[i];
+ 		} else {
+@@ -1334,14 +1339,24 @@
+  */
+ void zynqmp_disp_enable(struct zynqmp_disp *disp)
+ {
++	bool vid_from_ps = disp->dpsub->vid_clk_from_ps;
++
++	/*
++	 * With the live video underlay, the PL drives the pixel clock and
++	 * timing while live video is on; otherwise the same clock is used from
++	 * the PS side with internal timing.
++	 */
++	if (disp->dpsub->live_video_underlay)
++		vid_from_ps = !disp->dpsub->live_video_on;
++
+ 	zynqmp_disp_blend_set_output_format(disp, ZYNQMP_DPSUB_FORMAT_RGB);
+ 	zynqmp_disp_blend_set_bg_color(disp, 0, 0, 0);
+ 
+ 	zynqmp_disp_avbuf_enable(disp);
+ 	/* Choose clock source based on the DT clock handle. */
+-	zynqmp_disp_avbuf_set_clocks_sources(disp, disp->dpsub->vid_clk_from_ps,
++	zynqmp_disp_avbuf_set_clocks_sources(disp, vid_from_ps,
+ 					     disp->dpsub->aud_clk_from_ps,
+-					     disp->dpsub->vid_clk_from_ps);
++					     vid_from_ps);
+ 	zynqmp_disp_avbuf_enable_channels(disp);
+ 	zynqmp_disp_avbuf_enable_audio(disp);
+ }
+@@ -1427,7 +1442,8 @@
+ 	if (disp->dpsub->dma_enabled) {
+ 		struct zynqmp_disp_layer *layer;
+ 
+-		layer = &disp->layers[ZYNQMP_DPSUB_LAYER_VID];
++		/* The graphics layer is DMA-fed in all DMA modes */
++		layer = &disp->layers[ZYNQMP_DPSUB_LAYER_GFX];
+ 		dpsub->dma_align = 1 << layer->dmas[0].chan->device->copy_align;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/xlnx/zynqmp_dp.c b/drivers/gpu/drm/xlnx/zynqmp_dp.c
+--- a/drivers/gpu/drm/xlnx/zynqmp_dp.c	2026-10-19 13:27:56.384984568 +0200
++++ b/drivers/gpu/drm/xlnx/zynqmp_dp.c	2026-10-19 13:27:56.399946706 +0200
+@@ -1424,6 +1424,10 @@
+ static struct zynqmp_disp_layer *
+ zynqmp_dp_disp_connected_live_layer(struct zynqmp_dp *dp)
+ {
++	/* With DMA (incl. the live video underlay) the CRTC drives the layers */
++	if (dp->dpsub->dma_enabled)
++		return NULL;
++
+ 	if (dp->dpsub->connected_ports & BIT(ZYNQMP_DPSUB_PORT_LIVE_VIDEO))
+ 		return dp->dpsub->layers[ZYNQMP_DPSUB_LAYER_VID];
+ 	else if (dp->dpsub->connected_ports & BIT(ZYNQMP_DPSUB_PORT_LIVE_GFX))
+diff --git a/drivers/gpu/drm/xlnx/zynqmp_dpsub.c b/drivers/gpu/drm/xlnx/zynqmp_dpsub.c
+--- a/drivers/gpu/drm/xlnx/zynqmp_dpsub.c	2026-10-19 13:27:56.384823688 +0200
++++ b/drivers/gpu/drm/xlnx/zynqmp_dpsub.c	2026-10-19 14:47:37.934453762 +0200
+@@ -23,6 +23,10 @@
+ #include <drm/drm_modeset_helper.h>
+ #include <drm/drm_module.h>
+ 
++#include <video/display_timing.h>
++#include <video/of_display_timing.h>
++#include <video/videomode.h>
++
+ #include "zynqmp_disp.h"
+ #include "zynqmp_dp.h"
+ #include "zynqmp_dpsub.h"
+@@ -122,6 +126,9 @@
+ 
+ static int zynqmp_dpsub_parse_dt(struct zynqmp_dpsub *dpsub)
+ {
++	struct display_timing timing;
++	struct device_node *src;
++	struct videomode vm;
+ 	struct device_node *np;
+ 	unsigned int i;
+ 
+@@ -168,6 +175,41 @@
+ 		dpsub->dma_enabled = true;
+ 	}
+ 
++	/*
++	 * Hybrid mode: the live video input feeds the video layer, underneath
++	 * the graphics layer, which remains a regular DMA-fed DRM plane.
++	 */
++	if (of_property_read_bool(dpsub->dev->of_node,
++				  "xlnx,live-video-underlay")) {
++		if (!(dpsub->connected_ports &
++		      BIT(ZYNQMP_DPSUB_PORT_LIVE_VIDEO))) {
++			dev_err(dpsub->dev,
++				"live video underlay needs the live video port\n");
++			return -EINVAL;
++		}
++		dpsub->live_video_underlay = true;
++		dpsub->dma_enabled = true;
++
++		/*
++		 * The PL generates fixed timings: if the video source
++		 * describes them (a "panel-timing" node), only that mode is
++		 * offered.
++		 */
++		src = of_graph_get_remote_node(dpsub->dev->of_node,
++					       ZYNQMP_DPSUB_PORT_LIVE_VIDEO, -1);
++		if (src && !of_get_display_timing(src, "panel-timing", &timing)) {
++			videomode_from_timing(&timing, &vm);
++			drm_display_mode_from_videomode(&vm,
++							&dpsub->live_video_mode);
++			dpsub->has_live_video_mode = true;
++			dev_info(dpsub->dev, "live video mode %ux%u, %u kHz\n",
++				 dpsub->live_video_mode.hdisplay,
++				 dpsub->live_video_mode.vdisplay,
++				 dpsub->live_video_mode.clock);
++		}
++		of_node_put(src);
++	}
++
+ 	if (dpsub->connected_ports & BIT(ZYNQMP_DPSUB_PORT_LIVE_AUDIO))
+ 		dev_warn(dpsub->dev, "live audio unsupported, ignoring\n");
+ 
+@@ -183,6 +225,37 @@
+ 	return 0;
+ }
+ 
++/*
++ * live_video: switches the live video underlay on (PL clock and timing, live
++ * video layer enabled) or off (PS clock and internal timing). The change takes
++ * effect on the next CRTC enable, e.g. after a modeset or a DPMS off/on.
++ */
++static ssize_t live_video_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct zynqmp_dpsub *dpsub = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(dpsub->live_video_active));
++}
++
++static ssize_t live_video_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct zynqmp_dpsub *dpsub = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(dpsub->live_video_active, val);
++	return count;
++}
++
++static DEVICE_ATTR_RW(live_video);
++
+ void zynqmp_dpsub_release(struct zynqmp_dpsub *dpsub)
+ {
+ 	kfree(dpsub->disp);
+@@ -245,10 +318,18 @@
+ 	if (ret)
+ 		goto err_drm_cleanup;
+ 
++	if (dpsub->live_video_underlay) {
++		ret = device_create_file(dpsub->dev, &dev_attr_live_video);
++		if (ret)
++			goto err_audio;
++	}
++
+ 	dev_info(&pdev->dev, "ZynqMP DisplayPort Subsystem driver probed");
+ 
+ 	return 0;
+ 
++err_audio:
++	zynqmp_audio_uninit(dpsub);
+ err_drm_cleanup:
+ 	if (dpsub->drm)
+ 		zynqmp_dpsub_drm_cleanup(dpsub);
+@@ -271,6 +352,9 @@
+ {
+ 	struct zynqmp_dpsub *dpsub = platform_get_drvdata(pdev);
+ 
++	if (dpsub->live_video_underlay)
++		device_remove_file(dpsub->dev, &dev_attr_live_video);
++
+ 	zynqmp_audio_uninit(dpsub);
+ 
+ 	if (dpsub->drm)
+diff --git a/drivers/gpu/drm/xlnx/zynqmp_dpsub.h b/drivers/gpu/drm/xlnx/zynqmp_dpsub.h
+--- a/drivers/gpu/drm/xlnx/zynqmp_dpsub.h	2026-10-19 13:27:56.383997855 +0200
++++ b/drivers/gpu/drm/xlnx/zynqmp_dpsub.h	2026-10-19 14:47:37.934376868 +0200
+@@ -14,6 +14,8 @@
+ 
+ #include <linux/types.h>
+ 
++#include <drm/drm_modes.h>
++
+ struct clk;
+ struct device;
+ struct drm_bridge;
+@@ -52,6 +54,14 @@
+  * @aud_clk: Audio clock
+  * @aud_clk_from_ps: True of the audio clock comes from PS, false from PL
+  * @connected_ports: Bitmask of connected ports in the device tree
++ * @live_video_underlay: The video layer is reserved for the live video input,
++ *	shown under the graphics layer (which stays a DMA-fed DRM plane)
++ * @live_video_active: Live video requested through sysfs ("live_video");
++ *	takes effect on the next CRTC enable
++ * @live_video_on: Live video in use since the last CRTC enable
++ * @live_video_mode: Timings of the live video source (its "panel-timing"
++ *	DT node), the only mode offered in underlay mode
++ * @has_live_video_mode: True if @live_video_mode is valid
+  * @dma_enabled: True if the DMA interface is enabled, false if the DPSUB is
+  *	driven by the live input
+  * @drm: The DRM/KMS device data
+@@ -73,6 +83,11 @@
+ 
+ 	unsigned int connected_ports;
+ 	bool dma_enabled;
++	bool live_video_underlay;
++	bool live_video_active;
++	bool live_video_on;
++	struct drm_display_mode live_video_mode;
++	bool has_live_video_mode;
+ 
+ 	struct zynqmp_dpsub_drm *drm;
+ 	struct drm_bridge *bridge;
+diff --git a/drivers/gpu/drm/xlnx/zynqmp_kms.c b/drivers/gpu/drm/xlnx/zynqmp_kms.c
+--- a/drivers/gpu/drm/xlnx/zynqmp_kms.c	2026-10-19 13:27:56.384924766 +0200
++++ b/drivers/gpu/drm/xlnx/zynqmp_kms.c	2026-10-19 14:47:37.934496211 +0200
+@@ -33,6 +33,7 @@
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+ 
++#include <linux/media-bus-format.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/pm_runtime.h>
+@@ -57,8 +58,14 @@
+ {
+ 	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state,
+ 										 plane);
++	struct zynqmp_dpsub *dpsub = to_zynqmp_dpsub(plane->dev);
+ 	struct drm_crtc_state *crtc_state;
+ 
++	/* The video layer is reserved for live video in underlay mode */
++	if (dpsub->live_video_underlay &&
++	    plane->index == ZYNQMP_DPSUB_LAYER_VID && new_plane_state->fb)
++		return -EINVAL;
++
+ 	if (!new_plane_state->crtc)
+ 		return 0;
+ 
+@@ -118,9 +125,18 @@
+ 
+ 	zynqmp_disp_layer_update(layer, new_state);
+ 
+-	if (plane->index == ZYNQMP_DPSUB_LAYER_GFX)
+-		zynqmp_disp_blend_set_global_alpha(dpsub->disp, true,
++	if (plane->index == ZYNQMP_DPSUB_LAYER_GFX) {
++		/*
++		 * Over live video, an opaque-alpha plane with an alpha
++		 * format blends with its per-pixel alpha.
++		 */
++		bool per_pixel = dpsub->live_video_on &&
++				 new_state->fb->format->has_alpha &&
++				 new_state->alpha == DRM_BLEND_ALPHA_OPAQUE;
++
++		zynqmp_disp_blend_set_global_alpha(dpsub->disp, !per_pixel,
+ 						   plane->state->alpha >> 8);
++	}
+ 
+ 	/*
+ 	 * Unconditionally enable the layer, as it may have been disabled
+@@ -240,7 +256,21 @@
+ 		unsigned int num_formats;
+ 		u32 *formats;
+ 
+-		formats = zynqmp_disp_layer_drm_formats(layer, &num_formats);
++		if (dpsub->live_video_underlay && i == ZYNQMP_DPSUB_LAYER_VID) {
++			/*
++			 * The video layer shows the live video input. Keep a
++			 * placeholder plane so that plane indices still match
++			 * layer ids; atomic_check refuses framebuffers on it.
++			 */
++			static const u32 placeholder_fmt = DRM_FORMAT_XRGB8888;
++
++			formats = kmemdup(&placeholder_fmt,
++					  sizeof(placeholder_fmt), GFP_KERNEL);
++			num_formats = 1;
++		} else {
++			formats = zynqmp_disp_layer_drm_formats(layer,
++								&num_formats);
++		}
+ 		if (!formats)
+ 			return -ENOMEM;
+ 
+@@ -292,8 +322,18 @@
+ 		return;
+ 	}
+ 
++	dpsub->live_video_on = dpsub->live_video_underlay &&
++			       READ_ONCE(dpsub->live_video_active);
++
+ 	zynqmp_disp_enable(dpsub->disp);
+ 
++	if (dpsub->live_video_on) {
++		struct zynqmp_disp_layer *live = dpsub->layers[ZYNQMP_DPSUB_LAYER_VID];
++
++		zynqmp_disp_layer_set_live_format(live, MEDIA_BUS_FMT_RGB888_1X24);
++		zynqmp_disp_layer_enable(live);
++	}
++
+ 	/* Delay of 3 vblank intervals for timing gen to be stable */
+ 	vrefresh = (adjusted_mode->clock * 1000) /
+ 		   (adjusted_mode->vtotal * adjusted_mode->htotal);
+@@ -315,6 +355,9 @@
+ 	if (old_plane_state)
+ 		zynqmp_dpsub_plane_atomic_disable(crtc->primary, state);
+ 
++	if (dpsub->live_video_on)
++		zynqmp_disp_layer_disable(dpsub->layers[ZYNQMP_DPSUB_LAYER_VID]);
++
+ 	zynqmp_disp_disable(dpsub->disp);
+ 
+ 	drm_crtc_vblank_off(crtc);
+@@ -362,7 +405,36 @@
+ 	}
+ }
+ 
++static enum drm_mode_status
++zynqmp_dpsub_crtc_mode_valid(struct drm_crtc *crtc,
++			     const struct drm_display_mode *mode)
++{
++	struct zynqmp_dpsub *dpsub = crtc_to_dpsub(crtc);
++	const struct drm_display_mode *live = &dpsub->live_video_mode;
++
++	/* With the live video underlay, only the PL's timings can work */
++	if (!dpsub->live_video_underlay || !dpsub->has_live_video_mode)
++		return MODE_OK;
++
++	if (mode->hdisplay != live->hdisplay ||
++	    mode->hsync_start != live->hsync_start ||
++	    mode->hsync_end != live->hsync_end ||
++	    mode->htotal != live->htotal ||
++	    mode->vdisplay != live->vdisplay ||
++	    mode->vsync_start != live->vsync_start ||
++	    mode->vsync_end != live->vsync_end ||
++	    mode->vtotal != live->vtotal ||
++	    (mode->flags & DRM_MODE_FLAG_INTERLACE))
++		return MODE_BAD;
++
++	if (abs(mode->clock - live->clock) > live->clock / 200)
++		return MODE_CLOCK_RANGE;
++
++	return MODE_OK;
++}
++
+ static const struct drm_crtc_helper_funcs zynqmp_dpsub_crtc_helper_funcs = {
++	.mode_valid	= zynqmp_dpsub_crtc_mode_valid,
+ 	.atomic_enable	= zynqmp_dpsub_crtc_atomic_enable,
+ 	.atomic_disable	= zynqmp_dpsub_crtc_atomic_disable,
+ 	.atomic_check	= zynqmp_dpsub_crtc_atomic_check,

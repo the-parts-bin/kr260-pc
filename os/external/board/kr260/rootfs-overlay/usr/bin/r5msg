@@ -1,0 +1,41 @@
+#!/bin/sh
+#
+# r5msg <core> <message>: sends a message to R5 core 0 or 1 over its RPMsg
+# channel and prints the reply.
+#
+
+usage() {
+	echo "usage: r5msg <0|1> <message>" >&2
+	exit 1
+}
+
+[ $# -eq 2 ] || usage
+case "$1" in
+0) core=ffe00000.r5f ;;
+1) core=ffe90000.r5f ;;
+*) usage ;;
+esac
+
+# /dev/rpmsgN numbers follow start order; find this core's device by path
+for d in /sys/class/rpmsg/rpmsg[0-9]*; do
+	case "$(readlink -f "$d")" in
+	*/$core/*) dev=/dev/${d##*/} ;;
+	esac
+done
+[ -n "$dev" ] || { echo "r5msg: no RPMsg channel for core $1 (not running?)" >&2; exit 1; }
+
+exec 3<>"$dev"
+printf '%s' "$2" >&3
+
+# Read one reply, giving up after 2 s. (busybox timeout would leave its
+# watchdog process holding the device open, so the next open gets EBUSY.)
+dd bs=512 count=1 <&3 2>/dev/null &
+reader=$!
+( usleep 2000000; kill $reader 2>/dev/null ) 3>&- </dev/null >/dev/null &
+killer=$!
+wait $reader
+rc=$?
+kill $killer 2>/dev/null
+exec 3>&-
+[ $rc -eq 0 ] || { echo "r5msg: no reply" >&2; exit 1; }
+echo

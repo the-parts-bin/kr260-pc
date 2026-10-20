@@ -1,0 +1,55 @@
+#!/bin/sh
+#
+# Loads the PL bitstream through the FPGA manager by applying its device
+# tree overlay (/lib/firmware/core.dtbo, which names core.bin), then switches
+# the DisplayPort to the PL's live video (shown under the graphics plane).
+#
+
+OVERLAY=/lib/firmware/core.dtbo
+CFG=/sys/kernel/config/device-tree/overlays/core
+LIVE=/sys/bus/platform/devices/fd4a0000.display/live_video
+
+# live_video 0|1: takes effect when the CRTC is next enabled, so cycle the
+# framebuffer console's blanking (a running DRM client, e.g. kr260-ui, picks
+# it up at its next modeset instead)
+live_video() {
+	[ -w "$LIVE" ] || return 0
+	echo "$1" > "$LIVE"
+	if [ -w /sys/class/graphics/fb0/blank ]; then
+		echo 1 > /sys/class/graphics/fb0/blank
+		echo 0 > /sys/class/graphics/fb0/blank
+	fi
+}
+
+case "$1" in
+start)
+	[ -f "$OVERLAY" ] || exit 0
+	grep -q configfs /proc/mounts || mount -t configfs none /sys/kernel/config
+	[ -d "$CFG" ] && exit 0
+	printf 'Loading PL bitstream: '
+	mkdir "$CFG"
+	cat "$OVERLAY" > "$CFG/dtbo"
+	if [ "$(cat "$CFG/status")" = applied ] &&
+	   [ "$(cat /sys/class/fpga_manager/fpga0/state)" = operating ]; then
+		echo OK
+		live_video 1
+	else
+		echo FAIL
+		rmdir "$CFG"
+	fi
+	;;
+stop)
+	# The R5s must stop touching the PL first (S90r5 stop sends "pl off"),
+	# and the display must stop using the PL's clock
+	live_video 0
+	[ -d "$CFG" ] && rmdir "$CFG"
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

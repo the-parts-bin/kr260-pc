@@ -1,0 +1,81 @@
+#!/bin/sh
+#
+# Starts /lib/firmware/r5_0.elf and r5_1.elf on the two R5 cores, and lets
+# them use the PL once S80pl has loaded it (core 0: LEDs/counter GPIO at
+# 0x80000000, core 1: video pattern control at 0x80010000).
+#
+
+R5_FW_0=r5_0.elf
+R5_FW_1=r5_1.elf
+
+for_each_r5() {
+	for rp in /sys/class/remoteproc/remoteproc*; do
+		[ -e "$rp/name" ] || continue
+		# remoteproc names are the cores' TCM addresses
+		case "$(cat "$rp/name")" in
+		ffe00000.r5f) "$1" "$rp" "$R5_FW_0" ;;
+		ffe90000.r5f) "$1" "$rp" "$R5_FW_1" ;;
+		esac
+	done
+}
+
+start_one() {
+	[ -f "/lib/firmware/$2" ] || return 0
+	[ "$(cat "$1/state")" = running ] && return 0
+	echo "$2" > "$1/firmware"
+	printf 'Starting %s on %s: ' "$2" "${1##*/}"
+	echo start > "$1/state" && echo OK || echo FAIL
+}
+
+stop_one() {
+	[ "$(cat "$1/state")" = running ] || return 0
+	printf 'Stopping %s: ' "${1##*/}"
+	echo stop > "$1/state" && echo OK || echo FAIL
+}
+
+pl_loaded() {
+	[ "$(cat /sys/class/fpga_manager/fpga0/state)" = operating ] &&
+		[ -d /sys/kernel/config/device-tree/overlays/core ]
+}
+
+pl_on() {
+	pl_loaded || return 0
+	for core in 0 1; do
+		# the channel appears once the firmware has announced it
+		i=0
+		until r5msg $core "pl on" >/dev/null 2>&1; do
+			i=$((i + 1))
+			[ $i -lt 10 ] || { echo "R5 core $core did not take the PL"; break; }
+			usleep 200000
+		done
+	done
+}
+
+pl_off() {
+	for core in 0 1; do
+		r5msg $core "pl off" >/dev/null 2>&1
+	done
+}
+
+case "$1" in
+start)
+	# remoteproc trace buffers live in debugfs
+	grep -q debugfs /proc/mounts || mount -t debugfs none /sys/kernel/debug
+	for_each_r5 start_one
+	pl_on
+	;;
+stop)
+	pl_off
+	for_each_r5 stop_one
+	;;
+restart)
+	pl_off
+	for_each_r5 stop_one
+	for_each_r5 start_one
+	pl_on
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

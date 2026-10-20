@@ -1,0 +1,129 @@
+#!/bin/sh
+#
+# Kria A/B boot firmware update (what "xmutil bootfw_update" does).
+#
+#   bootfw-update status         show the A/B state and each slot's version
+#   bootfw-update write FILE     write BOOT.BIN FILE to the inactive slot and
+#                                request it (not yet bootable) for next boot
+#   bootfw-update validate       after booting the new slot: mark it bootable
+#
+# The Image Selector in QSPI picks the slot at power-on from the "ABUM"
+# register block (Persistent Register partition, plus a backup copy):
+#   0x00 "ABUM", 0x04 version, 0x08 length, 0x0c checksum (~sum of the
+#   other words), 0x10 state, 0x14/0x18/0x1c image A/B/recovery offsets
+# state bits 7:0 last booted, 15:8 requested, 23:16 B bootable,
+# 31:24 A bootable (slot 0 = A, 1 = B). A requested slot that is not yet
+# bootable is tried once; if it does not get validated, the next boot
+# falls back to the other slot.
+#
+
+set -e
+
+mtd() {
+	n=$(grep "\"$1" /proc/mtd | cut -d: -f1)
+	[ -n "$n" ] || { echo "no MTD partition '$1'" >&2; exit 1; }
+	echo "/dev/$n"
+}
+
+REG=$(mtd 'Persistent Register"')
+REG_BAK=$(mtd "Persistent Register Backup")
+SLOT_A=$(mtd "Image A")
+SLOT_B=$(mtd "Image B")
+
+# Reads the 8 register words into W0..W7 and checks them
+read_regs() {
+	i=0
+	for w in $(hexdump -v -n 32 -e '1/4 "%u\n"' "$1"); do
+		eval W$i=$w
+		i=$((i + 1))
+	done
+	[ "$W0" -eq $((0x4D554241)) ] || { echo "$1: no ABUM register block" >&2; return 1; }
+	sum=$(( (W0 + W1 + W2 + W4 + W5 + W6 + W7) & 0xffffffff ))
+	[ "$W3" -eq $(( ~sum & 0xffffffff )) ] || { echo "$1: bad checksum" >&2; return 1; }
+}
+
+le32() {
+	v=$1
+	printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((v & 255)) $((v >> 8 & 255)) \
+		$((v >> 16 & 255)) $((v >> 24 & 255)))"
+}
+
+# Writes the register block (both copies) with state word $1
+write_regs() {
+	W4=$1
+	W3=$(( ~((W0 + W1 + W2 + W4 + W5 + W6 + W7) & 0xffffffff) & 0xffffffff ))
+	f=/tmp/abum.bin
+	: > $f
+	for w in $W0 $W1 $W2 $W3 $W4 $W5 $W6 $W7; do
+		le32 $w >> $f
+	done
+	flashcp $f "$REG"
+	flashcp $f "$REG_BAK"
+	rm -f $f
+	read_regs "$REG"
+	[ "$W4" -eq "$1" ] || { echo "register write did not stick" >&2; exit 1; }
+}
+
+slot_name() { [ "$1" -eq 0 ] && echo A || echo B; }
+slot_dev() { [ "$1" -eq 0 ] && echo "$SLOT_A" || echo "$SLOT_B"; }
+
+version() {
+	head -c 4194304 "$1" | strings -n 12 |
+		grep -m1 -E '^k2[46]-|BootFW|starter-?kit|QspiImage' || echo "(no version string)"
+}
+
+status() {
+	read_regs "$REG"
+	last=$((W4 & 255)); req=$((W4 >> 8 & 255))
+	b_ok=$((W4 >> 16 & 255)); a_ok=$((W4 >> 24 & 255))
+	printf 'state 0x%08x: last booted %s, requested %s, A %s, B %s\n' "$W4" \
+		"$(slot_name $last)" "$(slot_name $req)" \
+		"$([ $a_ok -eq 1 ] && echo bootable || echo NOT bootable)" \
+		"$([ $b_ok -eq 1 ] && echo bootable || echo NOT bootable)"
+	echo "A: $(version "$SLOT_A")"
+	echo "B: $(version "$SLOT_B")"
+}
+
+write() {
+	[ -f "$1" ] || { echo "usage: $0 write BOOT.BIN" >&2; exit 1; }
+	[ "$(dd if="$1" bs=1 skip=36 count=4 2>/dev/null)" = "XNLX" ] ||
+		{ echo "$1 is not a Zynq UltraScale+ boot image" >&2; exit 1; }
+	read_regs "$REG"
+	last=$((W4 & 255))
+	new=$((1 - last))
+	dev=$(slot_dev $new)
+	echo "Running from slot $(slot_name $last); writing $1 to slot $(slot_name $new) ($dev)"
+	flashcp -v "$1" "$dev"
+	# requested = new slot (not bootable yet), running slot stays bootable
+	if [ $new -eq 1 ]; then
+		state=$(( (1 << 24) | (1 << 8) | last ))
+	else
+		state=$(( (1 << 16) | last ))
+	fi
+	write_regs $state
+	status
+	echo "Reboot, then run '$0 validate' once the new firmware is up."
+}
+
+validate() {
+	read_regs "$REG"
+	last=$((W4 & 255)); req=$((W4 >> 8 & 255))
+	if [ $last -ne $req ]; then
+		echo "Requested slot $(slot_name $req) did not boot (running $(slot_name $last)); not validating" >&2
+		exit 1
+	fi
+	bit=$([ $last -eq 0 ] && echo 24 || echo 16)
+	if [ $((W4 >> bit & 255)) -eq 1 ]; then
+		echo "Slot $(slot_name $last) is already bootable"
+		return 0
+	fi
+	write_regs $(( W4 | (1 << bit) ))
+	status
+}
+
+case "$1" in
+status) status ;;
+write) write "$2" ;;
+validate) validate ;;
+*) echo "usage: $0 status | write BOOT.BIN | validate" >&2; exit 1 ;;
+esac

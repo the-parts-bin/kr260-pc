@@ -1,0 +1,229 @@
+// Full-screen Dear ImGui UI on the KR260's DisplayPort output.
+//
+// SDL2 drives the display directly through KMS/DRM (no X or Wayland) and
+// renders with OpenGL ES 2 on the Mali-400 (Mesa lima). The surface is
+// ARGB8888: wherever the UI leaves alpha below 1, the DisplayPort blender
+// shows the PL's live video underneath (kernel "live video underlay").
+//
+// The "Video" window controls the PL pattern generator through R5 core 1
+// (RPMsg "vid" commands, see r5/core1/main.c).
+//
+// Run on the board:  kr260-ui      (Esc or Ctrl-C quits)
+
+#include <SDL.h>
+#include <SDL_opengles2.h>
+
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdio>
+
+#include "imgui.h"
+#include "imgui_impl_opengl3.h"
+#include "imgui_impl_sdl2.h"
+#include "r5link.h"
+
+namespace {
+
+// PL video pattern generator, reached through R5 core 1
+struct VideoControl {
+	R5Link link{"ffe90000.r5f"};
+	bool connected = false;
+	uint32_t ctrl = 0;
+	uint32_t status = 0;
+	uint32_t last_poll = 0;
+
+	// Sends "vid" or "vid 0x..." and takes the ctrl/status from the reply
+	bool exchange(const char *cmd)
+	{
+		std::string reply;
+		unsigned int c, st;
+		connected = link.transact(cmd, reply) &&
+			    std::sscanf(reply.c_str(), "vid ctrl=0x%x status=0x%x", &c, &st) == 2;
+		if (connected) {
+			ctrl = c;
+			status = st;
+		}
+		return connected;
+	}
+
+	void set(uint32_t new_ctrl)
+	{
+		char cmd[32];
+		std::snprintf(cmd, sizeof(cmd), "vid 0x%08x", static_cast<unsigned int>(new_ctrl));
+		exchange(cmd);
+	}
+
+	void poll(uint32_t now_ms)
+	{
+		if (now_ms - last_poll >= 200) {
+			last_poll = now_ms;
+			exchange("vid");
+		}
+	}
+
+	void draw()
+	{
+		ImGui::SetNextWindowPos(ImVec2(40, 420), ImGuiCond_FirstUseEver);
+		ImGui::Begin("Video");
+		if (!connected) {
+			ImGui::TextDisabled("R5 core 1 not available (firmware or PL not up)");
+			ImGui::End();
+			return;
+		}
+
+		uint32_t c = ctrl;
+		static const char *patterns[] = { "Colour bars + ramp", "Checkerboard", "Grid", "Flat grey" };
+		int pattern = static_cast<int>(c & 3);
+		bool square = !(c & (1u << 3));
+		int speed = static_cast<int>((c >> 4) & 0xf);
+		float rgb[3] = { ((c >> 24) & 0xff) / 255.0f, ((c >> 16) & 0xff) / 255.0f,
+				 ((c >> 8) & 0xff) / 255.0f };
+
+		bool changed = false;
+		changed |= ImGui::Combo("pattern", &pattern, patterns, IM_ARRAYSIZE(patterns));
+		changed |= ImGui::Checkbox("square", &square);
+		changed |= ImGui::SliderInt("speed", &speed, 0, 15);
+		changed |= ImGui::ColorEdit3("square colour", rgb);
+		if (changed) {
+			auto byte = [](float f) { return static_cast<uint32_t>(f * 255.0f + 0.5f) & 0xff; };
+			c = static_cast<uint32_t>(pattern) | (square ? 0u : 1u << 3) |
+			    static_cast<uint32_t>(speed) << 4 |
+			    byte(rgb[0]) << 24 | byte(rgb[1]) << 16 | byte(rgb[2]) << 8;
+			set(c);
+		}
+
+		uint32_t st = status;
+		ImGui::Separator();
+		ImGui::Text("square at %4u, %4u  moving %s%s", st & 0xfff, (st >> 12) & 0x7ff,
+			    (st >> 24) & 1 ? "down" : "up", (st >> 23) & 1 ? "-right" : "-left");
+		ImGui::Text("frame %3u (mod 128), ctrl 0x%08x", st >> 25, static_cast<unsigned int>(ctrl));
+		ImGui::End();
+	}
+};
+
+} // namespace
+
+int main(int, char **)
+{
+	SDL_SetHint(SDL_HINT_VIDEODRIVER, "kmsdrm");
+	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_EVENTS) != 0) {
+		std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+		return 1;
+	}
+
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+	SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+
+	SDL_DisplayMode mode;
+	SDL_GetDesktopDisplayMode(0, &mode);
+	SDL_Window *window = SDL_CreateWindow("kr260-ui", 0, 0, mode.w, mode.h,
+					      SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+	if (!window) {
+		std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+		return 1;
+	}
+	SDL_GLContext gl = SDL_GL_CreateContext(window);
+	if (!gl) {
+		std::fprintf(stderr, "SDL_GL_CreateContext: %s\n", SDL_GetError());
+		return 1;
+	}
+	SDL_GL_MakeCurrent(window, gl);
+	SDL_GL_SetSwapInterval(1);
+	std::printf("%dx%d@%dHz, GL_RENDERER: %s\n", mode.w, mode.h, mode.refresh_rate,
+		    glGetString(GL_RENDERER));
+
+	IMGUI_CHECKVERSION();
+	ImGui::CreateContext();
+	ImGuiIO &io = ImGui::GetIO();
+	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+	io.IniFilename = nullptr;
+	// KMS has no hardware cursor plane here; let ImGui draw it
+	io.MouseDrawCursor = true;
+
+	ImGui::StyleColorsDark();
+	ImGuiStyle &style = ImGui::GetStyle();
+	style.ScaleAllSizes(1.5f);
+	style.FontScaleDpi = 1.5f;
+
+	ImGui_ImplSDL2_InitForOpenGL(window, gl);
+	ImGui_ImplOpenGL3_Init("#version 100");
+
+	// Fully transparent: the PL video shows through outside the UI windows
+	ImVec4 clear = ImVec4(0.10f, 0.12f, 0.16f, 0.00f);
+	VideoControl video;
+	bool show_demo = false;
+	bool running = true;
+	bool power_off = false;
+	while (running) {
+		SDL_Event ev;
+		while (SDL_PollEvent(&ev)) {
+			ImGui_ImplSDL2_ProcessEvent(&ev);
+			if (ev.type == SDL_QUIT ||
+			    (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE))
+				running = false;
+		}
+
+		ImGui_ImplOpenGL3_NewFrame();
+		ImGui_ImplSDL2_NewFrame();
+		ImGui::NewFrame();
+
+		ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
+		ImGui::Begin("KR260");
+		ImGui::Text("%.0fx%.0f, %.1f FPS (%.2f ms)", io.DisplaySize.x, io.DisplaySize.y,
+			    io.Framerate, 1000.0f / io.Framerate);
+		ImGui::Text("GL: %s", reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
+		ImGui::ColorEdit4("background", &clear.x);
+		ImGui::TextDisabled("background alpha < 1 shows the PL video");
+		ImGui::Checkbox("ImGui demo window", &show_demo);
+		if (ImGui::Button("Quit"))
+			running = false;
+		ImGui::SameLine();
+		if (ImGui::Button("Power off..."))
+			ImGui::OpenPopup("Power off?");
+		if (ImGui::BeginPopupModal("Power off?", nullptr,
+					   ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::Text("Shut down the board?");
+			if (ImGui::Button("Power off")) {
+				power_off = true;
+				running = false;
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel"))
+				ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+		ImGui::End();
+		if (show_demo)
+			ImGui::ShowDemoWindow(&show_demo);
+
+		video.poll(SDL_GetTicks());
+		video.draw();
+
+		ImGui::Render();
+		glViewport(0, 0, static_cast<int>(io.DisplaySize.x),
+			   static_cast<int>(io.DisplaySize.y));
+		glClearColor(clear.x * clear.w, clear.y * clear.w, clear.z * clear.w, clear.w);
+		glClear(GL_COLOR_BUFFER_BIT);
+		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+		SDL_GL_SwapWindow(window);
+	}
+
+	ImGui_ImplOpenGL3_Shutdown();
+	ImGui_ImplSDL2_Shutdown();
+	ImGui::DestroyContext();
+	SDL_GL_DeleteContext(gl);
+	SDL_DestroyWindow(window);
+	SDL_Quit();
+
+	if (power_off) {
+		// Display released above; init's shutdown (rcK) does the rest
+		execl("/sbin/poweroff", "poweroff", static_cast<char *>(nullptr));
+		std::perror("poweroff");
+		return 1;
+	}
+	return 0;
+}

@@ -1,0 +1,8 @@
+config BR2_PACKAGE_PL_FIRMWARE
+	bool "pl-firmware"
+	select BR2_PACKAGE_HOST_DTC
+	help
+	  Installs the PL bitstream (core/out/core.bin, built with Vivado
+	  via "make" in core/) and its device tree overlay
+	  (core/dts/core.dtso) into /lib/firmware. S80pl loads them at
+	  boot.

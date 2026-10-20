@@ -1,0 +1,4 @@
+source "$BR2_EXTERNAL_KR260_PATH/package/imgui/Config.in"
+source "$BR2_EXTERNAL_KR260_PATH/package/kr260-ui/Config.in"
+source "$BR2_EXTERNAL_KR260_PATH/package/pl-firmware/Config.in"
+source "$BR2_EXTERNAL_KR260_PATH/package/r5-firmware/Config.in"

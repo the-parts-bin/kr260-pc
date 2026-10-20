@@ -1,0 +1,17 @@
+# R5 remoteproc + RPMsg (split mode, see dts/kr260-rpu-split.dtso)
+CONFIG_MAILBOX=y
+CONFIG_ZYNQMP_IPI_MBOX=y
+CONFIG_REMOTEPROC=y
+CONFIG_REMOTEPROC_CDEV=y
+CONFIG_XLNX_R5_REMOTEPROC=y
+CONFIG_RPMSG=y
+CONFIG_RPMSG_VIRTIO=y
+CONFIG_RPMSG_CHAR=y
+CONFIG_RPMSG_CTRL=y
+# remoteproc trace buffers are exposed in debugfs
+CONFIG_DEBUG_FS=y
+# Text console on DisplayPort
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+# Mali-400 MP2 GPU (open-source lima driver, used by Mesa)
+CONFIG_DRM_LIMA=y
