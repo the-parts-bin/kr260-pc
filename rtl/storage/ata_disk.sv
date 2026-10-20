@@ -62,6 +62,7 @@ module ata_disk #(
     logic [7:0] features, error, count, sect, cyl_lo, cyl_hi, drvhead, status;
     logic       nien, srst;
     logic       xfer8;          // 8-bit data transfers
+    logic [3:0] mult;           // READ/WRITE MULTIPLE block size, 0: not set
 
     wire present = sectors != 0;
     wire drive1 = drvhead[4];
@@ -199,6 +200,7 @@ module ata_disk #(
         8'd56: id_word = 16'(SPT);
         8'd57: id_word = chs_size[15:0];
         8'd58: id_word = {4'd0, chs_size[27:16]};
+        8'd59: id_word = mult != 0 ? {8'h01, 4'd0, mult} : 16'h0000;
         8'd60: id_word = sectors[15:0];
         8'd61: id_word = {4'd0, sectors[27:16]};
         default: id_word = 16'h0000;
@@ -305,8 +307,20 @@ module ata_disk #(
                     status <= ST_DRDY | ST_DSC;
                     irq <= !nien;
                 end
+                8'hc6: begin                            // SET MULTIPLE MODE
+                    // Blocks up to the 8 sectors of the buffer, so the
+                    // host polls at least at every buffer refill
+                    if (count == 1 || count == 2 || count == 4 || count == 8) begin
+                        mult <= count[3:0];
+                        status <= ST_DRDY | ST_DSC;
+                    end else begin
+                        error <= ER_ABRT;
+                        status <= ST_DRDY | ST_DSC | ST_ERR;
+                    end
+                    irq <= !nien;
+                end
                 8'h40, 8'h41,                           // READ VERIFY,
-                8'h91, 8'hc6, 8'h1?, 8'h7?,             // parameters, multiple,
+                8'h91, 8'h1?, 8'h7?,                    // parameters,
                 8'he0, 8'he1, 8'he2, 8'he3, 8'he5, 8'he7: begin // seek, power
                     status <= ST_DRDY | ST_DSC;
                     irq <= !nien;
@@ -482,6 +496,7 @@ module ata_disk #(
             nien <= 0;
             srst <= 0;
             xfer8 <= 0;
+            mult <= 0;
             irq <= 0;
             m_req <= 0;
             m_write <= 0;

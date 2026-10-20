@@ -509,3 +509,11 @@ on any core with an 8088 bus (loader + register dump through I/O ports, see
 `sim/cpu/tb_cpu.cpp`). MCL86 passes the first 100 tests of 316 of the 320
 opcode files; MOVS/CMPS (A4-A7) leave the reserved FLAGS bit 3 set, which
 a real 8088 reads as 0.
+
+**M1 (XT, functional)**, in simulation: GLaBIOS POST, the XTIDE Universal
+BIOS on an emulated XT-CF adapter and ATA disk (sectors through the disk
+mailbox), FreeDOS 1.3 kernel and FreeCOM boot to the C:\> prompt
+(`make -C sim xt-freedos`, about 45 s of machine time). CGA and Hercules
+cards. FPGA build of shell + XT meets timing; not yet run on the board.
+Missing for M1: floppy controller with DMA, AdLib, speaker audio path,
+serial mouse.
