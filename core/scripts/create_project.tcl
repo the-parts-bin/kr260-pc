@@ -43,6 +43,8 @@ add_files -norecurse [concat [list \
     $top/rtl/video/monitor/vmon_capture.sv \
     $top/rtl/video/monitor/vmon_scanout.sv \
     $top/rtl/video/testcard/testcard.sv \
+    $top/rtl/audio/dp_audio_out.sv \
+    $top/rtl/audio/pcm_sampler.sv \
     $top/rtl/video/cga/crtc6845.sv \
     $top/rtl/video/cga/cga.sv \
     $top/rtl/video/mda/mda.sv \
@@ -56,7 +58,7 @@ add_files -norecurse [concat [list \
     $pcxt/8088/mcl86_biu_max.sv \
     $pcxt/8088/wrappers/i8088.sv \
     $pcxt/8088/mcl86_ucode.mem \
-] [lsearch -all -inline -not [glob $kf/KF8259/HDL/*.sv $kf/KF8253/HDL/*.sv \
+] [glob $cache/jtopl/hdl/*.v] [lsearch -all -inline -not [glob $kf/KF8259/HDL/*.sv $kf/KF8253/HDL/*.sv \
     $kf/KF8255/HDL/*.sv $kf/KF8237/HDL/*.sv] *_inst.sv] [glob $kf/KF*/HDL/*.svh]]
 set_property include_dirs [list $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
@@ -79,6 +81,7 @@ set_property -dict [list \
     CONFIG.PSU__USE__S_AXI_GP3 1 \
     CONFIG.PSU__SAXIGP3__DATA_WIDTH 128 \
     CONFIG.PSU__USE__VIDEO 1 \
+    CONFIG.PSU__USE__AUDIO 1 \
     CONFIG.PSU__CRF_APB__DP_VIDEO_REF_CTRL__FREQMHZ 148.5 \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ 100 \
@@ -139,6 +142,8 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz mclk
 set_property -dict [list \
     CONFIG.PRIM_IN_FREQ.VALUE_SRC PROPAGATED \
     CONFIG.CLKOUT1_REQUESTED_OUT_FREQ 57.272727 \
+    CONFIG.CLKOUT2_USED true \
+    CONFIG.CLKOUT2_REQUESTED_OUT_FREQ 24.576 \
     CONFIG.USE_LOCKED false \
     CONFIG.USE_RESET false \
 ] [get_bd_cells mclk]
@@ -152,6 +157,11 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
 set_property offset 0x80020000 [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 set_property range 8K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+# Machine audio to the DP live audio input (paced by its TREADY)
+connect_bd_intf_net [get_bd_intf_pins shell/m_axis_aud] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
+# (the stream clock is also the DP audio clock: 512 x 48 kHz = 24.576 MHz,
+# the wizard's second output; the PS takes at most 25 MHz there)
+connect_bd_net [get_bd_pins mclk/clk_out2] [get_bd_pins zynq_ps/dp_s_axis_audio_clk] [get_bd_pins shell/aud_clk]
 assign_bd_address -target_address_space /shell/m_axi_vid [get_bd_addr_segs zynq_ps/SAXIGP3/*]
 # Video control/status at 0x8001_0000 (owned by R5 core 1):
 #   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v

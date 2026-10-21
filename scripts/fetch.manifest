@@ -40,3 +40,6 @@ roms/ide_xt_r638.bin file  https://www.xtideuniversalbios.org/binaries/r638/ide_
 freedos/ke2046_86f16.zip file  https://github.com/FDOS/kernel/releases/download/ke2046/ke2046_86f16.zip 3fc4adb1f693526089df3d46a6512f2c2201d6cffdda40eac4b99d666dcd356a
 freedos/command086.zip file  https://github.com/FDOS/freecom/releases/download/com086/command.zip b0cbfc65f58a2f0f2b88f172bf2a99a306b761ed5b10edcc668f9f047cf42f68
 fdkernel git   https://github.com/FDOS/kernel.git  d6791add2043c9d7b584d840a8ffaf8829fd2bdc  boot
+
+# jtopl (GPL-3.0, Jose Tejada): cycle-accurate OPL2 for the AdLib
+jtopl  git   https://github.com/jotego/jtopl.git  7ac0c819ad274e208206f2acccbbde80aa06ed1a  hdl

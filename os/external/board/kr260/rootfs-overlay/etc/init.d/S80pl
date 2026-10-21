@@ -10,6 +10,7 @@
 OVERLAY=/lib/firmware/core.dtbo
 CFG=/sys/kernel/config/device-tree/overlays/core
 LIVE=/sys/bus/platform/devices/fd4a0000.display/live_video
+AUDIO=/sys/bus/platform/devices/fd4a0000.display/live_audio
 
 # live_video 0|1: takes effect when the CRTC is next enabled, so cycle the
 # framebuffer console's blanking (a running DRM client, e.g. kr260-ui, picks
@@ -49,6 +50,8 @@ start)
 		echo OK
 		start_shell
 		live_video 1
+		# DP audio from the PL (needs the display up)
+		[ -w "$AUDIO" ] && echo 1 > "$AUDIO"
 	else
 		echo FAIL
 		rmdir "$CFG"
@@ -57,6 +60,7 @@ start)
 stop)
 	# The R5s must stop touching the PL first (S90r5 stop sends "pl off"),
 	# the display must stop using the PL's clock and the shell its DMA
+	[ -w "$AUDIO" ] && echo 0 > "$AUDIO"
 	live_video 0
 	command -v pcctl >/dev/null && pcctl stop 2>/dev/null
 	[ -d "$CFG" ] && rmdir "$CFG"

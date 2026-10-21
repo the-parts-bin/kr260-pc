@@ -75,6 +75,15 @@ module pc_core (
     // m_cfg0/1 are quasi-static configuration words; the load port writes
     // ROM, RAM or font bytes (while the machine is in reset)
 
+    // DP live audio (S_AXIS_AUDIO of the PS), aud_clk domain (<= 25 MHz)
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aud_clk CLK" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axis_aud" *)
+    input  wire         aud_clk,
+    output wire  [31:0] m_axis_aud_tdata,
+    output wire         m_axis_aud_tid,
+    output wire         m_axis_aud_tvalid,
+    input  wire         m_axis_aud_tready,
+
     // Interrupt to the PS: a disk request is pending
     output wire         irq,
 
@@ -108,6 +117,8 @@ module pc_core (
     wire [31:0] m_blk_lba;
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
+    wire        m_aud_valid;
+    wire [15:0] m_aud_l, m_aud_r;
 
     pc_shell shell (
         .clk(clk),
@@ -180,7 +191,11 @@ module pc_core (
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_post(m_post),
-        .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data)
+        .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
+        .m_aud_valid(m_aud_valid), .m_aud_l(m_aud_l), .m_aud_r(m_aud_r),
+        .aud_clk(aud_clk),
+        .m_axis_aud_tdata(m_axis_aud_tdata), .m_axis_aud_tid(m_axis_aud_tid),
+        .m_axis_aud_tvalid(m_axis_aud_tvalid), .m_axis_aud_tready(m_axis_aud_tready)
     );
 
     xt_machine #(.OSC_DIV(4)) machine (
@@ -195,7 +210,8 @@ module pc_core (
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
-        .speaker(), .post_code(m_post),
+        .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
+        .post_code(m_post),
         .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data()
     );
 endmodule

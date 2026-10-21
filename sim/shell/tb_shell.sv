@@ -128,6 +128,9 @@ module tb_shell (
         .irq(irq),
         .m_rst_o(), .m_cfg0(), .m_cfg1(), .m_post(8'd0),
         .m_ld_we(), .m_ld_font(), .m_ld_addr(), .m_ld_data(),
+        .m_aud_valid(1'b0), .m_aud_l(16'd0), .m_aud_r(16'd0),
+        .aud_clk(clk), .m_axis_aud_tdata(), .m_axis_aud_tid(), .m_axis_aud_tvalid(),
+        .m_axis_aud_tready(1'b1),
         .vid_clk(vid_clk),
         .vid_hs_i(p_hs), .vid_vs_i(p_vs), .vid_de_i(p_de), .vid_pixel_i(p_pixel),
         .vid_hs_o(vid_hs), .vid_vs_o(vid_vs), .vid_de_o(vid_de), .vid_pixel_o(vid_pixel)

@@ -11,4 +11,5 @@
 set_clock_groups -asynchronous \
     -group [get_clocks clk_pl_0] \
     -group [get_clocks dp_video_ref] \
-    -group [get_clocks -filter {NAME =~ clk_out1_*mclk*}]
+    -group [get_clocks -filter {NAME =~ clk_out1_*mclk*}] \
+    -group [get_clocks -filter {NAME =~ clk_out2_*mclk*}]

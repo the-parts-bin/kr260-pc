@@ -19,7 +19,9 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -48,17 +50,22 @@ bool test_bit(const unsigned long *bits, unsigned bit)
 	return bits[bit / (8 * sizeof(long))] >> (bit % (8 * sizeof(long))) & 1;
 }
 
-// Opens the keyboards and mice among /dev/input/event*
-std::vector<InputDev> open_inputs(bool grab)
+// Opens the keyboards and mice among /dev/input/event* that are not in
+// devs yet (called periodically, so devices can be plugged in any time)
+void open_inputs(std::vector<InputDev> &devs, bool grab)
 {
-	std::vector<InputDev> devs;
 	DIR *d = opendir("/dev/input");
 	if (!d)
-		return devs;
+		return;
 	while (dirent *e = readdir(d)) {
 		if (strncmp(e->d_name, "event", 5))
 			continue;
 		std::string path = std::string("/dev/input/") + e->d_name;
+		bool known = false;
+		for (const InputDev &dev : devs)
+			known |= dev.name == path;
+		if (known)
+			continue;
 		int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
 		if (fd < 0)
 			continue;
@@ -80,7 +87,6 @@ std::vector<InputDev> open_inputs(bool grab)
 		devs.push_back({ fd, path });
 	}
 	closedir(d);
-	return devs;
 }
 
 void usage()
@@ -220,7 +226,9 @@ int main(int argc, char **argv)
 		printf("machine running\n");
 	}
 
-	std::vector<InputDev> inputs = open_inputs(grab);
+	std::vector<InputDev> inputs;
+	open_inputs(inputs, grab);
+	time_t last_scan = time(nullptr);
 	std::deque<uint8_t> to_kbd, to_mouse;
 	MouseState ms;
 	bool mouse_moved = false;
@@ -238,9 +246,17 @@ int main(int argc, char **argv)
 		while (disks.poll(shell)) {
 		}
 
-		for (const InputDev &d : inputs) {
+		// Hotplug: look for new devices every second; unplugged ones fail
+		// with ENODEV and are dropped
+		if (time(nullptr) != last_scan) {
+			last_scan = time(nullptr);
+			open_inputs(inputs, grab);
+		}
+		for (size_t i = 0; i < inputs.size(); i++) {
+			const InputDev &d = inputs[i];
 			input_event ev;
-			while (read(d.fd, &ev, sizeof(ev)) == sizeof(ev)) {
+			ssize_t n;
+			while ((n = read(d.fd, &ev, sizeof(ev))) == sizeof(ev)) {
 				if (ev.type == EV_KEY && ev.code >= BTN_MISC && ev.code < KEY_OK) {
 					if (ev.code == BTN_LEFT) ms.left = ev.value;
 					if (ev.code == BTN_RIGHT) ms.right = ev.value;
@@ -263,6 +279,11 @@ int main(int argc, char **argv)
 							to_mouse.push_back(b);
 					mouse_moved = ms.dx || ms.dy;
 				}
+			}
+			if (n < 0 && errno == ENODEV) {
+				printf("input: %s gone\n", d.name.c_str());
+				close(d.fd);
+				inputs.erase(inputs.begin() + i--);
 			}
 		}
 

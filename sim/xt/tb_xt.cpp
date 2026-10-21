@@ -2,7 +2,7 @@
 //
 //   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
 //                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N]
-//                 [--iotrace N] [--warm] [--hd IMG] [--sw1 HEX]
+//                 [--iotrace N] [--warm] [--hd IMG] [--sw1 HEX] [--wav FILE]
 //
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
 // the memory test. --hd serves IMG (raw) as the XT-IDE disk through the disk
@@ -99,7 +99,7 @@ int main(int argc, char **argv)
 	double keys_at = 0;
 	long trace = 0, iotrace = 0;
 	bool warm = false;
-	std::string hd;
+	std::string hd, wav;
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
 
 	for (int i = 1; i < argc; i++) {
@@ -124,6 +124,8 @@ int main(int argc, char **argv)
 			size_t at = s.rfind('@');
 			keys = s.substr(0, at);
 			keys_at = at == std::string::npos ? 0 : atof(s.c_str() + at + 1);
+		} else if (a == "--wav" && more) {
+			wav = argv[++i];
 		} else if (a == "--sw1" && more) {
 			sw1 = strtol(argv[++i], nullptr, 16);
 		} else if (a == "--hd" && more) {
@@ -218,8 +220,13 @@ int main(int argc, char **argv)
 	uint8_t post = 0;
 	const uint64_t end = uint64_t(ms / 1000.0 * CLK_HZ);
 
+	std::vector<int16_t> audio;
 	while (m.cycles < end) {
 		m.tick();
+		if (t.aud_valid && !wav.empty()) {
+			audio.push_back(int16_t(t.aud_l));
+			audio.push_back(int16_t(t.aud_r));
+		}
 
 		// Disk mailbox, host side: one buffer word per cycle
 		t.blk_we = 0;
@@ -336,5 +343,28 @@ int main(int argc, char **argv)
 	printf("%.0f ms, %d frames, POST %02x\n", m.cycles / CLK_HZ * 1000, nframes, post);
 	if (!frames.empty())
 		write_ppm(frames + "/last.ppm", frame, FW, FH);
+	if (!wav.empty()) {
+		// 48 kHz 16-bit stereo WAV
+		FILE *f = fopen(wav.c_str(), "wb");
+		if (f) {
+			uint32_t data = audio.size() * 2, v32;
+			uint16_t v16;
+			fwrite("RIFF", 1, 4, f);
+			v32 = 36 + data; fwrite(&v32, 4, 1, f);
+			fwrite("WAVEfmt ", 1, 8, f);
+			v32 = 16; fwrite(&v32, 4, 1, f);
+			v16 = 1; fwrite(&v16, 2, 1, f);
+			v16 = 2; fwrite(&v16, 2, 1, f);
+			v32 = 48000; fwrite(&v32, 4, 1, f);
+			v32 = 48000 * 4; fwrite(&v32, 4, 1, f);
+			v16 = 4; fwrite(&v16, 2, 1, f);
+			v16 = 16; fwrite(&v16, 2, 1, f);
+			fwrite("data", 1, 4, f);
+			fwrite(&data, 4, 1, f);
+			fwrite(audio.data(), 2, audio.size(), f);
+			fclose(f);
+			printf("%s: %zu samples\n", wav.c_str(), audio.size() / 2);
+		}
+	}
 	return 0;
 }

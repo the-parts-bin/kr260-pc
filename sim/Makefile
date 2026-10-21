@@ -28,6 +28,7 @@ SHELL_RTL := $(ROOT)/rtl/common/cdc.sv \
              $(ROOT)/rtl/common/async_fifo.sv \
              $(ROOT)/rtl/io/host_chan.sv \
              $(ROOT)/rtl/io/blk_mailbox.sv \
+             $(ROOT)/rtl/audio/dp_audio_out.sv \
              $(ROOT)/rtl/video/testcard/testcard.sv \
              $(ROOT)/core/rtl/shell_regs.sv \
              $(ROOT)/core/rtl/pc_shell.v \
@@ -90,6 +91,7 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/chipset/xt/xt_kbd.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
             $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
+            $(ROOT)/rtl/audio/pcm_sampler.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
             $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
 XT_INC   := -I$(KF)/KF8259/HDL -I$(KF)/KF8253/HDL -I$(KF)/KF8255/HDL -I$(KF)/KF8237/HDL
 BIOS     := $(CACHE)/bios/GLABIOS_0.4.2_8X.ROM
@@ -111,6 +113,13 @@ out/hello.img: xt/hello_mbr.asm
 	nasm -f bin -o out/hello_mbr.bin $<
 	dd if=/dev/zero of=$@ bs=1M count=4 status=none
 	dd if=out/hello_mbr.bin of=$@ conv=notrunc status=none
+
+# Sound test disk: AdLib detection, speaker tone, OPL2 note
+out/sound.img: xt/sound_mbr.asm
+	mkdir -p out
+	nasm -f bin -o out/sound_mbr.bin $<
+	dd if=/dev/zero of=$@ bs=1M count=4 status=none
+	dd if=out/sound_mbr.bin of=$@ conv=notrunc status=none
 
 $(FONT):
 	$(ROOT)/scripts/fetch.sh fonts/int10_memory.cpp

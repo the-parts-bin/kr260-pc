@@ -6,6 +6,7 @@
 //   - a disk mailbox through which Linux serves sectors of image files to
 //     the machine's disk controllers
 //   - machine control: reset, configuration words, a load port for ROMs
+//   - audio: the machine's 48 kHz samples to the DP live audio input
 //   - a test card that stands in for the machine's video card; with it off
 //     (CTRL bit 2), the raster comes from the machine (m_vid_*, in the
 //     video card's own clock domain)
@@ -112,6 +113,21 @@ module pc_shell (
     output wire         m_ld_font,
     output wire  [19:0] m_ld_addr,
     output wire   [7:0] m_ld_data,
+
+    // Machine audio (m_clk domain): one stereo sample per pulse, 48 kHz
+    input  wire         m_aud_valid,
+    input  wire  [15:0] m_aud_l,
+    input  wire  [15:0] m_aud_r,
+
+    // DP live audio (S_AXIS_AUDIO of the PS), in the aud_clk domain: 24.576
+    // MHz, which is also the DP audio clock (512 x 48 kHz)
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 aud_clk CLK" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axis_aud" *)
+    input  wire         aud_clk,
+    output wire  [31:0] m_axis_aud_tdata,
+    output wire         m_axis_aud_tid,
+    output wire         m_axis_aud_tvalid,
+    input  wire         m_axis_aud_tready,
 
     // Interrupt to the PS: a disk request is pending
     output wire         irq,
@@ -226,6 +242,22 @@ module pc_shell (
         .rd_clk(m_clk), .rd_rst(1'b0), .rd_en(!ld_empty), .rd_data(ld_q), .rd_empty(ld_empty)
     );
     assign m_ld_we = !ld_empty;
+
+    // Audio samples into the audio clock, then out as IEC60958 subframes
+    wire        aud_empty, aud_take, aud_rst;
+    wire [31:0] aud_q;
+    cdc_sync #(.W(1), .INIT(1'b1)) aud_rst_sync (.clk(aud_clk), .d(rst), .q(aud_rst));
+    async_fifo #(.W(32), .DEPTH_LOG2(4)) aud_fifo (
+        .wr_clk(m_clk), .wr_rst(1'b0), .wr_en(m_aud_valid), .wr_data({m_aud_l, m_aud_r}),
+        .wr_full(), .wr_count(),
+        .rd_clk(aud_clk), .rd_rst(aud_rst), .rd_en(aud_take), .rd_data(aud_q), .rd_empty(aud_empty)
+    );
+    dp_audio_out dp_aud (
+        .clk(aud_clk), .rst(aud_rst),
+        .in_valid(!aud_empty), .in_l(aud_q[31:16]), .in_r(aud_q[15:0]), .in_take(aud_take),
+        .m_axis_tdata(m_axis_aud_tdata), .m_axis_tid(m_axis_aud_tid),
+        .m_axis_tvalid(m_axis_aud_tvalid), .m_axis_tready(m_axis_aud_tready)
+    );
     assign {m_ld_font, m_ld_addr, m_ld_data} = ld_q;
 
     // Byte channels; the machine side is held in reset with the shell

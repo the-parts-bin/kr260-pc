@@ -24,7 +24,8 @@
 // I/O: 00-0F 8237 DMA (refresh cycles on channel 0 only, see below), 20-21 8259 PIC,
 // 3B0-3BF Hercules,
 // 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
-// 300-31F XT-IDE (XT-CF layout, the XTIDE Universal BIOS default) with one
+// 388-389 AdLib (OPL2, jtopl), 300-31F XT-IDE (XT-CF layout, the XTIDE
+// Universal BIOS default) with one
 // ATA disk, 3D0-3DF CGA. The last value
 // written to port 80h is on post_code.
 //
@@ -77,6 +78,9 @@ module xt_machine #(
     input  wire   [7:0] m_blk_rdata,
 
     output logic        speaker,
+    output logic        aud_valid,      // 48 kHz stereo samples
+    output logic [15:0] aud_l,
+    output logic [15:0] aud_r,
     output logic  [7:0] post_code,
 
     // Debug: one pulse per completed bus cycle, with its type, address and
@@ -230,6 +234,7 @@ module xt_machine #(
     wire sel_cgai = port[9:4] == 6'h3d;
     wire sel_mdai = port[9:4] == 6'h3b;
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
+    wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
 
     // =====================================================================
     // Memory
@@ -321,6 +326,29 @@ module xt_machine #(
     assign port_a_in = pb[7] ? sw1 : kbd_byte;
     assign port_c_in = {2'b00, timer_out[2], 1'b0, pb[3] ? sw1[7:4] : sw1[3:0]};
     assign speaker = timer_out[2] && pb[1];
+
+    // AdLib: OPL2 at 3.58 MHz (osc / 4)
+    logic [1:0] opl_div;
+    logic       opl_cen;
+    logic [7:0] opl_q;
+    logic signed [15:0] opl_snd;
+    always_ff @(posedge clk) begin
+        opl_cen <= osc_ce && opl_div == 2'd3;
+        if (osc_ce)
+            opl_div <= opl_div + 1'b1;
+    end
+
+    jtopl2 opl (
+        .rst(rst), .clk(clk), .cen(opl_cen),
+        .din(wr_data), .addr(port[0]),
+        .cs_n(!(io_cyc && sel_opl)), .wr_n(!(io_wr && sel_opl && wr_cnt == 2)),
+        .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
+    );
+
+    pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (
+        .clk(clk), .rst(rst), .speaker(speaker), .fm(opl_snd >>> 1),
+        .valid(aud_valid), .left(aud_l), .right(aud_r)
+    );
 
     xt_kbd kbd (
         .clk(clk), .rst(rst), .osc_ce(osc_ce),
@@ -466,6 +494,7 @@ module xt_machine #(
             else if (sel_cgai) din = cga_io_q;
             else if (sel_mdai) din = mda_io_q;
             else if (sel_ide)  din = ide_q;
+            else if (sel_opl)  din = opl_q;
         S_INTA:
             din = pic_q;
         default: ;
