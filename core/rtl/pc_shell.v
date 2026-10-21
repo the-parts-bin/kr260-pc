@@ -108,6 +108,8 @@ module pc_shell (
     output wire         m_rst_o,
     output wire  [31:0] m_cfg0,
     output wire  [31:0] m_cfg1,
+    output wire  [31:0] m_cfg2,
+    output wire  [31:0] m_cfg3,
     input  wire   [7:0] m_post,
     output wire         m_ld_we,
     output wire         m_ld_font,
@@ -180,7 +182,7 @@ module pc_shell (
     wire [15:0] chan_in_free, chan_out_data;
 
     wire        mach_run, ld_push, ld_full;
-    wire [31:0] mach_cfg0, mach_cfg1;
+    wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3;
     wire [20:0] ld_word;
     wire  [7:0] ld_byte, mach_post;
 
@@ -223,6 +225,7 @@ module pc_shell (
         .blk_count(blk_count), .blk_lba(blk_lba), .blk_ack(blk_ack), .blk_err(blk_err),
         .blk_addr(blk_addr), .blk_we(blk_we), .blk_wdata(blk_wdata), .blk_rdata(blk_rdata),
         .mach_run(mach_run), .mach_cfg0(mach_cfg0), .mach_cfg1(mach_cfg1),
+        .mach_cfg2(mach_cfg2), .mach_cfg3(mach_cfg3),
         .mach_post(mach_post),
         .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full)
     );
@@ -231,7 +234,8 @@ module pc_shell (
     wire m_run;
     cdc_sync run_sync (.clk(m_clk), .d(mach_run && !rst), .q(m_run));
     assign m_rst_o = !m_run;
-    cdc_sync #(.W(64)) cfg_sync (.clk(m_clk), .d({mach_cfg1, mach_cfg0}), .q({m_cfg1, m_cfg0}));
+    cdc_sync #(.W(128)) cfg_sync (.clk(m_clk), .d({mach_cfg3, mach_cfg2, mach_cfg1, mach_cfg0}),
+                                  .q({m_cfg3, m_cfg2, m_cfg1, m_cfg0}));
     cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
 
     wire        ld_empty;

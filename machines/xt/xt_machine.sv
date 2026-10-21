@@ -21,16 +21,19 @@
 // Both display cards run; the one the switches name as the primary display
 // (SW1 bits 5-4: 11 monochrome) drives the raster output.
 //
-// I/O: 00-0F 8237 DMA (refresh cycles on channel 0 only, see below), 20-21 8259 PIC,
+// I/O: 00-0F 8237 DMA (channel 0 refresh, channel 2 floppy), 20-21 8259 PIC,
 // 3B0-3BF Hercules,
 // 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
-// 388-389 AdLib (OPL2, jtopl), 300-31F XT-IDE (XT-CF layout, the XTIDE
+// 388-389 AdLib (OPL2, jtopl), 3F0-3F7 floppy controller (ao486's, two
+// drives, DMA 2, IRQ 6), 300-31F XT-IDE (XT-CF layout, the XTIDE
 // Universal BIOS default) with one
 // ATA disk, 3D0-3DF CGA. The last value
 // written to port 80h is on post_code.
 //
-// The disk's sectors come from the host through the disk mailbox (m_blk_*,
-// device 2); hd_sectors is its size (0: no disk).
+// The disks' sectors come from the host through the disk mailbox (m_blk_*):
+// devices 0 and 1 the floppy drives (fd_media*: geometry, see
+// rtl/storage/fdc_bridge.sv), device 2 the hard disk (hd_sectors: its size,
+// 0 = none).
 //
 // Bus: the 8088 runs in maximum mode; its S2-S0 status is decoded here like
 // an 8288. No wait states yet, no DMA refresh (M2).
@@ -64,6 +67,8 @@ module xt_machine #(
 
     // Disk mailbox, machine side (see rtl/io/blk_mailbox.sv)
     input  wire  [27:0] hd_sectors,
+    input  wire  [31:0] fd_media0,
+    input  wire  [31:0] fd_media1,
     output logic        m_blk_req,
     output logic        m_blk_write,
     output logic  [1:0] m_blk_dev,
@@ -88,7 +93,8 @@ module xt_machine #(
     output logic        dbg_cyc,
     output logic  [2:0] dbg_type,
     output logic [19:0] dbg_addr,
-    output logic  [7:0] dbg_data
+    output logic  [7:0] dbg_data,
+    output logic  [7:0] dbg_dma         // {fdc drq, hrq, hlda, mw_n, dack[3:0]}
 );
     // =====================================================================
     // Clock enables
@@ -127,6 +133,7 @@ module xt_machine #(
     // =====================================================================
     // CPU
 
+    logic        dma_hlda;          // the 8237 has the bus
     logic [19:0] ad;
     logic  [7:0] dout, din;
     logic  [2:0] status;
@@ -134,7 +141,7 @@ module xt_machine #(
 
     i8088 cpu (
         .CORE_CLK(clk), .CLK(cpu_clk), .RESET(rst),
-        .READY(1'b1), .INTR(intr), .NMI(1'b0),
+        .READY(!dma_hlda), .INTR(intr), .NMI(1'b0),
         .ad_out(ad), .dout(dout), .din(din),
         .lock_n(), .s6_3_mux(), .s2_s0_out(status), .SEGMENT(), .biu_done(),
         .cycle_accrate(1'b1),
@@ -235,6 +242,7 @@ module xt_machine #(
     wire sel_mdai = port[9:4] == 6'h3b;
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
     wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
+    wire sel_fdc  = port[9:3] == 7'h7e;                  // 3F0-3F7
 
     // =====================================================================
     // Memory
@@ -250,12 +258,16 @@ module xt_machine #(
 
     // RAM: one port, shared with the host load port (used while the CPU is
     // held in reset)
+    // held in reset) and with DMA (which has the bus while dma_hlda)
     wire ld_ram = ld_we && !ld_font && ld_addr < 20'ha0000;
+    logic        dma_mem_we;
+    logic [19:0] dma_addr, dma_waddr;
+    logic  [7:0] dma_wdata, dma_wbyte;
     byte_ram #(.BYTES(655360), .READ_LATENCY(2)) ram (
         .clk(clk),
-        .addr(ld_ram ? ld_addr : cyc_addr),
-        .we(ld_ram || (mem_wr && sel_ram)),
-        .wdata(ld_ram ? ld_data : wr_data),
+        .addr(ld_ram ? ld_addr : dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : cyc_addr),
+        .we(ld_ram || (mem_wr && sel_ram) || (dma_mem_we && dma_waddr < 20'ha0000)),
+        .wdata(ld_ram ? ld_data : dma_mem_we ? dma_wbyte : wr_data),
         .rdata(ram_q)
     );
 
@@ -357,15 +369,59 @@ module xt_machine #(
         .data(kbd_byte), .irq(kbd_irq)
     );
 
-    assign irq = {6'd0, kbd_irq, timer_out[0]};
+    logic fdc_irq;
+    assign irq = {1'b0, fdc_irq, 4'd0, kbd_irq, timer_out[0]};
 
     // DMA controller. Channel 0 does the DRAM refresh: on the XT, PIT
     // channel 1 sets a flip-flop that requests it every 15 us, and DACK0
-    // clears it. The BIOS checks that channel 0 counts. For now the hold
-    // request is granted at once and the cycles do not take the bus from
-    // the CPU (they touch nothing): exact bus sharing comes with M2.
-    logic [3:0] dma_ack;
+    // clears it (the BIOS checks that channel 0 counts). Channel 2 serves
+    // the floppy controller.
+    //
+    // The 8237 gets the bus (HLDA) when the CPU is between bus cycles; a CPU
+    // bus cycle that starts meanwhile waits (READY low) until it is done.
+    // Its memory cycles use the RAM port at {page, address}; the device side
+    // of a transfer is the one whose DACK is active.
+    logic [3:0] dma_ack, dma_ack_n;     // the 8237's DACK outputs are active low
     logic       dma_hrq, refresh_req, timer1_d;
+    logic       fdc_drq;
+    logic [15:0] dma_a16;
+    logic       dma_mr_n, dma_mw_n, dma_ior_n, dma_iow_n, dma_eop_n;
+    logic       dma_mr_n_d, dma_mw_n_d;
+
+    always_ff @(posedge clk) begin
+        if (!dma_hrq)
+            dma_hlda <= 0;
+        else if (cpu_ce_pos && status == S_PASV && !cyc_active && wr_cnt == 0)
+            dma_hlda <= 1;
+        if (rst)
+            dma_hlda <= 0;
+    end
+
+    assign dma_ack = ~dma_ack_n;
+
+    // Page registers: 81h channel 2, 82h channel 3, 83h channel 1
+    always_comb begin
+        dma_addr = {4'd0, dma_a16};
+        if (dma_ack[2]) dma_addr[19:16] = dma_page[1];
+        if (dma_ack[3]) dma_addr[19:16] = dma_page[2];
+        if (dma_ack[1]) dma_addr[19:16] = dma_page[3];
+    end
+
+    // Memory write at the end of the 8237's write command, with the address
+    // and data latched during it (DACK and the address may be gone by then);
+    // memory data for the device latched at the end of its read command
+    logic [7:0] dma_rbyte;
+    always_ff @(posedge clk) begin
+        dma_mr_n_d <= dma_mr_n;
+        dma_mw_n_d <= dma_mw_n;
+        dma_mem_we <= dma_hlda && dma_mw_n && !dma_mw_n_d;
+        if (!dma_mw_n) begin
+            dma_waddr <= dma_addr;
+            dma_wbyte <= dma_wdata;
+        end
+        if (dma_mr_n && !dma_mr_n_d)
+            dma_rbyte <= ram_q;
+    end
     always_ff @(posedge clk) begin
         timer1_d <= timer_out[1];
         if (timer_out[1] && !timer1_d)
@@ -378,14 +434,15 @@ module xt_machine #(
 
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hrq),
-        .dma_request({3'd0, refresh_req}), .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(dma_q),
-        .io_read_n_in(io_read_n), .io_read_n_out(), .io_read_n_io(),
-        .io_write_n_in(io_write_n), .io_write_n_out(), .io_write_n_io(),
-        .end_of_process_n_in(1'b1), .end_of_process_n_out(),
-        .address_in(port[3:0]), .address_out(), .output_highst_address(),
-        .hold_request(dma_hrq), .dma_acknowledge(dma_ack), .address_enable(), .address_strobe(),
-        .memory_read_n(), .memory_write_n()
+        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hlda),
+        .dma_request({1'b0, fdc_drq, 1'b0, refresh_req}), .data_bus_in(wr_strobe ? wr_data : dout),
+        .data_bus_out(dma_q),
+        .io_read_n_in(io_read_n), .io_read_n_out(dma_ior_n), .io_read_n_io(),
+        .io_write_n_in(io_write_n), .io_write_n_out(dma_iow_n), .io_write_n_io(),
+        .end_of_process_n_in(1'b1), .end_of_process_n_out(dma_eop_n),
+        .address_in(port[3:0]), .address_out(dma_a16), .output_highst_address(),
+        .hold_request(dma_hrq), .dma_acknowledge(dma_ack_n), .address_enable(), .address_strobe(),
+        .memory_read_n(dma_mr_n), .memory_write_n(dma_mw_n)
     );
 
     always_ff @(posedge clk) begin
@@ -464,14 +521,86 @@ module xt_machine #(
         .ide_wdata(ide_wdata), .ide_rdata(ide_rdata)
     );
 
+    // Mailbox clients: 0 the hard disk, 1 the floppy controller
+    logic  [1:0] c_req, c_write, c_done, c_idle, c_we;
+    logic  [1:0] c_dev [2];
+    logic  [3:0] c_count [2];
+    logic [31:0] c_lba [2];
+    logic [11:0] c_addr [2];
+    logic  [7:0] c_wdata [2];
+
     ata_disk #(.DEV(2'd2)) hd (
         .clk(clk), .rst(rst), .sectors(hd_sectors),
         .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
         .wdata(ide_wdata), .rdata(ide_rdata), .irq(),
-        .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
-        .m_count(m_blk_count), .m_lba(m_blk_lba), .m_done(m_blk_done),
-        .m_err(m_blk_err), .m_idle(m_blk_idle), .m_addr(m_blk_addr),
-        .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
+        .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
+        .m_count(c_count[0]), .m_lba(c_lba[0]), .m_done(c_done[0]),
+        .m_err(m_blk_err), .m_idle(c_idle[0]), .m_addr(c_addr[0]),
+        .m_we(c_we[0]), .m_wdata(c_wdata[0]), .m_rdata(m_blk_rdata)
+    );
+
+    // =====================================================================
+    // Floppy controller (ao486), its sectors through fdc_bridge
+
+    logic  [7:0] fdc_q, fdc_dma_out;
+    logic  [1:0] fdc_request;
+    logic  [3:0] fdc_mgmt_addr;
+    logic        fdc_mgmt_fddn, fdc_mgmt_wr, fdc_mgmt_rd;
+    logic [15:0] fdc_mgmt_wdata, fdc_mgmt_rdata;
+    logic        io_rd_d, io_rd_dd, dack2_d, fdc_tc;
+    logic  [7:0] fdc_rq;            // read data, latched after the read pulse
+
+    // The controller's read data shows the addressed register every cycle
+    // and a read of the data register moves on to the next result byte, so
+    // the byte is taken right after the read pulse, as on PCXT_MiSTer
+    always_ff @(posedge clk) begin
+        io_rd_d <= io_rd && sel_fdc;
+        io_rd_dd <= io_rd && sel_fdc && !io_rd_d;
+        if (io_rd_dd)
+            fdc_rq <= fdc_q;
+        dack2_d <= dma_ack[2];
+        // Terminal count during the transfer, for its acknowledge
+        if (!dma_ack[2])
+            fdc_tc <= 0;
+        else if (!dma_eop_n)
+            fdc_tc <= 1;
+    end
+    wire fdc_dma_done = dack2_d && !dma_ack[2];    // end of a channel 2 transfer
+
+    floppy fdc (
+        .clk(clk), .rst_n(!rst),
+        .dma_req(fdc_drq), .dma_ack(fdc_dma_done), .dma_tc(fdc_tc && fdc_dma_done),
+        .dma_readdata(dma_rbyte), .dma_writedata(fdc_dma_out),
+        .irq(fdc_irq),
+        .io_address(port[2:0]),
+        .io_read(io_rd && sel_fdc && !io_rd_d), .io_readdata(fdc_q),
+        .io_write(io_wr && sel_fdc && wr_cnt == 2), .io_writedata(wr_data),
+        .fdd0_inserted(),
+        .mgmt_address(fdc_mgmt_addr), .mgmt_fddn(fdc_mgmt_fddn), .mgmt_write(fdc_mgmt_wr),
+        .mgmt_writedata(fdc_mgmt_wdata), .mgmt_read(fdc_mgmt_rd), .mgmt_readdata(fdc_mgmt_rdata),
+        .wp(2'b00), .clock_rate(28'(int'(14318180.0 * OSC_DIV))),
+        .request(fdc_request)
+    );
+    assign dma_wdata = dma_ack[2] ? fdc_dma_out : 8'hff;
+    assign dbg_dma = {fdc_drq, dma_hrq, dma_hlda, dma_mw_n, dma_ack};    // dack active high
+
+    fdc_bridge fdc_mb (
+        .clk(clk), .rst(rst), .media0(fd_media0), .media1(fd_media1),
+        .request(fdc_request), .mgmt_address(fdc_mgmt_addr), .mgmt_fddn(fdc_mgmt_fddn),
+        .mgmt_write(fdc_mgmt_wr), .mgmt_writedata(fdc_mgmt_wdata), .mgmt_read(fdc_mgmt_rd),
+        .mgmt_readdata(fdc_mgmt_rdata),
+        .m_req(c_req[1]), .m_write(c_write[1]), .m_dev(c_dev[1]), .m_count(c_count[1]),
+        .m_lba(c_lba[1]), .m_done(c_done[1]), .m_err(m_blk_err), .m_idle(c_idle[1]),
+        .m_addr(c_addr[1]), .m_we(c_we[1]), .m_wdata(c_wdata[1]), .m_rdata(m_blk_rdata)
+    );
+
+    blk_arb mb_arb (
+        .clk(clk), .rst(rst),
+        .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
+        .c_done(c_done), .c_idle(c_idle), .c_addr(c_addr), .c_we(c_we), .c_wdata(c_wdata),
+        .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev), .m_count(m_blk_count),
+        .m_lba(m_blk_lba), .m_done(m_blk_done), .m_idle(m_blk_idle),
+        .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata)
     );
 
     // =====================================================================
@@ -495,6 +624,7 @@ module xt_machine #(
             else if (sel_mdai) din = mda_io_q;
             else if (sel_ide)  din = ide_q;
             else if (sel_opl)  din = opl_q;
+            else if (sel_fdc)  din = fdc_rq;
         S_INTA:
             din = pic_q;
         default: ;

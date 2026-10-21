@@ -13,6 +13,8 @@
 #                    video frames in out/xt (--warm skips the memory test)
 #   make xt-freedos [FD_MS=20000]
 #                    the same with a FreeDOS disk (tools/dosimg)
+#   make xt-freedos-floppy [FD_MS=20000]
+#                    FreeDOS from a 360K floppy (controller and DMA)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -40,7 +42,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell cpu8088 xt xt-freedos clean
+.PHONY: shell cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -90,6 +92,8 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/video/mda/mda.sv \
             $(ROOT)/rtl/chipset/xt/xt_kbd.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
+            $(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv \
+            $(PCXT)/common/floppy.v $(PCXT)/common/simple_fifo.v \
             $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
             $(ROOT)/rtl/audio/pcm_sampler.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
             $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
@@ -106,6 +110,13 @@ XUB      := $(CACHE)/roms/ide_xt_r638.rom
 $(XUB):
 	$(ROOT)/scripts/fetch.sh roms/ide_xt_r638.bin
 	python3 -I $(ROOT)/scripts/mkoptrom.py $(CACHE)/roms/ide_xt_r638.bin $@
+
+# Test floppy: 360K with the same boot sector
+out/hello360.img: xt/hello_mbr.asm
+	mkdir -p out
+	nasm -f bin -o out/hello_mbr.bin $<
+	dd if=/dev/zero of=$@ bs=1k count=360 status=none
+	dd if=out/hello_mbr.bin of=$@ conv=notrunc status=none
 
 # Test disk: 4 MiB with a boot sector that prints a line
 out/hello.img: xt/hello_mbr.asm
@@ -155,3 +166,12 @@ FD_MS ?= 20000
 
 xt-freedos: $(FREEDOS)
 	$(MAKE) xt HD=$(abspath $(FREEDOS)) MS=$(FD_MS) XTFLAGS=--warm
+
+FREEDOS_FD := $(ROOT)/tools/dosimg/out/freedos360.img
+
+$(FREEDOS_FD):
+	$(MAKE) -C $(ROOT)/tools/dosimg freedos-floppy
+
+# The same from a 360K floppy (the BIOS tries A: first)
+xt-freedos-floppy: $(FREEDOS_FD)
+	$(MAKE) xt MS=$(FD_MS) XTFLAGS="--warm --fd0 $(abspath $(FREEDOS_FD))"

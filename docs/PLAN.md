@@ -510,10 +510,14 @@ on any core with an 8088 bus (loader + register dump through I/O ports, see
 opcode files; MOVS/CMPS (A4-A7) leave the reserved FLAGS bit 3 set, which
 a real 8088 reads as 0.
 
-**M1 (XT, functional)**, in simulation: GLaBIOS POST, the XTIDE Universal
-BIOS on an emulated XT-CF adapter and ATA disk (sectors through the disk
-mailbox), FreeDOS 1.3 kernel and FreeCOM boot to the C:\> prompt
-(`make -C sim xt-freedos`, about 45 s of machine time). CGA and Hercules
-cards. FPGA build of shell + XT meets timing; not yet run on the board.
-Missing for M1: floppy controller with DMA, AdLib, speaker audio path,
-serial mouse.
+**M1 (XT, functional)**: GLaBIOS POST, the XTIDE Universal BIOS on an
+emulated XT-CF adapter and ATA disk (sectors through the disk mailbox),
+FreeDOS kernel and FreeCOM boot to the C:\> prompt (`make -C sim
+xt-freedos`), CGA and Hercules cards, refresh DMA, PC speaker and AdLib
+(jtopl2) into the DP live audio. Runs on the board: FreeDOS boots from the
+hard disk image with a USB keyboard. Floppy controller (ao486 `floppy.v`,
+patched, see `scripts/patches`) with real 8237 DMA on channel 2, two drives
+served through the same mailbox: FreeDOS boots from a 360K image in
+simulation (`make -C sim xt-freedos-floppy`), not yet on the board. Audio on
+the board still needs checking with the PL audio clock.
+Missing for M1: serial mouse, DOS 3.3 test images.

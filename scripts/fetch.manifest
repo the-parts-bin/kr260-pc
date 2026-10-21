@@ -20,8 +20,9 @@ z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd
 
 # PCXT_MiSTer (GPL-3.0; the parts used here are MIT): the MCL86 8088/8086
 # core (Ted Fried, refactored by Marcus Andrade) and the KFPC-XT chipset
-# chips (kitune-san). Bring-up parts for the XT (docs/PLAN.md, M1).
-pcxt   git   https://github.com/MiSTer-devel/PCXT_MiSTer.git  efce7775a2ed748cf2ee93ef22ceb7d1a05955c4  rtl/8088,rtl/KFPC-XT/HDL
+# chips (kitune-san), the ao486 floppy controller (BSD, Aleksander Osman)
+# and its FIFO. Bring-up parts for the XT (docs/PLAN.md, M1).
+pcxt   git   https://github.com/MiSTer-devel/PCXT_MiSTer.git  efce7775a2ed748cf2ee93ef22ceb7d1a05955c4  rtl/8088,rtl/KFPC-XT/HDL,rtl/common
 
 # GLaBIOS (GPL-3.0), open PC/XT BIOS: 8088, IBM 5160 build, and its listing
 bios/GLABIOS_0.4.2_8X.ROM file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.ROM c2bc9ec1893c0ea4098433c862b97e546c4877c6a21c5bc23792ea2b6639c7d4

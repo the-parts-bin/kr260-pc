@@ -1,0 +1,20 @@
+floppy: don't reject a read or write whose first sector is past EOT
+
+A 765 compares the sector number with EOT only after transferring a
+sector, and the IBM PC BIOS diskette table has EOT = 8 even for 9-sector
+media: the BIOS relies on terminal count ending single-sector transfers
+of sector 9. The controller rejected them with ST1 = 04 (no data).
+
+diff --git a/rtl/common/floppy.v b/rtl/common/floppy.v
+index 2d8d08a..ade1e8e 100644
+--- a/rtl/common/floppy.v
++++ b/rtl/common/floppy.v
+@@ -391,7 +391,7 @@ wire cmd_read_write_hang_at_start =
+ 	command[47:40] >= media_cylinders[selected_drive[0]];   //invalid cylinder
+ 
+ wire cmd_read_write_incorrect_head_at_start   = motor_enable[selected_drive[0]] && (command[50] != command[32] || (command[32] && media_heads[selected_drive[0]] == 2'd1));
+-wire cmd_read_write_incorrect_sector_at_start = ~cmd_read_write_hang_at_start && (command[31:24] > media_sectors_per_track[selected_drive[0]] || command[31:24] > command[15:8]);
++wire cmd_read_write_incorrect_sector_at_start = ~cmd_read_write_hang_at_start && (command[31:24] > media_sectors_per_track[selected_drive[0]]);
+ wire cmd_write_and_writeprotected_at_start    = ~cmd_read_write_hang_at_start && ~cmd_read_write_incorrect_sector_at_start && cmd_write_normal_start && media_writeprotected[selected_drive[0]];
+     
+ wire cmd_read_write_ok_at_start = 

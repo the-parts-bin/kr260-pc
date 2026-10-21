@@ -15,6 +15,8 @@ module tb_xt (
     input  wire   [7:0] kbd_data,
     output wire         kbd_ready,
     input  wire  [27:0] hd_sectors,
+    input  wire  [31:0] fd_media0,
+    input  wire  [31:0] fd_media1,
     output wire         vid_ce,
     output wire         vid_hs,
     output wire         vid_vs,
@@ -29,6 +31,7 @@ module tb_xt (
     output wire   [2:0] dbg_type,
     output wire  [19:0] dbg_addr,
     output wire   [7:0] dbg_data,
+    output wire   [7:0] dbg_dma,
 
     // Disk mailbox, host side
     output wire         blk_pending,

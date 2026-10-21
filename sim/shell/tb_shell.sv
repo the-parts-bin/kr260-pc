@@ -126,7 +126,7 @@ module tb_shell (
         .m_blk_lba(b_lba), .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),
         .m_blk_addr(b_addr), .m_blk_we(b_we), .m_blk_wdata(b_wdata), .m_blk_rdata(b_rdata),
         .irq(irq),
-        .m_rst_o(), .m_cfg0(), .m_cfg1(), .m_post(8'd0),
+        .m_rst_o(), .m_cfg0(), .m_cfg1(), .m_cfg2(), .m_cfg3(), .m_post(8'd0),
         .m_ld_we(), .m_ld_font(), .m_ld_addr(), .m_ld_data(),
         .m_aud_valid(1'b0), .m_aud_l(16'd0), .m_aud_r(16'd0),
         .aud_clk(clk), .m_axis_aud_tdata(), .m_axis_aud_tid(), .m_axis_aud_tvalid(),

@@ -14,6 +14,7 @@ enum : uint32_t {
 	IN0 = 0x080, IN1 = 0x084, OUT0 = 0x088, OUT1 = 0x08c, CHAN_STATUS = 0x090,
 	BLK_REQ = 0x0a0, BLK_LBA = 0x0a4, BLK_DONE = 0x0a8,
 	MACH_CTRL = 0x0b0, MACH_CFG0 = 0x0b4, MACH_CFG1 = 0x0b8, MACH_STATUS = 0x0bc,
+	MACH_CFG2 = 0x0d0, MACH_CFG3 = 0x0d4,
 	LD_ADDR = 0x0c0, LD_DATA = 0x0c4, LD_STATUS = 0x0c8,
 	BLK_BUF = 0x1000,   // 4 KiB sector buffer
 };

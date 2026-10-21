@@ -43,6 +43,8 @@
 //   0x0B4 MACH_CFG0     machine configuration word 0 (XT: [7:0] switches)
 //   0x0B8 MACH_CFG1     machine configuration word 1 (XT: disk sectors)
 //   0x0BC MACH_STATUS   [7:0] last POST code (port 80h)
+//   0x0D0 MACH_CFG2     machine configuration word 2 (XT: floppy 0 media)
+//   0x0D4 MACH_CFG3     machine configuration word 3 (XT: floppy 1 media)
 //   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
 //   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
 //   0x0C8 LD_STATUS     [0] load FIFO full
@@ -131,6 +133,8 @@ module shell_regs #(
     output logic        mach_run,
     output logic [31:0] mach_cfg0,
     output logic [31:0] mach_cfg1,
+    output logic [31:0] mach_cfg2,
+    output logic [31:0] mach_cfg3,
     input  wire   [7:0] mach_post,
     output logic        ld_push,
     output logic [20:0] ld_word,        // {font, address}
@@ -171,6 +175,8 @@ module shell_regs #(
             10'h02c: mach_run <= s_axi_wdata[0];
             10'h02d: mach_cfg0 <= s_axi_wdata;
             10'h02e: mach_cfg1 <= s_axi_wdata;
+            10'h034: mach_cfg2 <= s_axi_wdata;
+            10'h035: mach_cfg3 <= s_axi_wdata;
             10'h030: {ld_font, ld_addr} <= {s_axi_wdata[31], s_axi_wdata[19:0]};
             10'h031: begin
                 ld_push <= 1;
@@ -211,6 +217,8 @@ module shell_regs #(
             mach_run <= 0;
             mach_cfg0 <= 0;
             mach_cfg1 <= 0;
+            mach_cfg2 <= 0;
+            mach_cfg3 <= 0;
             cap_en <= 0;
             scan_en <= 0;
             tc_en <= 0;
@@ -294,6 +302,8 @@ module shell_regs #(
             10'h02c: s_axi_rdata <= {31'd0, mach_run};
             10'h02d: s_axi_rdata <= mach_cfg0;
             10'h02e: s_axi_rdata <= mach_cfg1;
+            10'h034: s_axi_rdata <= mach_cfg2;
+            10'h035: s_axi_rdata <= mach_cfg3;
             10'h02f: s_axi_rdata <= {24'd0, mach_post};
             10'h030: s_axi_rdata <= {ld_font, 11'd0, ld_addr};
             10'h032: s_axi_rdata <= {31'd0, ld_full};

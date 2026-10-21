@@ -112,6 +112,20 @@ bool read_file(const std::string &path, std::vector<uint8_t> &data)
 	return true;
 }
 
+// Floppy media word for the machine (rtl/storage/fdc_bridge.sv) from the
+// image size; 0 if it is no floppy size
+uint32_t floppy_media(uint64_t sectors, bool read_only)
+{
+	static const struct { uint32_t kb, cyl, heads, spt; } geo[] = {
+		{ 160, 40, 1, 8 }, { 180, 40, 1, 9 }, { 320, 40, 2, 8 }, { 360, 40, 2, 9 },
+		{ 720, 80, 2, 9 }, { 1200, 80, 2, 15 }, { 1440, 80, 2, 18 }, { 2880, 80, 2, 36 },
+	};
+	for (auto &g : geo)
+		if (g.kb * 2 == sectors)
+			return 1 | (read_only ? 2 : 0) | g.heads << 2 | g.spt << 8 | g.cyl << 16;
+	return 0;
+}
+
 // Writes bytes through the shell's load port (the machine must be in reset)
 void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data)
 {
@@ -216,8 +230,24 @@ int main(int argc, char **argv)
 			load(shell, base, true, d);
 		}
 		DiskImage *hd0 = disks.image(2);
+		uint32_t media[2] = {};
+		for (unsigned d = 0; d < 2; d++) {
+			if (DiskImage *fd = disks.image(d)) {
+				media[d] = floppy_media(fd->sectors(), fd->read_only());
+				if (!media[d]) {
+					fprintf(stderr, "pc-run: %s is not a floppy image size\n",
+						fd->path().c_str());
+					return 1;
+				}
+			}
+		}
+		// XT switches: diskette drives present, number of drives - 1
+		if (media[0])
+			sw1 |= 0x01 | (media[1] ? 0x40 : 0x00);
 		shell.write(reg::MACH_CFG0, sw1);
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
+		shell.write(reg::MACH_CFG2, media[0]);
+		shell.write(reg::MACH_CFG3, media[1]);
 		shell.write(reg::CTRL, 0);
 		shell.write(reg::FB_LO, uint32_t(shell.buffer_phys()));
 		shell.write(reg::FB_HI, uint32_t(shell.buffer_phys() >> 32));

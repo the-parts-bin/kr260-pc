@@ -8,6 +8,10 @@
 #
 # PC_CACHE overrides the cache location (default: <repo>/cache), e.g. to share
 # one cache between several checkouts.
+#
+# Local fixes to a git entry go in scripts/patches/<name>/*.patch (applied in
+# name order after checkout, with paths relative to the repository root); a
+# change to them makes the entry fetch again.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,13 +31,17 @@ wanted() {
 	[ "$only" = "  " ] || case $only in *" $1 "*) ;; *) return 1 ;; esac
 }
 
-# Clones $url at $rev into $dst; a no-op if it is already there. With
-# paths, only those directories are checked out (and downloaded).
+# Clones $url at $rev into $dst and applies its patches; a no-op if it is
+# already there. With paths, only those directories are checked out (and
+# downloaded).
 fetch_git() {
 	name=$1 url=$2 rev=$3 paths=$4 dst=$cache/$1
+	pdir=$root/scripts/patches/$name
+	patches=$(cat "$pdir"/*.patch 2>/dev/null | sha256sum | cut -c1-16)
 	have=$(git -C "$dst" rev-parse -q --verify HEAD 2>/dev/null || true)
 	have_paths=$(cat "$dst/.git/fetch-paths" 2>/dev/null || true)
-	if [ "$have" = "$rev" ] && [ "$have_paths" = "$paths" ]; then
+	have_patches=$(cat "$dst/.git/fetch-patches" 2>/dev/null || true)
+	if [ "$have" = "$rev" ] && [ "$have_paths" = "$paths" ] && [ "$have_patches" = "$patches" ]; then
 		echo "$name: ok ($rev)"
 		return 0
 	fi
@@ -61,7 +69,13 @@ fetch_git() {
 	git -C "$dst" -c advice.detachedHead=false checkout -q --force FETCH_HEAD
 	git -C "$dst" clean -qfdx
 	[ -n "$paths" ] || git -C "$dst" submodule -q update --init --depth 1 --recursive
+	for p in "$pdir"/*.patch; do
+		[ -f "$p" ] || continue
+		echo "$name: applying ${p##*/}"
+		git -C "$dst" apply "$p"
+	done
 	echo "$paths" > "$dst/.git/fetch-paths"
+	echo "$patches" > "$dst/.git/fetch-patches"
 }
 
 # Downloads $url to $dst and checks its sha256

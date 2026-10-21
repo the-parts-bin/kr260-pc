@@ -101,7 +101,7 @@ module pc_core (
     output wire  [35:0] vid_pixel_o
 );
     wire        m_rst;
-    wire [31:0] m_cfg0, m_cfg1;
+    wire [31:0] m_cfg0, m_cfg1, m_cfg2, m_cfg3;
     wire  [7:0] m_post;
     wire        m_ld_we, m_ld_font;
     wire [19:0] m_ld_addr;
@@ -190,7 +190,8 @@ module pc_core (
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
-        .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_post(m_post),
+        .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_cfg2(m_cfg2), .m_cfg3(m_cfg3),
+        .m_post(m_post),
         .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
         .m_aud_valid(m_aud_valid), .m_aud_l(m_aud_l), .m_aud_r(m_aud_r),
         .aud_clk(aud_clk),
@@ -205,13 +206,13 @@ module pc_core (
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
-        .hd_sectors(m_cfg1[27:0]),
+        .hd_sectors(m_cfg1[27:0]), .fd_media0(m_cfg2), .fd_media1(m_cfg3),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
         .post_code(m_post),
-        .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data()
+        .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data(), .dbg_dma()
     );
 endmodule
