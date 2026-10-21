@@ -520,4 +520,9 @@ patched, see `scripts/patches`) with real 8237 DMA on channel 2, two drives
 served through the same mailbox: FreeDOS boots from a 360K image in
 simulation (`make -C sim xt-freedos-floppy`), not yet on the board. Audio on
 the board still needs checking with the PL audio clock.
+Autostart and OSD: `/etc/init.d/S92pc` starts pc-run at boot with the
+machine in `/data/pc/pc.conf` (written with defaults on first start, images
+in `/data/pc/images`); F12 hands keyboard and mouse to kr260-ui's PC menu
+(floppy images, reset) over pc-run's control socket `/run/pc-run.sock`.
+Not yet tried on the board.
 Missing for M1: serial mouse, DOS 3.3 test images.

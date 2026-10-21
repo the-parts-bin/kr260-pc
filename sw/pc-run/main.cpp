@@ -4,13 +4,30 @@
 // mouse input from Linux input devices into it (byte channels 0 and 1).
 //
 //   pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]
-//          [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
+//          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
+//          [--control SOCKET]
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
-// Without --rom the machine is not touched (only disks and input are
-// served). On exit the machine is held in reset and the display returns to
-// the test card.
+// --floppies sets the number of drives the machine has (default: as many as
+// images are given, at least 1), so images can be inserted later. Without
+// --rom the machine is not touched (only disks and input are served). On
+// exit the machine is held in reset and the display returns to the test
+// card.
+//
+// Control socket (default /run/pc-run.sock), one command per line:
+//   state                      send all state lines again
+//   insert fd0|fd1 IMG [ro]    insert a floppy image (replacing any)
+//   eject fd0|fd1
+//   reset                      cold reset of the machine
+//   menu 0|1                   give the input back to the machine, or take
+//                              it away from it (for the on-screen menu)
+// Each command is answered with "ok" or "error MESSAGE". State lines, sent
+// on connecting and whenever something changes:
+//   floppies N                 number of floppy drives
+//   drive fd0|fd1|hd0|hd1 empty | drive DEV ro|rw IMG
+//   menu 0|1                   1: the menu has the input (F12 asks for it
+//                              while a client is connected)
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -25,9 +42,11 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "control.h"
 #include "disk.h"
 #include "input.h"
 #include "shell.h"
@@ -93,8 +112,9 @@ void usage()
 {
 	fprintf(stderr,
 		"usage: pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]\n"
-		"              [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
-		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n");
+		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
+		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
+		"              [--control SOCKET]\n");
 }
 
 bool read_file(const std::string &path, std::vector<uint8_t> &data)
@@ -138,6 +158,38 @@ void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data
 	}
 }
 
+
+const char *const DEV_NAMES[DiskService::DEVICES] = { "fd0", "fd1", "hd0", "hd1" };
+
+int dev_index(const std::string &name)
+{
+	for (unsigned d = 0; d < DiskService::DEVICES; d++)
+		if (name == DEV_NAMES[d])
+			return d;
+	return -1;
+}
+
+std::string drive_state(DiskService &disks, unsigned dev)
+{
+	std::string s = std::string("drive ") + DEV_NAMES[dev];
+	if (DiskImage *img = disks.image(dev))
+		return s + (img->read_only() ? " ro " : " rw ") + quote_word(img->path());
+	return s + " empty";
+}
+
+// Runs the disk service for a while (the machine may be waiting on it)
+void serve_for(DiskService &disks, Regs &regs, int ms)
+{
+	timespec t0, t;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		while (disks.poll(regs)) {
+		}
+		usleep(200);
+		clock_gettime(CLOCK_MONOTONIC, &t);
+	} while ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -146,8 +198,9 @@ int main(int argc, char **argv)
 	const char *images[DiskService::DEVICES] = {};
 	bool read_only = false, grab = false, use_mouse = true;
 	std::vector<std::pair<std::string, uint32_t>> roms;
-	std::string font, mdafont;
+	std::string font, mdafont, control_path = "/run/pc-run.sock";
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
+	int floppies = -1;
 	Scancodes kbd = Scancodes::XT83;
 	MouseProtocol mouse = MouseProtocol::Microsoft;
 
@@ -168,9 +221,14 @@ int main(int argc, char **argv)
 			mdafont = argv[++i];
 		} else if (a == "--sw1" && has_arg) {
 			sw1 = strtoul(argv[++i], nullptr, 16);
+		} else if (a == "--floppies" && has_arg) {
+			floppies = atoi(argv[++i]);
+			if (floppies < 0 || floppies > 2) {
+				usage();
+				return 2;
+			}
 		} else if ((a == "--fd0" || a == "--fd1" || a == "--hd0" || a == "--hd1") && has_arg) {
-			unsigned dev = (a[2] == 'h' ? 2 : 0) + (a[4] - '0');
-			images[dev] = argv[++i];
+			images[dev_index(a.substr(2))] = argv[++i];
 		} else if (a == "--ro") {
 			read_only = true;
 		} else if (a == "--grab") {
@@ -182,11 +240,15 @@ int main(int argc, char **argv)
 			std::string m = argv[++i];
 			use_mouse = m != "none";
 			mouse = m == "ps2" ? MouseProtocol::PS2 : MouseProtocol::Microsoft;
+		} else if (a == "--control" && has_arg) {
+			control_path = argv[++i];
 		} else {
 			usage();
 			return 2;
 		}
 	}
+	if (floppies < 0)
+		floppies = images[1] ? 2 : 1;
 
 	UioShell shell;
 	std::string err;
@@ -196,12 +258,17 @@ int main(int argc, char **argv)
 	}
 
 	DiskService disks;
+	uint32_t media[2] = {};
 	for (unsigned dev = 0; dev < DiskService::DEVICES; dev++) {
 		if (!images[dev])
 			continue;
 		auto img = std::make_unique<DiskImage>();
 		if (!img->open(images[dev], read_only, err)) {
 			fprintf(stderr, "pc-run: %s\n", err.c_str());
+			return 1;
+		}
+		if (dev < 2 && !(media[dev] = floppy_media(img->sectors(), img->read_only()))) {
+			fprintf(stderr, "pc-run: %s is not a floppy image size\n", images[dev]);
 			return 1;
 		}
 		printf("disk %u: %s, %llu sectors%s\n", dev, images[dev],
@@ -230,20 +297,9 @@ int main(int argc, char **argv)
 			load(shell, base, true, d);
 		}
 		DiskImage *hd0 = disks.image(2);
-		uint32_t media[2] = {};
-		for (unsigned d = 0; d < 2; d++) {
-			if (DiskImage *fd = disks.image(d)) {
-				media[d] = floppy_media(fd->sectors(), fd->read_only());
-				if (!media[d]) {
-					fprintf(stderr, "pc-run: %s is not a floppy image size\n",
-						fd->path().c_str());
-					return 1;
-				}
-			}
-		}
 		// XT switches: diskette drives present, number of drives - 1
-		if (media[0])
-			sw1 |= 0x01 | (media[1] ? 0x40 : 0x00);
+		if (floppies)
+			sw1 |= 0x01 | (floppies - 1) << 6;
 		shell.write(reg::MACH_CFG0, sw1);
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
@@ -256,12 +312,97 @@ int main(int argc, char **argv)
 		printf("machine running\n");
 	}
 
+	ControlServer control;
+	if (!control_path.empty() && !control.listen(control_path, err))
+		fprintf(stderr, "pc-run: control socket: %s\n", err.c_str());
+
 	std::vector<InputDev> inputs;
 	open_inputs(inputs, grab);
 	time_t last_scan = time(nullptr);
 	std::deque<uint8_t> to_kbd, to_mouse;
 	MouseState ms;
 	bool mouse_moved = false;
+	std::set<unsigned> keys_down;   // as the machine sees them
+	bool menu = false;              // the on-screen menu has the input
+
+	// Input to the menu and back. The machine gets the releases of the keys
+	// it holds, so none stay stuck.
+	auto set_menu = [&](bool on) {
+		if (on == menu)
+			return;
+		menu = on;
+		if (on) {
+			for (unsigned k : keys_down)
+				for (uint8_t b : key_bytes(kbd, k, false))
+					to_kbd.push_back(b);
+			keys_down.clear();
+			ms = MouseState();
+			mouse_moved = true;
+		}
+		if (grab)
+			for (const InputDev &d : inputs)
+				ioctl(d.fd, EVIOCGRAB, on ? 0 : 1);
+		printf("menu %s\n", on ? "on" : "off");
+		control.broadcast(on ? "menu 1" : "menu 0");
+	};
+
+	// Floppy media changes go through "no media" first, so the controller
+	// raises its disk change line
+	auto set_floppy = [&](unsigned dev, std::unique_ptr<DiskImage> img) {
+		if (media[dev]) {
+			disks.detach(dev);
+			media[dev] = 0;
+			shell.write(dev ? reg::MACH_CFG3 : reg::MACH_CFG2, 0);
+			serve_for(disks, shell, 20);
+		}
+		if (img) {
+			media[dev] = floppy_media(img->sectors(), img->read_only());
+			disks.attach(dev, std::move(img));
+			shell.write(dev ? reg::MACH_CFG3 : reg::MACH_CFG2, media[dev]);
+		}
+		printf("%s\n", drive_state(disks, dev).c_str());
+		control.broadcast(drive_state(disks, dev));
+	};
+
+	auto command = [&](const std::string &line) -> std::string {
+		std::vector<std::string> w = split_words(line);
+		if (w.empty())
+			return "error empty command";
+		int dev = w.size() >= 2 ? dev_index(w[1]) : -1;
+		if (w[0] == "insert" && (w.size() == 3 || (w.size() == 4 && w[3] == "ro"))) {
+			if (dev < 0 || dev >= 2 || dev >= floppies)
+				return "error no such floppy drive";
+			auto img = std::make_unique<DiskImage>();
+			if (!img->open(w[2], read_only || w.size() == 4, err))
+				return "error " + err;
+			if (!floppy_media(img->sectors(), img->read_only()))
+				return "error not a floppy image size";
+			set_floppy(dev, std::move(img));
+		} else if (w[0] == "eject" && w.size() == 2) {
+			if (dev < 0 || dev >= 2 || dev >= floppies)
+				return "error no such floppy drive";
+			set_floppy(dev, nullptr);
+		} else if (w[0] == "reset" && w.size() == 1) {
+			if (roms.empty())
+				return "error no machine";
+			shell.write(reg::MACH_CTRL, 0);
+			usleep(1000);
+			shell.write(reg::MACH_CTRL, 1);
+			printf("machine reset\n");
+		} else if (w[0] == "menu" && w.size() == 2 && (w[1] == "0" || w[1] == "1")) {
+			set_menu(w[1] == "1");
+		} else if (w[0] != "state" || w.size() != 1) {
+			return "error unknown command";
+		}
+		return "ok";
+	};
+
+	auto send_state = [&](int client) {
+		control.send(client, "floppies " + std::to_string(floppies));
+		for (unsigned d = 0; d < DiskService::DEVICES; d++)
+			control.send(client, drive_state(disks, d));
+		control.send(client, menu ? "menu 1" : "menu 0");
+	};
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -271,29 +412,58 @@ int main(int argc, char **argv)
 		std::vector<pollfd> pfds;
 		for (const InputDev &d : inputs)
 			pfds.push_back({ d.fd, POLLIN, 0 });
+		control.add_pollfds(pfds);
 		poll(pfds.data(), pfds.size(), 1);
 
 		while (disks.poll(shell)) {
 		}
 
+		std::vector<int> joined;
+		std::vector<ControlServer::Message> msgs;
+		control.service(joined, msgs);
+		for (int c : joined)
+			send_state(c);
+		for (const auto &m : msgs) {
+			std::string reply = command(m.line);
+			if (m.line.rfind("state", 0) == 0)
+				send_state(m.client);
+			control.send(m.client, reply);
+		}
+		// The menu went away without giving the input back
+		if (menu && !control.has_clients())
+			set_menu(false);
+
 		// Hotplug: look for new devices every second; unplugged ones fail
 		// with ENODEV and are dropped
 		if (time(nullptr) != last_scan) {
 			last_scan = time(nullptr);
-			open_inputs(inputs, grab);
+			open_inputs(inputs, grab && !menu);
 		}
 		for (size_t i = 0; i < inputs.size(); i++) {
 			const InputDev &d = inputs[i];
 			input_event ev;
 			ssize_t n;
 			while ((n = read(d.fd, &ev, sizeof(ev))) == sizeof(ev)) {
+				if (menu)
+					continue;       // the menu reads its own
 				if (ev.type == EV_KEY && ev.code >= BTN_MISC && ev.code < KEY_OK) {
 					if (ev.code == BTN_LEFT) ms.left = ev.value;
 					if (ev.code == BTN_RIGHT) ms.right = ev.value;
 					if (ev.code == BTN_MIDDLE) ms.middle = ev.value;
 					mouse_moved = true;
+				} else if (ev.type == EV_KEY && ev.code == KEY_F12 && control.has_clients()) {
+					if (ev.value == 1)
+						set_menu(true);
 				} else if (ev.type == EV_KEY) {
-					// value 2 is auto-repeat, sent as another make code
+					// value 2 is auto-repeat, sent as another make code;
+					// releases of keys pressed before the machine had the
+					// input are dropped
+					if (ev.value == 0 && !keys_down.erase(ev.code))
+						continue;
+					if (ev.value == 2 && !keys_down.count(ev.code))
+						continue;
+					if (ev.value == 1)
+						keys_down.insert(ev.code);
 					for (uint8_t b : key_bytes(kbd, ev.code, ev.value != 0))
 						to_kbd.push_back(b);
 				} else if (ev.type == EV_REL && ev.code == REL_X) {
@@ -315,6 +485,12 @@ int main(int argc, char **argv)
 				close(d.fd);
 				inputs.erase(inputs.begin() + i--);
 			}
+		}
+		// Buttons released on entering the menu
+		if (menu && mouse_moved && use_mouse) {
+			for (uint8_t b : mouse_packet(mouse, ms))
+				to_mouse.push_back(b);
+			mouse_moved = false;
 		}
 
 		// Into the machine, as far as the channels have room
@@ -340,7 +516,7 @@ int main(int argc, char **argv)
 		shell.write(reg::CTRL, 7);      // back to the test card
 	}
 	for (const InputDev &d : inputs) {
-		if (grab)
+		if (grab && !menu)
 			ioctl(d.fd, EVIOCGRAB, 0);
 		close(d.fd);
 	}

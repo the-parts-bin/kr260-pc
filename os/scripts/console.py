@@ -27,7 +27,7 @@ def read_until(port, pattern, timeout):
 
 
 def main():
-    port = serial.Serial("/dev/ttyUSB1", 115200, timeout=0.1)
+    port = serial.Serial("/dev/serial/by-id/usb-Xilinx_KR_Carrier_Card_XFL1MFE10F23-if01-port0", 115200, timeout=0.1)
     port.write(b"\r")
     buf, m = read_until(port, rb"login: $|# $", 5)
     if m and m.group(0).startswith(b"login"):

@@ -6,7 +6,7 @@ serial console, downloads Image.gz, system.dtb and rootfs.cpio.gz into DDR
 through JTAG (AXI access port at 30 MHz, ~1.2 MB/s), checks them with
 U-Boot's crc32 and starts them with booti. The SD card is not touched.
 
-    scripts/jtagboot.py [--images output/images] [--tty /dev/ttyUSB1]
+    scripts/jtagboot.py [--images output/images] [--tty /dev/serial/by-id/...KR_Carrier_Card...-if01-port0]
 """
 
 import argparse
@@ -82,7 +82,7 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--images", default=os.path.join(here, "..", "output", "images"))
-    ap.add_argument("--tty", default="/dev/ttyUSB1")
+    ap.add_argument("--tty", default="/dev/serial/by-id/usb-Xilinx_KR_Carrier_Card_XFL1MFE10F23-if01-port0")
     ap.add_argument("--wait", default=r"login: ",
                     help="regex marking a finished boot (default: login prompt)")
     args = ap.parse_args()

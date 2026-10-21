@@ -1,0 +1,101 @@
+#!/bin/sh
+#
+# Starts the emulated PC (pc-run) once the PL is up (S80pl), as described in
+# /data/pc/pc.conf, which is written with defaults on first start. Disk
+# images go in /data/pc/images. The log is /var/log/pc-run.log.
+#
+
+DAEMON=/usr/bin/pc-run
+PIDFILE=/var/run/pc-run.pid
+DIR=/data/pc
+CONF=$DIR/pc.conf
+LOG=/var/log/pc-run.log
+
+write_default_conf() {
+	mkdir -p "$DIR/images"
+	cat > "$CONF" <<'EOF'
+# Emulated PC started at boot by /etc/init.d/S92pc (shell syntax).
+# After a change: /etc/init.d/S92pc restart
+
+# no: don't start it
+PC_ENABLE=yes
+
+# Machine: ROMs (FILE@ADDRESS) and character generators, see pc-run's usage
+R=/usr/share/pc
+PC_ROMS="$R/glabios-xt.rom@fe000 $R/ide_xt.rom@c8000"
+PC_FONT=$R/cga8x8.bin
+PC_MDAFONT=$R/mda8x14.bin
+PC_FLOPPIES=2
+
+# Disk images (empty: none). Floppies can also be changed from the menu
+# (F12).
+PC_FD0=
+PC_FD1=
+PC_HD0=/data/pc/images/freedos.img
+
+# More pc-run options, e.g. --mouse none
+PC_OPTS=
+EOF
+}
+
+start() {
+	[ -x "$DAEMON" ] || return 0
+	if ! grep -q " /data " /proc/mounts; then
+		echo "pc-run: /data not mounted, not starting"
+		return 0
+	fi
+	[ -f "$CONF" ] || write_default_conf
+	. "$CONF"
+	[ "$PC_ENABLE" = yes ] || return 0
+
+	set -- --grab --floppies "${PC_FLOPPIES:-1}"
+	for r in $PC_ROMS; do
+		set -- "$@" --rom "$r"
+	done
+	[ -n "$PC_FONT" ] && set -- "$@" --font "$PC_FONT"
+	[ -n "$PC_MDAFONT" ] && set -- "$@" --mdafont "$PC_MDAFONT"
+	[ -n "$PC_FD0" ] && set -- "$@" --fd0 "$PC_FD0"
+	[ -n "$PC_FD1" ] && set -- "$@" --fd1 "$PC_FD1"
+	if [ -n "$PC_HD0" ]; then
+		if [ -f "$PC_HD0" ]; then
+			set -- "$@" --hd0 "$PC_HD0"
+		else
+			echo "pc-run: $PC_HD0 missing, starting without a hard disk"
+		fi
+	fi
+	# shellcheck disable=SC2086
+	set -- "$@" $PC_OPTS
+
+	printf 'Starting pc-run: '
+	echo "pc-run $*" > "$LOG"
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
+		-c 'exec "$0" "$@" >> '"$LOG"' 2>&1' "$DAEMON" "$@" && echo OK || echo FAIL
+}
+
+stop() {
+	[ -f "$PIDFILE" ] || return 0
+	printf 'Stopping pc-run: '
+	# It puts the machine in reset and the display back on the test card
+	start-stop-daemon -K -q -p "$PIDFILE" -s TERM
+	i=0
+	while kill -0 "$(cat "$PIDFILE")" 2>/dev/null && [ $i -lt 30 ]; do
+		usleep 100000
+		i=$((i + 1))
+	done
+	rm -f "$PIDFILE"
+	echo OK
+}
+
+case "$1" in
+start|stop)
+	"$1"
+	;;
+restart)
+	stop
+	start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

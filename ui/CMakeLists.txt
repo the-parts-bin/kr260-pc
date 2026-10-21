@@ -13,6 +13,7 @@ pkg_check_modules(GLES REQUIRED IMPORTED_TARGET glesv2)
 
 add_executable(kr260-ui
   main.cpp
+  pclink.cpp
   r5link.cpp
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_draw.cpp

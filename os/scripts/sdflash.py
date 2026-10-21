@@ -137,7 +137,7 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--images", default=os.path.join(here, "..", "output", "images"))
-    ap.add_argument("--tty", default="/dev/ttyUSB1")
+    ap.add_argument("--tty", default="/dev/serial/by-id/usb-Xilinx_KR_Carrier_Card_XFL1MFE10F23-if01-port0")
     ap.add_argument("--host-ip", help="address the board can reach this machine on")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--full", action="store_true",

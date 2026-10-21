@@ -5,22 +5,32 @@
 // ARGB8888: wherever the UI leaves alpha below 1, the DisplayPort blender
 // shows the PL's live video underneath (kernel "live video underlay").
 //
-// The "Video" window controls the PL pattern generator through R5 core 1
-// (RPMsg "vid" commands, see r5/core1/main.c).
+// While pc-run runs an emulated PC (its control socket is up), the UI stays
+// out of sight and the PC has the keyboard and mouse; F12 brings up the PC's
+// menu (floppy images, reset), and F12 or Esc gives the input back to the
+// PC. Without pc-run, the UI shows its own windows: the "Video" window
+// controls the PL pattern generator through R5 core 1 (RPMsg "vid"
+// commands, see r5/core1/main.c).
 //
-// Run on the board:  kr260-ui      (Esc or Ctrl-C quits)
+// Run on the board:  kr260-ui      (Esc quits when no PC runs, or Ctrl-C)
 
 #include <SDL.h>
 #include <SDL_opengles2.h>
 
+#include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
+#include "pclink.h"
 #include "r5link.h"
 
 namespace {
@@ -102,6 +112,134 @@ struct VideoControl {
 	}
 };
 
+// "Power off..." with its confirmation; true once confirmed
+bool power_off_button()
+{
+	bool confirmed = false;
+	if (ImGui::Button("Power off..."))
+		ImGui::OpenPopup("Power off?");
+	if (ImGui::BeginPopupModal("Power off?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::Text("Shut down the board?");
+		if (ImGui::Button("Power off"))
+			confirmed = true;
+		ImGui::SameLine();
+		if (ImGui::Button("Cancel"))
+			ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+	return confirmed;
+}
+
+// The emulated PC's menu, through pc-run's control socket
+struct PcMenu {
+	static constexpr const char *IMAGE_DIR = "/data/pc/images";
+
+	PcLink link{"/run/pc-run.sock"};
+	std::vector<std::string> floppy_images;     // paths in IMAGE_DIR
+	bool was_open = false;
+
+	static std::string base_name(const std::string &path)
+	{
+		size_t slash = path.rfind('/');
+		return slash == std::string::npos ? path : path.substr(slash + 1);
+	}
+
+	// Floppy images: the files whose size is that of a floppy format
+	void scan()
+	{
+		static const long kb[] = { 160, 180, 320, 360, 720, 1200, 1440, 2880 };
+		floppy_images.clear();
+		DIR *d = opendir(IMAGE_DIR);
+		if (!d)
+			return;
+		while (dirent *e = readdir(d)) {
+			std::string path = std::string(IMAGE_DIR) + "/" + e->d_name;
+			struct stat st;
+			if (e->d_name[0] == '.' || stat(path.c_str(), &st) || !S_ISREG(st.st_mode))
+				continue;
+			if (std::find(std::begin(kb), std::end(kb), st.st_size / 1024) != std::end(kb) &&
+			    st.st_size % 1024 == 0)
+				floppy_images.push_back(path);
+		}
+		closedir(d);
+		std::sort(floppy_images.begin(), floppy_images.end());
+	}
+
+	// Returns true when power off was confirmed
+	bool draw(const ImGuiIO &io)
+	{
+		bool opening = !was_open;
+		was_open = true;
+		if (opening) {
+			scan();
+			link.clear_error();
+			ImGui::SetNextWindowFocus();
+		}
+		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+					ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+		ImGui::Begin("PC", nullptr,
+			     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse |
+				     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+		const float label_w = ImGui::CalcTextSize("Hard disk 0  ").x;
+		for (int d = 0; d < link.floppies(); d++) {
+			ImGui::PushID(d);
+			ImGui::Text("Floppy %c", 'A' + d);
+			ImGui::SameLine(label_w);
+			const std::string &cur = link.image(d);
+			std::string shown = cur.empty() ? "(empty)" : base_name(cur);
+			if (link.read_only(d))
+				shown += " (read-only)";
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+			if (ImGui::BeginCombo("##image", shown.c_str())) {
+				if (floppy_images.empty())
+					ImGui::TextDisabled("no floppy images in %s", IMAGE_DIR);
+				for (const std::string &img : floppy_images)
+					if (ImGui::Selectable(base_name(img).c_str(), img == cur))
+						link.insert(d, img);
+				ImGui::EndCombo();
+			}
+			ImGui::SameLine();
+			ImGui::BeginDisabled(cur.empty());
+			if (ImGui::Button("Eject"))
+				link.eject(d);
+			ImGui::EndDisabled();
+			ImGui::PopID();
+		}
+		for (int d = 2; d < PcLink::DRIVES; d++) {
+			if (link.image(d).empty())
+				continue;
+			ImGui::Text("Hard disk %d", d - 2);
+			ImGui::SameLine(label_w);
+			ImGui::TextUnformatted(base_name(link.image(d)).c_str());
+		}
+		if (!link.last_error().empty())
+			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", link.last_error().c_str());
+
+		ImGui::Separator();
+		if (ImGui::Button("Back to the PC (F12)"))
+			link.set_menu(false);
+		ImGui::SameLine();
+		if (ImGui::Button("Reset..."))
+			ImGui::OpenPopup("Reset?");
+		if (ImGui::BeginPopupModal("Reset?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::Text("Reset the PC? Unsaved work in it is lost.");
+			if (ImGui::Button("Reset")) {
+				link.reset();
+				link.set_menu(false);
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel"))
+				ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+		ImGui::SameLine();
+		bool power_off = power_off_button();
+		ImGui::End();
+		return power_off;
+	}
+};
+
 } // namespace
 
 int main(int, char **)
@@ -155,21 +293,64 @@ int main(int, char **)
 	// Fully transparent: the PL video shows through outside the UI windows
 	ImVec4 clear = ImVec4(0.10f, 0.12f, 0.16f, 0.00f);
 	VideoControl video;
+	PcMenu pc;
 	bool show_demo = false;
 	bool running = true;
 	bool power_off = false;
+	bool hidden = false;            // a fully transparent frame is up
 	while (running) {
+		pc.link.poll(SDL_GetTicks());
+		const bool pc_mode = pc.link.connected();
+
 		SDL_Event ev;
 		while (SDL_PollEvent(&ev)) {
 			ImGui_ImplSDL2_ProcessEvent(&ev);
-			if (ev.type == SDL_QUIT ||
-			    (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE))
+			if (ev.type == SDL_QUIT)
+				running = false;
+			// Inside an ImGui popup, Esc closes the popup instead
+			bool key = ev.type == SDL_KEYDOWN && !ev.key.repeat;
+			bool in_popup = ImGui::GetCurrentContext() &&
+					ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+			if (key && pc_mode && pc.link.menu() &&
+			    (ev.key.keysym.sym == SDLK_F12 ||
+			     (ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)))
+				pc.link.set_menu(false);
+			else if (key && !pc_mode && ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)
 				running = false;
 		}
+
+		// The PC has the screen: show nothing (the PL video), and idle
+		if (pc_mode && !pc.link.menu()) {
+			pc.was_open = false;
+			if (!hidden) {
+				glClearColor(0, 0, 0, 0);
+				glClear(GL_COLOR_BUFFER_BIT);
+				SDL_GL_SwapWindow(window);
+				hidden = true;
+			}
+			SDL_Delay(20);
+			continue;
+		}
+		hidden = false;
 
 		ImGui_ImplOpenGL3_NewFrame();
 		ImGui_ImplSDL2_NewFrame();
 		ImGui::NewFrame();
+
+		if (pc_mode) {
+			if (pc.draw(io)) {
+				power_off = true;
+				running = false;
+			}
+			ImGui::Render();
+			glViewport(0, 0, static_cast<int>(io.DisplaySize.x),
+				   static_cast<int>(io.DisplaySize.y));
+			glClearColor(0, 0, 0, 0);
+			glClear(GL_COLOR_BUFFER_BIT);
+			ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+			SDL_GL_SwapWindow(window);
+			continue;
+		}
 
 		ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
 		ImGui::Begin("KR260");
@@ -182,19 +363,9 @@ int main(int, char **)
 		if (ImGui::Button("Quit"))
 			running = false;
 		ImGui::SameLine();
-		if (ImGui::Button("Power off..."))
-			ImGui::OpenPopup("Power off?");
-		if (ImGui::BeginPopupModal("Power off?", nullptr,
-					   ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("Shut down the board?");
-			if (ImGui::Button("Power off")) {
-				power_off = true;
-				running = false;
-			}
-			ImGui::SameLine();
-			if (ImGui::Button("Cancel"))
-				ImGui::CloseCurrentPopup();
-			ImGui::EndPopup();
+		if (power_off_button()) {
+			power_off = true;
+			running = false;
 		}
 		ImGui::End();
 		if (show_demo)

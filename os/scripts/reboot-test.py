@@ -52,7 +52,7 @@ def main():
     ap.add_argument("--logdir")
     args = ap.parse_args()
 
-    port = serial.Serial("/dev/ttyUSB1", 115200, timeout=0.1)
+    port = serial.Serial("/dev/serial/by-id/usb-Xilinx_KR_Carrier_Card_XFL1MFE10F23-if01-port0", 115200, timeout=0.1)
     ok = 0
     for i in range(args.n):
         shell(port)
