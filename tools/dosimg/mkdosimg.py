@@ -11,7 +11,9 @@ one computed here).
         floppy (FAT12, no partition table): KB = 360, 720, 1200 or 1440
 
 The first file is placed first on the disk (put the kernel first). Files go
-into the root directory under their 8.3 names (NAME overrides).
+into the root directory under their 8.3 names (NAME overrides). A directory
+is copied with everything below it, as a subdirectory of that name; its
+files and subdirectories must have 8.3 names (case does not matter).
 """
 
 import argparse
@@ -57,6 +59,18 @@ def dos_datetime(t):
     return d, tm
 
 
+def node(spec):
+    """("file", NAME, data, mtime) or ("dir", NAME, [nodes], mtime) for PATH[=NAME]"""
+    path, _, name = spec.partition("=")
+    name = dos_name(name or os.path.basename(os.path.normpath(path)))
+    mtime = os.path.getmtime(path)
+    if os.path.isdir(path):
+        return ("dir", name, [node(os.path.join(path, e)) for e in sorted(os.listdir(path))],
+                mtime)
+    with open(path, "rb") as f:
+        return ("file", name, f.read(), mtime)
+
+
 def fat_volume(total, spc, root_entries, media, spt, heads, hidden, drive, fat12,
                boot, files):
     """Returns the bytes of a formatted FAT12/FAT16 volume of `total` sectors."""
@@ -91,28 +105,68 @@ def fat_volume(total, spc, root_entries, media, spt, heads, hidden, drive, fat12
     bs[510:512] = b"\x55\xaa"
     vol[0:SECTOR] = bs
 
-    # Files, contiguous from cluster 2
+    # Files and directories, each contiguous, from cluster 2. Files of a
+    # directory come before its subdirectories, so the first file given is
+    # at cluster 2.
     fat = [0xF00 | media if fat12 else 0xFF00 | media, 0xFFF if fat12 else 0xFFFF]
     fat += [0] * clusters
     eoc = 0xFFF if fat12 else 0xFFFF
-    root = bytearray(root_secs * SECTOR)
-    cluster = 2
-    for i, (data, name, mtime) in enumerate(files):
-        n = max(1, (len(data) + cluster_bytes - 1) // cluster_bytes)
-        if cluster + n > clusters + 2:
+    next_free = [2]
+    counts = [0, 0]
+
+    def alloc(nbytes):
+        if nbytes == 0:
+            return 0
+        n = (nbytes + cluster_bytes - 1) // cluster_bytes
+        first = next_free[0]
+        if first + n > clusters + 2:
             raise ValueError("disk full")
-        first = cluster if data else 0
-        if data:
-            for c in range(cluster, cluster + n):
-                fat[c] = c + 1
-            fat[cluster + n - 1] = eoc
-            off = (data_start + (cluster - 2) * spc) * SECTOR
-            vol[off:off + len(data)] = data
-            cluster += n
+        for c in range(first, first + n):
+            fat[c] = c + 1
+        fat[first + n - 1] = eoc
+        next_free[0] += n
+        return first
+
+    def cluster_offset(c):
+        return (data_start + (c - 2) * spc) * SECTOR
+
+    def entry(name, attr, first, size, mtime):
         d, t = dos_datetime(mtime)
-        attr = 0x07 if name == b"KERNEL  SYS" else 0x20   # kernel hidden/system
-        root[i * 32:(i + 1) * 32] = struct.pack("<11sBBBHHHHHHHI", name, attr, 0, 0, t, d, d,
-                                                0, t, d, first, len(data))
+        return struct.pack("<11sBBBHHHHHHHI", name, attr, 0, 0, t, d, d, 0, t, d, first, size)
+
+    def place(nodes, self_cluster, parent_cluster):
+        """Allocates the nodes of one directory; returns its entries"""
+        entries = []
+        if self_cluster is not None:
+            entries.append(entry(b".          ", 0x10, self_cluster, 0, time.time()))
+            entries.append(entry(b"..         ", 0x10, parent_cluster, 0, time.time()))
+        names = set()
+        ordered = [n for n in nodes if n[0] == "file"] + [n for n in nodes if n[0] == "dir"]
+        for kind, name, content, mtime in ordered:
+            if name in names:
+                raise ValueError(f"{name.decode().strip()}: duplicate name")
+            names.add(name)
+            if kind == "file":
+                first = alloc(len(content))
+                if first:
+                    off = cluster_offset(first)
+                    vol[off:off + len(content)] = content
+                attr = 0x07 if name == b"KERNEL  SYS" and self_cluster is None else 0x20
+                entries.append(entry(name, attr, first, len(content), mtime))
+                counts[0] += 1
+            else:
+                size = (len(content) + 2) * 32
+                first = alloc(size)
+                sub = place(content, first, self_cluster or 0)
+                off = cluster_offset(first)
+                vol[off:off + len(sub)] = sub
+                entries.append(entry(name, 0x10, first, 0, mtime))
+                counts[1] += 1
+        return b"".join(entries)
+
+    root = place(files, None, None)
+    if len(root) > root_secs * SECTOR:
+        raise ValueError("too many files in the root directory")
 
     if fat12:
         fat_bytes = bytearray()
@@ -129,8 +183,9 @@ def fat_volume(total, spc, root_entries, media, spt, heads, hidden, drive, fat12
     off = (reserved + nfats * fat_secs) * SECTOR
     vol[off:off + len(root)] = root
 
+    used = (next_free[0] - 2) * cluster_bytes
     desc = (f"FAT{12 if fat12 else 16} {clusters} clusters of {cluster_bytes} bytes, "
-            f"{len(files)} files")
+            f"{counts[0]} files, {counts[1]} directories, {used // 1024} KiB used")
     return vol, desc
 
 
@@ -186,12 +241,7 @@ def main(argv):
     ap.add_argument("--boot", required=True)
     ap.add_argument("files", nargs="*")
     a = ap.parse_args(argv)
-    files = []
-    for spec in a.files:
-        path, _, name = spec.partition("=")
-        with open(path, "rb") as f:
-            data = f.read()
-        files.append((data, dos_name(name or os.path.basename(path)), os.path.getmtime(path)))
+    files = [node(spec) for spec in a.files]
     boot = open(a.boot, "rb").read()
     if a.floppy:
         build_floppy(a.out, a.floppy, boot, files)

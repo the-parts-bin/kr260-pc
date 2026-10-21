@@ -2,13 +2,16 @@
 #   make freedos     out/freedos.img: 32 MiB, FreeDOS (8086 kernel, FreeCOM)
 #   make freedos-floppy
 #                    out/freedos360.img: the same on a 360K floppy
+#   make xtdev       out/xtdev.img: 32 MiB XT development disk: FreeDOS,
+#                    Turbo C++ 1.01, Turbo C 2.01, test programs (see
+#                    stage-xtdev.sh)
 
 ROOT  := ../..
 CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy clean
+.PHONY: freedos freedos-floppy xtdev clean
 
 freedos: $(OUT)/freedos.img
 
@@ -38,6 +41,21 @@ $(OUT)/fd/KERNEL.SYS: $(FD)/ke2046_86f16.zip $(FD)/command086.zip
 $(OUT)/freedos.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(OUT)/fd/KERNEL.SYS $(OUT)/fd/COMMAND.COM $(OUT)/fd/CONFIG.SYS $(OUT)/fd/AUTOEXEC.BAT
+
+XTDEV_SOURCES := tcpp101.zip tc201.zip debug.zip ctmouse.zip xtidecfg_r638.com TOPBV38G.ZIP \
+	area5150.zip 8088MPH.ZIP imd120.zip
+
+xtdev: $(OUT)/xtdev.img
+
+$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)):
+	$(ROOT)/scripts/fetch.sh sources/$(notdir $@)
+
+$(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
+		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES))
+	./stage-xtdev.sh $(CACHE) $(OUT)/fd $(OUT)/xtdev
+	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
+		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
+		DOS TC TC2 TEST)
 
 clean:
 	rm -rf $(OUT)

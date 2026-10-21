@@ -105,11 +105,16 @@ MDAFONT  := $(CACHE)/fonts/mda8x14.bin
 $(BIOS):
 	$(ROOT)/scripts/fetch.sh bios/GLABIOS_0.4.2_8X.ROM
 
-XUB      := $(CACHE)/roms/ide_xt_r638.rom
+# XTIDE Universal BIOS, set to boot A: first as on the board (see
+# os/external/package/pc-roms)
+XUB      := $(abspath out/ide_xt.rom)
 
-$(XUB):
+$(CACHE)/roms/ide_xt_r638.bin:
 	$(ROOT)/scripts/fetch.sh roms/ide_xt_r638.bin
-	python3 -I $(ROOT)/scripts/mkoptrom.py $(CACHE)/roms/ide_xt_r638.bin $@
+
+$(XUB): $(CACHE)/roms/ide_xt_r638.bin
+	mkdir -p out
+	python3 -I $(ROOT)/scripts/mkoptrom.py --set 49=00 $< $@
 
 # Test floppy: 360K with the same boot sector
 out/hello360.img: xt/hello_mbr.asm
