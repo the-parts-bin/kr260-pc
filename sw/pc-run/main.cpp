@@ -122,6 +122,7 @@ void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, nullptr, _IOLBF, 0);    // logs are usually redirected
 	const char *images[DiskService::DEVICES] = {};
 	bool read_only = false, grab = false, use_mouse = true;
 	std::vector<std::pair<std::string, uint32_t>> roms;

@@ -21,7 +21,7 @@
 // Both display cards run; the one the switches name as the primary display
 // (SW1 bits 5-4: 11 monochrome) drives the raster output.
 //
-// I/O: 00-0F 8237 DMA (registers only: no transfers yet), 20-21 8259 PIC,
+// I/O: 00-0F 8237 DMA (refresh cycles on channel 0 only, see below), 20-21 8259 PIC,
 // 3B0-3BF Hercules,
 // 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
 // 300-31F XT-IDE (XT-CF layout, the XTIDE Universal BIOS default) with one
@@ -331,16 +331,32 @@ module xt_machine #(
 
     assign irq = {6'd0, kbd_irq, timer_out[0]};
 
-    // DMA controller: registers only (the BIOS programs and tests them)
+    // DMA controller. Channel 0 does the DRAM refresh: on the XT, PIT
+    // channel 1 sets a flip-flop that requests it every 15 us, and DACK0
+    // clears it. The BIOS checks that channel 0 counts. For now the hold
+    // request is granted at once and the cycles do not take the bus from
+    // the CPU (they touch nothing): exact bus sharing comes with M2.
+    logic [3:0] dma_ack;
+    logic       dma_hrq, refresh_req, timer1_d;
+    always_ff @(posedge clk) begin
+        timer1_d <= timer_out[1];
+        if (timer_out[1] && !timer1_d)
+            refresh_req <= 1;
+        else if (dma_ack[0])
+            refresh_req <= 0;
+        if (rst)
+            refresh_req <= 0;
+    end
+
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(1'b0),
-        .dma_request(4'd0), .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(dma_q),
+        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hrq),
+        .dma_request({3'd0, refresh_req}), .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(dma_q),
         .io_read_n_in(io_read_n), .io_read_n_out(), .io_read_n_io(),
         .io_write_n_in(io_write_n), .io_write_n_out(), .io_write_n_io(),
         .end_of_process_n_in(1'b1), .end_of_process_n_out(),
         .address_in(port[3:0]), .address_out(), .output_highst_address(),
-        .hold_request(), .dma_acknowledge(), .address_enable(), .address_strobe(),
+        .hold_request(dma_hrq), .dma_acknowledge(dma_ack), .address_enable(), .address_strobe(),
         .memory_read_n(), .memory_write_n()
     );
 
