@@ -3,10 +3,11 @@
 //
 // Per CPU clock edge (ce), in the reference's order: the CPU's access in
 // that clock (a port write at its T4, a read or an interrupt acknowledge
-// ending at its T3/Tw), then interruptPending() - whose result is the CPU's
-// interrupt line for that clock (int_now) - then the IRQ line changes of
-// the board's tick (irq, levels; a change is a setIRQLine()). rdata is what
-// a read (or acknowledge) of the current kind returns now.
+// ending at its T3/Tw) and IRQ lines that this access drops (irq_clr_now,
+// as the keyboard clear does), then interruptPending() - whose result is
+// the CPU's interrupt line for that clock (int_now) - then the IRQ line
+// changes of the board's tick (irq, levels; a change is a setIRQLine()).
+// rdata is what a read (or acknowledge) of the current kind returns now.
 `default_nettype none
 
 module pic8259x (
@@ -20,6 +21,7 @@ module pic8259x (
     input  wire   [7:0] wdata,
     output logic  [7:0] rdata,          // for rd (port addr) or inta
     output logic        int_now,
+    input  wire   [7:0] irq_clr_now,
     input  wire   [7:0] irq
 );
     localparam logic [1:0] INIT_NONE = 0, INIT_ICW2 = 1, INIT_ICW3 = 2, INIT_ICW4 = 3;
@@ -271,6 +273,9 @@ module pic8259x (
                 a = pic_read(a, addr);
             if (inta)
                 a = pic_inta(a);
+            for (int i = 0; i < 8; i++)
+                if (irq_clr_now[i])
+                    a = set_irq_line(a, 3'(i), 0);
         end
         n = a;
         if (ce) begin

@@ -48,6 +48,7 @@ add_files -norecurse [concat [list \
     $top/rtl/video/cga/crtc6845.sv \
     $top/rtl/video/cga/cga.sv \
     $top/rtl/video/cga/cga_composite.sv \
+    $top/rtl/video/cga/cgax.sv \
     $top/rtl/video/cga/cga_composite_tables.svh \
     $top/rtl/video/mda/mda.sv \
     $top/rtl/chipset/xt/xt_kbd.sv \
@@ -55,6 +56,7 @@ add_files -norecurse [concat [list \
     $top/rtl/chipset/xt/xt_dma.sv \
     $top/rtl/chipset/xt/xt_ppi.sv \
     $top/rtl/chipset/xt/pic8259x.sv \
+    $top/rtl/chipset/xt/xt_kbdx.sv \
     $top/rtl/storage/ata_disk.sv \
     $top/rtl/storage/xtide.sv \
     $top/rtl/storage/fdc_bridge.sv \

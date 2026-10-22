@@ -184,11 +184,11 @@ XT_RTL   := $(MCL86) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8255/HDL/*.sv)) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
             $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
-            $(ROOT)/rtl/video/cga/cga_composite.sv $(ROOT)/rtl/video/cga/cga_composite_tables.svh \
+            $(ROOT)/rtl/video/cga/cga_composite.sv $(ROOT)/rtl/video/cga/cgax.sv $(ROOT)/rtl/video/cga/cga_composite_tables.svh \
             $(ROOT)/rtl/video/mda/mda.sv \
             $(ROOT)/rtl/chipset/xt/xt_kbd.sv $(ROOT)/rtl/chipset/xt/pit8253x.sv \
             $(ROOT)/rtl/chipset/xt/xt_dma.sv $(ROOT)/rtl/chipset/xt/xt_ppi.sv \
-            $(ROOT)/rtl/chipset/xt/pic8259x.sv \
+            $(ROOT)/rtl/chipset/xt/pic8259x.sv $(ROOT)/rtl/chipset/xt/xt_kbdx.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
             $(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv \
             $(PCXT)/common/floppy.v $(PCXT)/common/simple_fifo.v \

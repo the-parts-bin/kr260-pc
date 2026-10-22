@@ -161,6 +161,8 @@ module xt_machine #(
     logic  [2:0] x_t1_status, x_pit_out_next;
     logic        x_gate2;
     logic        x_inta;            // an interrupt acknowledge read ends
+    logic  [7:0] x_pb_now;          // PPI port B after this clock's access
+    logic        kbd_clr_now;       // PB7 drops IRQ1 in this clock
     logic [19:0] x_t1_address;
     logic  [2:0] status;            // S2-S0 (passive between cycles)
     logic        intr;
@@ -444,7 +446,7 @@ module xt_machine #(
             .clk(clk), .rst(rst), .ce(cpu_ce_pos),
             .wr(x_io_wr && sel_pic), .rd(x_io_rd && sel_pic), .inta(x_inta), .addr(port[0]),
             .wdata(wr_data_x), .rdata(pic_q), .int_now(intr),
-            .irq({irq[7:1], x_pit_out_next[0]})
+            .irq_clr_now({6'd0, kbd_clr_now, 1'b0}), .irq({irq[7:1], x_pit_out_next[0]})
         );
     end
     endgenerate
@@ -504,6 +506,7 @@ module xt_machine #(
         assign port_c_in = {2'b00, timer_out[2], 1'b0, pb[3] ? sw1[7:4] : sw1[3:0]};
         assign speaker = timer_out[2] && pb[1];
         assign x_gate2 = 1;
+        assign x_pb_now = pb;
     end else begin : g_ppix
         // XTCE-Blue's 8255 and its board logic (xt_ppi, the 5160's wiring)
         xt_ppi ppix (
@@ -511,7 +514,7 @@ module xt_machine #(
             .wr(x_io_wr && sel_ppi), .rd(x_io_rd && sel_ppi), .addr(port[1:0]), .wdata(wr_data_x),
             .rdata(ppi_q), .sw1(sw1), .kbd_data(kbd_byte),
             .pit_tick(x_pit_tick), .pit_out2(x_pit_out_next[2]),
-            .b_now(), .gate2_now(x_gate2), .port_b(pb), .speaker(speaker)
+            .b_now(x_pb_now), .gate2_now(x_gate2), .port_b(pb), .speaker(speaker)
         );
     end
     endgenerate
@@ -539,12 +542,26 @@ module xt_machine #(
         .valid(aud_valid), .left(aud_l), .right(aud_r)
     );
 
-    xt_kbd kbd (
-        .clk(clk), .rst(rst), .osc_ce(osc_ce),
-        .clk_line(pb[6]), .clear(pb[7]),
-        .host_valid(kbd_valid), .host_data(kbd_data), .host_ready(kbd_ready),
-        .data(kbd_byte), .irq(kbd_irq)
-    );
+    generate
+    if (!EXACT_CPU) begin : g_kbd
+        xt_kbd kbd (
+            .clk(clk), .rst(rst), .osc_ce(osc_ce),
+            .clk_line(pb[6]), .clear(pb[7]),
+            .host_valid(kbd_valid), .host_data(kbd_data), .host_ready(kbd_ready),
+            .data(kbd_byte), .irq(kbd_irq)
+        );
+        assign kbd_clr_now = 0;
+    end else begin : g_kbdx
+        // XTCE-Blue's keyboard model, serviced every 16384 CPU clocks
+        xt_kbdx kbdx (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .ppi_access((x_io_wr || x_io_rd) && sel_ppi), .pb(x_pb_now),
+            .irq_clear_now(kbd_clr_now),
+            .host_valid(kbd_valid), .host_data(kbd_data), .host_ready(kbd_ready),
+            .data(kbd_byte), .irq(kbd_irq)
+        );
+    end
+    endgenerate
 
     logic fdc_irq;
     assign irq = {1'b0, fdc_irq, 4'd0, kbd_irq, timer_out[0]};
@@ -686,6 +703,21 @@ module xt_machine #(
     logic        c_ce, c_hs, c_vs, c_blank, h_ce, h_hs, h_vs, h_blank;
     logic [23:0] c_rgb, h_rgb;
     logic  [7:0] mda_io_q, mda_mem_q;
+
+    // EXACT_CPU: the CPU sees XTCE-Blue's 6845 and CGA timing (cgax); cga.sv
+    // gets the same writes and still makes the picture
+    logic [7:0] cgax_io_q;
+    generate
+    if (EXACT_CPU) begin : g_cgax
+        cgax cgax_timing (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .io_wr(x_io_wr && sel_cgai), .io_rd(x_io_rd && sel_cgai), .io_a(port[3:0]),
+            .io_wdata(wr_data_x), .io_rdata(cgax_io_q)
+        );
+    end else begin : g_nocgax
+        assign cgax_io_q = 8'hff;
+    end
+    endgenerate
 
     cga cga_card (
         .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
@@ -834,7 +866,7 @@ module xt_machine #(
             else if (sel_pit)  din = pit_q;
             else if (sel_ppi)  din = ppi_q;
             else if (sel_dma)  din = dma_q;
-            else if (sel_cgai) din = cga_io_q;
+            else if (sel_cgai) din = EXACT_CPU ? cgax_io_q : cga_io_q;
             else if (sel_mdai) din = mda_io_q;
             else if (sel_ide)  din = ide_q;
             else if (sel_opl)  din = opl_q;
