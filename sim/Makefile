@@ -98,7 +98,7 @@ obj/xtce/sst_xtce: xtce/sst_xtce.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
 
 # The 8088 microcode ROMs as XTCE-Blue decodes them, for the RTL core
 # ($readmemh files; Intel's ROM contents, so generated, never committed)
-UCODE    := out/ucode/ucode.mem
+UCODE    := out/ucode/cpu8088_ucode.mem
 
 obj/xtce/ucode_dump: xtce/ucode_dump.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
 	mkdir -p obj/xtce

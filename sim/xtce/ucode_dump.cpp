@@ -3,11 +3,11 @@
 //
 //   ucode_dump OUTDIR
 //
-//   ucode.mem         512 words {destination, source, F/type, operands}
-//   ucode_index.mem   2048 entries: match decoder column for an 11-bit
+//   cpu8088_ucode.mem        512 words {destination, source, F/type, operands}
+//   cpu8088_index.mem        2048 entries: match decoder column for an 11-bit
 //                     microcode address (address >> 2)
-//   translation.mem   256 entries: translation ROM (14 bits)
-//   groups.mem        257 entries: group decode ROM (32 bits)
+//   cpu8088_translation.mem  256 entries: translation ROM (14 bits)
+//   cpu8088_groups.mem       257 entries: group decode ROM (32 bits)
 //
 // The ROM contents are Intel's: generated at build time from the fetched
 // transcriptions, never committed.
@@ -56,12 +56,12 @@ int main(int argc, char **argv)
 		fclose(f);
 		return true;
 	};
-	bool ok = out("ucode.mem", 512, 8, [&](int i) {
+	bool ok = out("cpu8088_ucode.mem", 512, 8, [&](int i) {
 		const uint8_t *m = &cpu.microcode_[i * 4];
 		return (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
 	});
-	ok = ok && out("ucode_index.mem", 2048, 2, [&](int i) { return cpu.microcode_index_[i]; });
-	ok = ok && out("translation.mem", 256, 4, [&](int i) { return cpu.translation_[i]; });
-	ok = ok && out("groups.mem", 257, 8, [&](int i) { return cpu.groups_[i]; });
+	ok = ok && out("cpu8088_index.mem", 2048, 2, [&](int i) { return cpu.microcode_index_[i]; });
+	ok = ok && out("cpu8088_translation.mem", 256, 4, [&](int i) { return cpu.translation_[i]; });
+	ok = ok && out("cpu8088_groups.mem", 257, 8, [&](int i) { return cpu.groups_[i]; });
 	return ok ? 0 : 1;
 }

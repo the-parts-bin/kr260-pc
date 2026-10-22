@@ -199,7 +199,13 @@ module pc_core (
         .m_axis_aud_tvalid(m_axis_aud_tvalid), .m_axis_aud_tready(m_axis_aud_tready)
     );
 
+    // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
+    // microcode images added to the project by name
+`ifdef PC_EXACT_CPU
+    xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR("")) machine (
+`else
     xt_machine #(.OSC_DIV(4)) machine (
+`endif
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr(m_ld_addr), .ld_data(m_ld_data),
         .sw1(m_cfg0[7:0]), .composite(m_cfg0[8]),

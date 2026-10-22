@@ -6,9 +6,22 @@ XSDB   := $(XILINX)/Vivado/bin/xsdb
 
 all: bitstream
 
-build/core.xpr: scripts/create_project.tcl
+# EXACT=1: the cycle-exact XT (docs/M2.md); changing it recreates the project
+EXACT ?= 0
+build/.exact-$(EXACT):
+	rm -f build/.exact-*
 	mkdir -p build
-	$(VIVADO) -source $<
+	touch $@
+
+ifeq ($(EXACT),1)
+UCODE_FILES := ../sim/out/ucode/cpu8088_ucode.mem
+$(UCODE_FILES):
+	$(MAKE) -C ../sim ucode
+endif
+
+build/core.xpr: scripts/create_project.tcl build/.exact-$(EXACT) $(UCODE_FILES)
+	mkdir -p build
+	PC_EXACT_CPU=$(EXACT) $(VIVADO) -source $<
 
 project: build/core.xpr
 

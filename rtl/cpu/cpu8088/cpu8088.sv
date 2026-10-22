@@ -25,7 +25,7 @@
 //
 // ROMs: $readmemh files from `make -C sim ucode` (Intel's microcode as
 // XTCE-Blue decodes it from the die transcriptions; generated, not
-// committed), in UCODE_DIR.
+// committed), in UCODE_DIR, or by name if it is "".
 `default_nettype none
 
 module cpu8088 #(
@@ -116,11 +116,13 @@ module cpu8088 #(
     logic  [7:0] rom_index [2048];
     logic [15:0] rom_translation [256];
     logic [31:0] rom_groups [257];
+    // UCODE_DIR "": the files by name (added to the Vivado project)
+    localparam string UD = UCODE_DIR == "" ? "" : {UCODE_DIR, "/"};
     initial begin
-        $readmemh({UCODE_DIR, "/ucode.mem"}, rom_ucode);
-        $readmemh({UCODE_DIR, "/ucode_index.mem"}, rom_index);
-        $readmemh({UCODE_DIR, "/translation.mem"}, rom_translation);
-        $readmemh({UCODE_DIR, "/groups.mem"}, rom_groups);
+        $readmemh({UD, "cpu8088_ucode.mem"}, rom_ucode);
+        $readmemh({UD, "cpu8088_index.mem"}, rom_index);
+        $readmemh({UD, "cpu8088_translation.mem"}, rom_translation);
+        $readmemh({UD, "cpu8088_groups.mem"}, rom_groups);
     end
 
     // ---------------------------------------------------------------------
