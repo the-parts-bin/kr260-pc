@@ -23,6 +23,9 @@
 #   make i8088 [SST_OPS=...] [SST_N=...] [I8088FLAGS=-d]
 #                    the RTL cycle-exact 8088 on the same tests (-d: diff
 #                    against XTCE-Blue's core at the first failure)
+#   make i8088-xt [LOCK_CYCLES=20000000]
+#                    the RTL 8088 in lockstep with XTCE-Blue's core in its XT
+#                    (BIOS POST and on: interrupts, DMA refresh, waits)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -50,7 +53,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite sst-xtce ucode i8088 cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite sst-xtce ucode i8088 i8088-xt cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -109,23 +112,39 @@ $(UCODE): obj/xtce/ucode_dump
 
 ucode: $(UCODE)
 
-# The RTL 8088 (rtl/cpu/i8088) on the same tests, cycle by cycle:
+# The RTL 8088 (rtl/cpu/cpu8088) on the same tests, cycle by cycle:
 #   make i8088 [SST_OPS="00 01 ..."] [SST_N=200] [I8088FLAGS=-d]
 I8088_INC := -I$(XTCEB)/.. -I$(XTCEB) -I$(XTCEB)/core -I$(XTCEB)/frontend -I$(XTCEB)/moo \
 	-I$(abspath xtce/shim)
 
-obj/cpu8088x/Vi8088: $(ROOT)/rtl/cpu/i8088/i8088.sv cpu8088x/tb_i8088.cpp $(UCODE)
+obj/cpu8088x/Vcpu8088: $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/tb_i8088.cpp $(UCODE)
 	mkdir -p obj/cpu8088x
 	$(VERILATOR) --cc --exe --build -j 0 -O3 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND \
-		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module i8088 -Mdir obj/cpu8088x \
+		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module cpu8088 -Mdir obj/cpu8088x \
 		-CFLAGS "-std=c++23 -O2 -w -DMOO_USE_ZLIB $(I8088_INC)" -LDFLAGS "-lz" \
-		$(ROOT)/rtl/cpu/i8088/i8088.sv cpu8088x/tb_i8088.cpp \
+		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/tb_i8088.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
-		$(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vi8088
+		$(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vcpu8088
 
-i8088: obj/cpu8088x/Vi8088
+# Lockstep against XTCE-Blue's core in XTCE-Blue's XT (BIOS, PIT, PIC, DMA,
+# CGA):  make i8088-xt [LOCK_CYCLES=20000000]
+LOCK_CYCLES ?= 20000000
+
+obj/cpu8088x_xt/Vcpu8088_xt: $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/lockstep_xt.cpp $(UCODE)
+	mkdir -p obj/cpu8088x_xt
+	$(VERILATOR) --cc --exe --build -j 0 -O3 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND \
+		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module cpu8088 -Mdir obj/cpu8088x_xt \
+		-CFLAGS "-std=c++23 -O2 -w $(I8088_INC)" \
+		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/lockstep_xt.cpp \
+		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
+		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vcpu8088_xt
+
+i8088-xt: obj/cpu8088x_xt/Vcpu8088_xt
+	obj/cpu8088x_xt/Vcpu8088_xt -c $(LOCK_CYCLES)
+
+i8088: obj/cpu8088x/Vcpu8088
 	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
-	obj/cpu8088x/Vi8088 -n $(SST_N) $(I8088FLAGS) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
+	obj/cpu8088x/Vcpu8088 -n $(SST_N) $(I8088FLAGS) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
 
 sst-xtce: obj/xtce/sst_xtce
 	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
@@ -235,6 +254,14 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) \
 		--top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xt/
+
+# The same machine with the cycle-exact CPU (EXACT_CPU)
+obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
+	mkdir -p obj/xtx
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
+		--top-module tb_xt -Mdir obj/xtx $(filter-out %.svh,$(XT_RTL)) \
+		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp -o Vtb_xt
 
 MS ?= 2000
 

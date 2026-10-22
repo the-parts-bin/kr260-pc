@@ -28,7 +28,7 @@
 // committed), in UCODE_DIR.
 `default_nettype none
 
-module i8088 #(
+module cpu8088 #(
     parameter string UCODE_DIR = "ucode"
 ) (
     input  wire         clk,

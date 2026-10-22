@@ -3,7 +3,10 @@
 // the machine clock; tb_xt.cpp serves it from an image file like pc-run.
 `default_nettype none
 
-module tb_xt (
+module tb_xt #(
+    parameter bit EXACT_CPU = 0,        // see xt_machine
+    parameter string UCODE_DIR = "ucode"
+) (
     input  wire         clk,
     input  wire         rst,
     input  wire         ld_we,
@@ -54,7 +57,7 @@ module tb_xt (
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
 
-    xt_machine m (.*);
+    xt_machine #(.EXACT_CPU(EXACT_CPU), .UCODE_DIR(UCODE_DIR)) m (.*);
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

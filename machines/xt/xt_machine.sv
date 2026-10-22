@@ -42,7 +42,11 @@
 `default_nettype none
 
 module xt_machine #(
-    parameter int OSC_DIV = 4
+    parameter int OSC_DIV = 4,
+    // CPU: MCL86 (0), or the cycle-exact core (1), whose microcode ROM
+    // images are in UCODE_DIR (make -C sim ucode)
+    parameter bit EXACT_CPU = 0,
+    parameter string UCODE_DIR = "ucode"
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -137,27 +141,15 @@ module xt_machine #(
     // CPU
 
     logic        dma_hlda;          // the 8237 has the bus
-    logic [19:0] ad;
-    logic  [7:0] dout, din;
-    logic  [2:0] status;
+    logic  [7:0] din;
+    logic  [2:0] status;            // S2-S0 (passive between cycles)
     logic        intr;
 
-    i8088 cpu (
-        .CORE_CLK(clk), .CLK(cpu_clk), .RESET(rst),
-        .READY(!dma_hlda), .INTR(intr), .NMI(1'b0),
-        .ad_out(ad), .dout(dout), .din(din),
-        .lock_n(), .s6_3_mux(), .s2_s0_out(status), .SEGMENT(), .biu_done(),
-        .cycle_accrate(1'b1),
-        .clock_cycle_counter_division_ratio(8'd0),
-        .clock_cycle_counter_decrement_value(8'd1),
-        .shift_read_timing(1'b0),
-        .is8086(1'b0), .fake286_flags(1'b0),
-        .word_read_request(), .word_write_request(), .data_bus_word_out(),
-        .data_bus_word(16'd0), .word_access_possible(1'b0)
-    );
-
     // =====================================================================
-    // Bus cycles (8288)
+    // Bus cycles: what the devices see of the CPU's bus. A cycle of type
+    // cyc_type at cyc_addr is active (cyc_active) from its start until just
+    // after the CPU has taken the read data; a write is a strobe (wr_strobe,
+    // wr_cnt counting 2, 1) with wr_data after the cycle.
 
     localparam logic [2:0] S_INTA = 3'd0, S_IOR = 3'd1, S_IOW = 3'd2, S_HALT = 3'd3,
                            S_CODE = 3'd4, S_MEMR = 3'd5, S_MEMW = 3'd6, S_PASV = 3'd7;
@@ -172,49 +164,133 @@ module xt_machine #(
     logic  [7:0] wr_data;
     logic  [1:0] wr_cnt;
 
-    // The CPU takes read data at the first CLK rising edge after its status
-    // goes passive (T3 -> T4); the command stays active a few clocks past
-    // that edge, so the device's data (e.g. the 8253's LSB/MSB toggle on
-    // the end of a read) does not change before it has been taken.
-    always_ff @(posedge clk) begin
-        status_d <= status;
-        dbg_cyc <= 0;
-        if (status != S_PASV && status != status_d) begin
-            cyc_type <= status;
-            cyc_addr <= ad;
-            cyc_active <= 1;
-            cyc_ending <= 0;
-        end else if (status == S_PASV && status_d != S_PASV) begin
-            cyc_ending <= 1;
-            end_cnt <= 0;
-            if (cyc_type == S_MEMW || cyc_type == S_IOW) begin
-                wr_data <= dout;
-                wr_cnt <= 2;
+    generate
+    if (!EXACT_CPU) begin : g_mcl86
+        // MCL86 in maximum mode, its status decoded like an 8288
+        logic [19:0] ad;
+        logic  [7:0] dout;
+        i8088 cpu (
+            .CORE_CLK(clk), .CLK(cpu_clk), .RESET(rst),
+            .READY(!dma_hlda), .INTR(intr), .NMI(1'b0),
+            .ad_out(ad), .dout(dout), .din(din),
+            .lock_n(), .s6_3_mux(), .s2_s0_out(status), .SEGMENT(), .biu_done(),
+            .cycle_accrate(1'b1),
+            .clock_cycle_counter_division_ratio(8'd0),
+            .clock_cycle_counter_decrement_value(8'd1),
+            .shift_read_timing(1'b0),
+            .is8086(1'b0), .fake286_flags(1'b0),
+            .word_read_request(), .word_write_request(), .data_bus_word_out(),
+            .data_bus_word(16'd0), .word_access_possible(1'b0)
+        );
+
+        // The CPU takes read data at the first CLK rising edge after its status
+        // goes passive (T3 -> T4); the command stays active a few clocks past
+        // that edge, so the device's data (e.g. the 8253's LSB/MSB toggle on
+        // the end of a read) does not change before it has been taken.
+        always_ff @(posedge clk) begin
+            status_d <= status;
+            dbg_cyc <= 0;
+            if (status != S_PASV && status != status_d) begin
+                cyc_type <= status;
+                cyc_addr <= ad;
+                cyc_active <= 1;
+                cyc_ending <= 0;
+            end else if (status == S_PASV && status_d != S_PASV) begin
+                cyc_ending <= 1;
+                end_cnt <= 0;
+                if (cyc_type == S_MEMW || cyc_type == S_IOW) begin
+                    wr_data <= dout;
+                    wr_cnt <= 2;
+                end
+            end else if (cyc_ending) begin
+                if (cpu_ce_pos && end_cnt == 0)
+                    end_cnt <= 1;
+                else if (end_cnt != 0)
+                    end_cnt <= end_cnt + 1'b1;
+                if (end_cnt == 3'd4) begin
+                    cyc_active <= 0;
+                    cyc_ending <= 0;
+                    dbg_cyc <= 1;
+                    dbg_type <= cyc_type;
+                    dbg_addr <= cyc_addr;
+                    dbg_data <= cyc_type == S_MEMW || cyc_type == S_IOW ? wr_data : din;
+                end
             end
-        end else if (cyc_ending) begin
-            if (cpu_ce_pos && end_cnt == 0)
-                end_cnt <= 1;
-            else if (end_cnt != 0)
-                end_cnt <= end_cnt + 1'b1;
-            if (end_cnt == 3'd4) begin
+            if (wr_cnt != 0)
+                wr_cnt <= wr_cnt - 1'b1;
+            if (rst) begin
+                status_d <= S_PASV;
+                cyc_type <= S_PASV;
                 cyc_active <= 0;
                 cyc_ending <= 0;
-                dbg_cyc <= 1;
-                dbg_type <= cyc_type;
-                dbg_addr <= cyc_addr;
-                dbg_data <= cyc_type == S_MEMW || cyc_type == S_IOW ? wr_data : din;
+                wr_cnt <= 0;
             end
         end
-        if (wr_cnt != 0)
-            wr_cnt <= wr_cnt - 1'b1;
-        if (rst) begin
-            status_d <= S_PASV;
-            cyc_type <= S_PASV;
-            cyc_active <= 0;
-            cyc_ending <= 0;
-            wr_cnt <= 0;
+    end else begin : g_cpu8088
+        // The cycle-exact core (rtl/cpu/cpu8088, docs/M2.md). Its state says
+        // what the next CPU clock does: bus_state T1 starts an access of type
+        // bus_status at io_address; it takes read data when T3 ends (READY
+        // high), after which bus_state is T4 and io_data holds a written byte.
+        localparam logic [2:0] TI = 3'd0, T1 = 3'd1, T4 = 3'd4;
+        logic  [2:0] c_state, c_state_d, c_status, c_last;
+        logic [19:0] c_addr;
+        logic  [7:0] c_data;
+        logic  [2:0] end_cnt;
+
+        cpu8088 #(.UCODE_DIR(UCODE_DIR)) cpu (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .ready(!dma_hlda), .din(din), .intr(intr),
+            .bus_state(c_state), .bus_status(c_status), .last_bus_status(c_last),
+            .io_address(c_addr), .io_data(c_data),
+            .cap_phase(), .cap_ale(), .cap_address(), .cap_bus_status(), .cap_segment_status(),
+            .cap_memory_status(), .cap_io_status(), .cap_data_valid(), .cap_data(),
+            .cap_queue_status(), .cap_queue_byte(), .inst_boundary(), .inst_address(),
+            .ld_en(1'b0), .ld_reg(5'd0), .ld_value(16'd0), .ld_reg_we(1'b0),
+            .ld_queue_byte(8'd0), .ld_queue_we(1'b0),
+            .dbg_regs(), .dbg_queue_bytes(), .dbg_mc_ptr(), .dbg_mstate(), .dbg_loader_state(),
+            .dbg_opcode()
+        );
+        assign status = c_state == TI && c_status == S_PASV ? S_PASV : c_status;
+
+        always_ff @(posedge clk) begin
+            c_state_d <= c_state;
+            dbg_cyc <= 0;
+            if (c_state == T1 && c_state_d != T1) begin
+                cyc_type <= c_status;
+                cyc_addr <= c_addr;
+                cyc_active <= 1;
+                cyc_ending <= 0;
+            end else if (c_state == T4 && c_state_d != T4) begin
+                // T3 is over: the CPU has the data, a write's byte is out
+                cyc_ending <= 1;
+                end_cnt <= 0;
+                if (c_last == S_MEMW || c_last == S_IOW) begin
+                    wr_data <= c_data;
+                    wr_cnt <= 2;
+                end
+            end else if (cyc_ending) begin
+                end_cnt <= end_cnt + 1'b1;
+                if (end_cnt == 3'd3) begin
+                    cyc_active <= 0;
+                    cyc_ending <= 0;
+                    dbg_cyc <= 1;
+                    dbg_type <= cyc_type;
+                    dbg_addr <= cyc_addr;
+                    dbg_data <= cyc_type == S_MEMW || cyc_type == S_IOW ? wr_data : din;
+                end
+            end
+            if (wr_cnt != 0)
+                wr_cnt <= wr_cnt - 1'b1;
+            if (rst) begin
+                c_state_d <= TI;
+                cyc_type <= S_PASV;
+                cyc_active <= 0;
+                cyc_ending <= 0;
+                wr_cnt <= 0;
+            end
         end
     end
+    endgenerate
     assign wr_strobe = wr_cnt != 0;
 
     wire mem_cyc = cyc_type == S_MEMR || cyc_type == S_CODE || cyc_type == S_MEMW;
@@ -306,7 +382,7 @@ module xt_machine #(
         .clock(clk), .reset(rst),
         .chip_select_n(!(io_cyc && sel_pic)), .read_enable_n(io_read_n),
         .write_enable_n(io_write_n), .address(port[0]),
-        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(pic_q), .data_bus_io(),
+        .data_bus_in(wr_data), .data_bus_out(pic_q), .data_bus_io(),
         .cascade_in(3'd0), .cascade_out(), .cascade_io(),
         .slave_program_n(1'b1), .buffer_enable(), .slave_program_or_enable_buffer(),
         .interrupt_acknowledge_n(!inta), .interrupt_to_cpu(intr),
@@ -317,7 +393,7 @@ module xt_machine #(
         .clock(clk), .reset(rst),
         .chip_select_n(!(io_cyc && sel_pit)), .read_enable_n(io_read_n),
         .write_enable_n(io_write_n), .address(port[1:0]),
-        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(pit_q),
+        .data_bus_in(wr_data), .data_bus_out(pit_q),
         .counter_0_clock(timer_clk), .counter_0_gate(1'b1), .counter_0_out(timer_out[0]),
         .counter_1_clock(timer_clk), .counter_1_gate(1'b1), .counter_1_out(timer_out[1]),
         .counter_2_clock(timer_clk), .counter_2_gate(port_b_out[0] && !port_b_io),
@@ -328,7 +404,7 @@ module xt_machine #(
         .clock(clk), .reset(rst),
         .chip_select_n(!(io_cyc && sel_ppi)), .read_enable_n(io_read_n),
         .write_enable_n(io_write_n), .address(port[1:0]),
-        .data_bus_in(wr_strobe ? wr_data : dout), .data_bus_out(ppi_q),
+        .data_bus_in(wr_data), .data_bus_out(ppi_q),
         .port_a_in(port_a_in), .port_a_out(), .port_a_io(),
         .port_b_in(8'hff), .port_b_out(port_b_out), .port_b_io(port_b_io),
         .port_c_in(port_c_in), .port_c_out(), .port_c_io()
@@ -438,7 +514,7 @@ module xt_machine #(
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
         .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hlda),
-        .dma_request({1'b0, fdc_drq, 1'b0, refresh_req}), .data_bus_in(wr_strobe ? wr_data : dout),
+        .dma_request({1'b0, fdc_drq, 1'b0, refresh_req}), .data_bus_in(wr_data),
         .data_bus_out(dma_q),
         .io_read_n_in(io_read_n), .io_read_n_out(dma_ior_n), .io_read_n_io(),
         .io_write_n_in(io_write_n), .io_write_n_out(dma_iow_n), .io_write_n_io(),

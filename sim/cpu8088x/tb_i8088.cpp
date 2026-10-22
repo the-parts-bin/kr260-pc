@@ -1,9 +1,9 @@
-// Cycle-level test of the RTL 8088 (rtl/cpu/i8088) on SingleStepTests in the
+// Cycle-level test of the RTL 8088 (rtl/cpu/cpu8088) on SingleStepTests in the
 // MOO format, judged as XTCE-Blue's runner judges its own core: every
 // clock's bus activity and queue status, the operand/I/O accesses, the final
 // registers, IP and memory.
 //
-//   obj/cpu8088x/Vi8088 [-n N] [-v] [-d] [-i INDEX] FILE.MOO.gz ...
+//   obj/cpu8088x/Vcpu8088 [-n N] [-v] [-d] [-i INDEX] FILE.MOO.gz ...
 //
 // -n: at most N tests per file; -v: every failure's details (default: the
 // first three per file); -i: only that test; -d: also run XTCE-Blue's core
@@ -33,7 +33,7 @@
 #include <utility>
 #include <vector>
 
-#include "Vi8088.h"
+#include "Vcpu8088.h"
 #include "verilated.h"
 
 #include "SingleStep.h"
@@ -70,7 +70,7 @@ Register moo_to_register(Moo::REG16 r)
 }
 
 struct Harness {
-	std::unique_ptr<Vi8088> t{ new Vi8088 };
+	std::unique_ptr<Vcpu8088> t{ new Vcpu8088 };
 	SstBus bus;
 
 	void tick()
@@ -234,7 +234,7 @@ int main(int argc, char **argv)
 			files.push_back(a);
 	}
 	if (files.empty()) {
-		fprintf(stderr, "usage: Vi8088 [-n N] [-v] [-d] [-i INDEX] FILE.MOO.gz ...\n");
+		fprintf(stderr, "usage: Vcpu8088 [-n N] [-v] [-d] [-i INDEX] FILE.MOO.gz ...\n");
 		return 2;
 	}
 
