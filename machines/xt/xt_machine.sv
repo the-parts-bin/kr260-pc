@@ -839,10 +839,11 @@ module xt_machine #(
         .request(fdc_request)
     );
 
+    logic [1:0] fdc_lines_ce;
     always_ff @(posedge clk)
         if (cpu_ce_pos)
-            dbg_fdc[10:9] <= {fdc_irq, fdc_drq};
-    assign dbg_fdc[8:0] = {dma_mem_we, dma_wbyte};
+            fdc_lines_ce <= {fdc_irq, fdc_drq};
+    assign dbg_fdc = {fdc_lines_ce, dma_mem_we, dma_wbyte};
 
     fdc_bridge fdc_mb (
         .clk(clk), .rst(rst), .media0(fd_media0), .media1(fd_media1),
