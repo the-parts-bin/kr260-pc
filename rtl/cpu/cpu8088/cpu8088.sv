@@ -58,6 +58,12 @@ module cpu8088 #(
     output logic  [1:0] cap_queue_status,
     output logic  [7:0] cap_queue_byte,
     output logic        inst_boundary,
+    // The bus's view at the end of the coming clock (what XTCE-Blue's CPU
+    // tells its bus with setPassiveOrHalt() and setLock() during the clock):
+    // for the system board's DMA arbitration, which runs after the CPU in
+    // the same clock
+    output logic        nxt_passive_or_halt,
+    output logic        nxt_bus_lock,
     output logic [15:0] inst_address,   // IP of the instruction last started
 
     // Test port: with ld_en, the state is loaded instead of advanced
@@ -192,6 +198,8 @@ module cpu8088 #(
         logic              extra_halt_delay;
         logic              ready;
         logic              locking;
+        logic              passive_or_halt;     // bus_.setPassiveOrHalt()
+        logic              bus_lock;            // bus_.setLock()
         // Capture of this clock (CpuBusCycle)
         logic  [2:0]       cap_phase;
         logic              cap_ale;
@@ -988,8 +996,10 @@ module cpu8088 #(
             c.seg_override_on = 0;
             c.f1 = 0;
             c.repne = 0;
-            if (c.lock)
+            if (c.lock) begin
                 c.lock = 0;
+                c.bus_lock = 0;
+            end
         end
         c.opcode = c.next_mc_ptr[11:4];         // uint8_t: interrupts (0x100+) wrap to 0
         c.group = c.next_group;
@@ -1118,6 +1128,8 @@ module cpu8088 #(
         T_2: begin
             c.bus_segment_status = c.io_segment == 0 ? 3'd0 : c.io_segment == 2 ? 3'd1 :
                 c.io_segment == 3 ? 3'd3 : 3'd2;
+            if (c.bus_status == BS_INTA)
+                c.bus_lock = c.mstate == M_WAIT_FIRST_DONE;
             next_state = T_3;
         end
         T_3, T_WAIT: begin
@@ -1127,6 +1139,7 @@ module cpu8088 #(
                 next_state = T_WAIT;
             else begin
                 c.io_read_data = write ? c.io_write_data : data_in;
+                c.passive_or_halt = 1;
                 c.last_bus_status = c.bus_status;
                 c.bus_status = BS_PASV;
                 next_state = T_4;
@@ -1183,6 +1196,7 @@ module cpu8088 #(
         if (c.locking) begin
             c.locking = 0;
             c.lock = 1;
+            c.bus_lock = 1;
         end
 
         case (c.loader_state)
@@ -1192,8 +1206,10 @@ module cpu8088 #(
                 c.seg_override_on = 0;
                 c.f1 = 0;
                 c.repne = 0;
-                if (c.lock)
+                if (c.lock) begin
                     c.lock = 0;
+                    c.bus_lock = 0;
+                end
             end
             if ((c.next_group & G_MICROCODED) == 0)
                 c = start_non_microcode_instruction(c);         // 1BL
@@ -1223,6 +1239,7 @@ module cpu8088 #(
 
         if (next_state == T_IDLE && c.bus_status != BS_PASV) begin
             next_state = T_1;
+            c.passive_or_halt = c.bus_status == BS_HALT;
             if (c.bus_status == BS_CODE) begin
                 c.io_index = c.r[R_PC];
                 c.io_address = physical(c, c.io_segment, c.r[R_PC]);
@@ -1256,6 +1273,7 @@ module cpu8088 #(
         c.mstate = M_RUNNING;
         c.ready = 1;
         c.bus_segment_status = 3'd4;
+        c.passive_or_halt = 1;
         return c;
     endfunction
 
@@ -1301,6 +1319,8 @@ module cpu8088 #(
     assign cap_queue_status = s.cap_queue_status;
     assign cap_queue_byte = s.cap_queue_byte;
     assign inst_boundary = s.inst_boundary;
+    assign nxt_passive_or_halt = s_next.passive_or_halt;
+    assign nxt_bus_lock = s_next.bus_lock;
     assign inst_address = s.inst_address;
     assign dbg_mc_ptr = s.mc_ptr;
     assign dbg_mstate = s.mstate;

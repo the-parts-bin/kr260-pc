@@ -46,7 +46,9 @@ module xt_machine #(
     // CPU: MCL86 (0), or the cycle-exact core (1), whose microcode ROM
     // images are in UCODE_DIR (make -C sim ucode)
     parameter bit EXACT_CPU = 0,
-    parameter string UCODE_DIR = "ucode"
+    parameter string UCODE_DIR = "ucode",
+    // Conventional RAM from 0 (640K; XTCE-Blue's machine has 736K)
+    parameter int RAM_BYTES = 655360
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -101,7 +103,13 @@ module xt_machine #(
     output logic  [2:0] dbg_type,
     output logic [19:0] dbg_addr,
     output logic  [7:0] dbg_data,
-    output logic  [7:0] dbg_dma         // {fdc drq, hrq, hlda, mw_n, dack[3:0]}
+    output logic  [7:0] dbg_dma,        // {fdc drq, hrq, hlda, mw_n, dack[3:0]}
+    // EXACT_CPU: the CPU clock just executed, as cpu8088's cap_* outputs, with
+    // dbg_cpu_ce for one clock after it: {phase, ale, address, bus status,
+    // segment status, memory and I/O strobes, data valid, data, queue
+    // status, queue byte}
+    output logic        dbg_cpu_ce,
+    output logic [55:0] dbg_cpu
 );
     // =====================================================================
     // Clock enables
@@ -142,6 +150,18 @@ module xt_machine #(
 
     logic        dma_hlda;          // the 8237 has the bus
     logic  [7:0] din;
+    // EXACT_CPU, at the coming CPU clock edge: an I/O write in its T4
+    // (wr_data_x), the end of an I/O read
+    logic        x_io_wr, x_io_rd;
+    logic  [7:0] wr_data_x;
+    // EXACT_CPU, the system board (xt_dma, pit8253x): the CPU's T1 at the
+    // coming edge, its bus at the end of that clock, READY for the next
+    // clock, the PIT's tick and outputs after it
+    logic        x_t1, x_passive_or_halt, x_lock, x_board_ready, x_pit_tick;
+    logic  [2:0] x_t1_status, x_pit_out_next;
+    logic        x_gate2;
+    logic        x_inta;            // an interrupt acknowledge read ends
+    logic [19:0] x_t1_address;
     logic  [2:0] status;            // S2-S0 (passive between cycles)
     logic        intr;
 
@@ -169,6 +189,17 @@ module xt_machine #(
         // MCL86 in maximum mode, its status decoded like an 8288
         logic [19:0] ad;
         logic  [7:0] dout;
+        assign dbg_cpu_ce = 0;
+        assign dbg_cpu = 0;
+        assign x_io_wr = 0;
+        assign x_io_rd = 0;
+        assign wr_data_x = 0;
+        assign x_t1 = 0;
+        assign x_inta = 0;
+        assign x_t1_status = 0;
+        assign x_t1_address = 0;
+        assign x_passive_or_halt = 0;
+        assign x_lock = 0;
         i8088 cpu (
             .CORE_CLK(clk), .CLK(cpu_clk), .RESET(rst),
             .READY(!dma_hlda), .INTR(intr), .NMI(1'b0),
@@ -237,20 +268,37 @@ module xt_machine #(
         logic  [7:0] c_data;
         logic  [2:0] end_cnt;
 
+        // READY from the system board (xt_dma: DMA and the I/O wait state)
+        wire cpu_ready = x_board_ready;
+        assign x_t1 = c_state == T1;
+        assign x_t1_status = c_status;
+        assign x_t1_address = c_addr;
+        assign x_io_wr = c_state == T4 && c_last == S_IOW;
+        assign x_io_rd = (c_state == 3'd3 || c_state == 3'd5) && cpu_ready && cyc_type == S_IOR;
+        assign x_inta = (c_state == 3'd3 || c_state == 3'd5) && cpu_ready && cyc_type == S_INTA;
+        assign wr_data_x = c_data;
+
         cpu8088 #(.UCODE_DIR(UCODE_DIR)) cpu (
             .clk(clk), .rst(rst), .ce(cpu_ce_pos),
-            .ready(!dma_hlda), .din(din), .intr(intr),
+            .ready(cpu_ready), .din(din), .intr(intr),
             .bus_state(c_state), .bus_status(c_status), .last_bus_status(c_last),
             .io_address(c_addr), .io_data(c_data),
-            .cap_phase(), .cap_ale(), .cap_address(), .cap_bus_status(), .cap_segment_status(),
-            .cap_memory_status(), .cap_io_status(), .cap_data_valid(), .cap_data(),
-            .cap_queue_status(), .cap_queue_byte(), .inst_boundary(), .inst_address(),
+            .cap_phase(dbg_cpu[55:53]), .cap_ale(dbg_cpu[52]), .cap_address(dbg_cpu[51:32]),
+            .cap_bus_status(dbg_cpu[31:29]), .cap_segment_status(dbg_cpu[28:26]),
+            .cap_memory_status(dbg_cpu[25:23]), .cap_io_status(dbg_cpu[22:20]),
+            .cap_data_valid(dbg_cpu[19]), .cap_data(dbg_cpu[18:11]),
+            .cap_queue_status(dbg_cpu[10:9]), .cap_queue_byte(dbg_cpu[8:1]),
+            .inst_boundary(), .inst_address(),
+            .nxt_passive_or_halt(x_passive_or_halt), .nxt_bus_lock(x_lock),
             .ld_en(1'b0), .ld_reg(5'd0), .ld_value(16'd0), .ld_reg_we(1'b0),
             .ld_queue_byte(8'd0), .ld_queue_we(1'b0),
             .dbg_regs(), .dbg_queue_bytes(), .dbg_mc_ptr(), .dbg_mstate(), .dbg_loader_state(),
             .dbg_opcode()
         );
         assign status = c_state == TI && c_status == S_PASV ? S_PASV : c_status;
+        assign dbg_cpu[0] = 0;
+        always_ff @(posedge clk)
+            dbg_cpu_ce <= cpu_ce_pos;
 
         always_ff @(posedge clk) begin
             c_state_d <= c_state;
@@ -302,7 +350,7 @@ module xt_machine #(
     wire [15:0] port = cyc_addr[15:0];
 
     // Memory decode
-    wire sel_ram  = cyc_addr < 20'ha0000;
+    wire sel_ram  = cyc_addr < 20'(RAM_BYTES);
     wire sel_b0   = cyc_addr[19:16] == 4'hb;            // B0000-BFFFF
     logic mda_mem_sel;                                  // Hercules claims it
     wire sel_mda  = sel_b0 && mda_mem_sel;
@@ -338,14 +386,14 @@ module xt_machine #(
     // RAM: one port, shared with the host load port (used while the CPU is
     // held in reset)
     // held in reset) and with DMA (which has the bus while dma_hlda)
-    wire ld_ram = ld_we && !ld_font && ld_addr < 20'ha0000;
+    wire ld_ram = ld_we && !ld_font && ld_addr < 20'(RAM_BYTES);
     logic        dma_mem_we;
     logic [19:0] dma_addr, dma_waddr;
     logic  [7:0] dma_wdata, dma_wbyte;
-    byte_ram #(.BYTES(655360), .READ_LATENCY(2)) ram (
+    byte_ram #(.BYTES(RAM_BYTES), .READ_LATENCY(2)) ram (
         .clk(clk),
         .addr(ld_ram ? ld_addr : dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : cyc_addr),
-        .we(ld_ram || (mem_wr && sel_ram) || (dma_mem_we && dma_waddr < 20'ha0000)),
+        .we(ld_ram || (mem_wr && sel_ram) || (dma_mem_we && dma_waddr < 20'(RAM_BYTES))),
         .wdata(ld_ram ? ld_data : dma_mem_we ? dma_wbyte : wr_data),
         .rdata(ram_q)
     );
@@ -365,7 +413,7 @@ module xt_machine #(
     logic [7:0] pic_q, pit_q, ppi_q, dma_q, cga_io_q, cga_mem_q;
     logic [7:0] irq;
     logic [2:0] timer_out;
-    logic [7:0] port_b_out, port_a_in, port_c_in;
+    logic [7:0] port_b_out, port_a_in, port_c_in, pb;
     logic       port_b_io;
     logic [7:0] kbd_byte;
     logic       kbd_irq;
@@ -378,45 +426,95 @@ module xt_machine #(
     wire io_read_n = !io_rd;
     wire io_write_n = !io_wr;
 
-    KF8259 pic (
-        .clock(clk), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_pic)), .read_enable_n(io_read_n),
-        .write_enable_n(io_write_n), .address(port[0]),
-        .data_bus_in(wr_data), .data_bus_out(pic_q), .data_bus_io(),
-        .cascade_in(3'd0), .cascade_out(), .cascade_io(),
-        .slave_program_n(1'b1), .buffer_enable(), .slave_program_or_enable_buffer(),
-        .interrupt_acknowledge_n(!inta), .interrupt_to_cpu(intr),
-        .interrupt_request(irq)
-    );
+    generate
+    if (!EXACT_CPU) begin : g_pic
+        KF8259 pic (
+            .clock(clk), .reset(rst),
+            .chip_select_n(!(io_cyc && sel_pic)), .read_enable_n(io_read_n),
+            .write_enable_n(io_write_n), .address(port[0]),
+            .data_bus_in(wr_data), .data_bus_out(pic_q), .data_bus_io(),
+            .cascade_in(3'd0), .cascade_out(), .cascade_io(),
+            .slave_program_n(1'b1), .buffer_enable(), .slave_program_or_enable_buffer(),
+            .interrupt_acknowledge_n(!inta), .interrupt_to_cpu(intr),
+            .interrupt_request(irq)
+        );
+    end else begin : g_picx
+        // XTCE-Blue's 8259; IRQ0 is the PIT's output after this clock's tick
+        pic8259x picx (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .wr(x_io_wr && sel_pic), .rd(x_io_rd && sel_pic), .inta(x_inta), .addr(port[0]),
+            .wdata(wr_data_x), .rdata(pic_q), .int_now(intr),
+            .irq({irq[7:1], x_pit_out_next[0]})
+        );
+    end
+    endgenerate
 
-    KF8253 pit (
-        .clock(clk), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_pit)), .read_enable_n(io_read_n),
-        .write_enable_n(io_write_n), .address(port[1:0]),
-        .data_bus_in(wr_data), .data_bus_out(pit_q),
-        .counter_0_clock(timer_clk), .counter_0_gate(1'b1), .counter_0_out(timer_out[0]),
-        .counter_1_clock(timer_clk), .counter_1_gate(1'b1), .counter_1_out(timer_out[1]),
-        .counter_2_clock(timer_clk), .counter_2_gate(port_b_out[0] && !port_b_io),
-        .counter_2_out(timer_out[2])
-    );
+    generate
+    if (!EXACT_CPU) begin : g_pit
+        KF8253 pit (
+            .clock(clk), .reset(rst),
+            .chip_select_n(!(io_cyc && sel_pit)), .read_enable_n(io_read_n),
+            .write_enable_n(io_write_n), .address(port[1:0]),
+            .data_bus_in(wr_data), .data_bus_out(pit_q),
+            .counter_0_clock(timer_clk), .counter_0_gate(1'b1), .counter_0_out(timer_out[0]),
+            .counter_1_clock(timer_clk), .counter_1_gate(1'b1), .counter_1_out(timer_out[1]),
+            .counter_2_clock(timer_clk), .counter_2_gate(port_b_out[0] && !port_b_io),
+            .counter_2_out(timer_out[2])
+        );
+        assign x_pit_tick = 0;
+        assign x_pit_out_next = 0;
+    end else begin : g_pitx
+        // XTCE-Blue's 8253, clocked every fourth CPU clock (the bus's
+        // pit_phase, 2 after reset), accessed in the CPU's clock. Counter 2's
+        // gate is from the PPI (port B bit 0, after this clock's access).
+        logic [1:0] pit_phase;
+        always_ff @(posedge clk) begin
+            if (cpu_ce_pos)
+                pit_phase <= pit_phase == 2'd3 ? 2'd0 : pit_phase + 1'b1;
+            if (rst)
+                pit_phase <= 2'd2;
+        end
+        pit8253x pit (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos), .tick(pit_phase == 2'd3),
+            .wr(x_io_wr && sel_pit), .rd(x_io_rd && sel_pit), .addr(port[1:0]), .wdata(wr_data_x),
+            .rdata(pit_q), .gate({x_gate2, 2'b11}), .out(timer_out), .out_next(x_pit_out_next)
+        );
+        assign x_pit_tick = pit_phase == 2'd3;
+    end
+    endgenerate
 
-    KF8255 ppi (
-        .clock(clk), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_ppi)), .read_enable_n(io_read_n),
-        .write_enable_n(io_write_n), .address(port[1:0]),
-        .data_bus_in(wr_data), .data_bus_out(ppi_q),
-        .port_a_in(port_a_in), .port_a_out(), .port_a_io(),
-        .port_b_in(8'hff), .port_b_out(port_b_out), .port_b_io(port_b_io),
-        .port_c_in(port_c_in), .port_c_out(), .port_c_io()
-    );
+    generate
+    if (!EXACT_CPU) begin : g_ppi
+        KF8255 ppi (
+            .clock(clk), .reset(rst),
+            .chip_select_n(!(io_cyc && sel_ppi)), .read_enable_n(io_read_n),
+            .write_enable_n(io_write_n), .address(port[1:0]),
+            .data_bus_in(wr_data), .data_bus_out(ppi_q),
+            .port_a_in(port_a_in), .port_a_out(), .port_a_io(),
+            .port_b_in(8'hff), .port_b_out(port_b_out), .port_b_io(port_b_io),
+            .port_c_in(port_c_in), .port_c_out(), .port_c_io()
+        );
 
-    wire [7:0] pb = port_b_io ? 8'h00 : port_b_out;
+        assign pb = port_b_io ? 8'h00 : port_b_out;
 
-    // Port A: keyboard data, or the switches with PB7 set. Port C: switch
-    // nibble (PB3 selects high or low), timer 2 output, no parity errors.
-    assign port_a_in = pb[7] ? sw1 : kbd_byte;
-    assign port_c_in = {2'b00, timer_out[2], 1'b0, pb[3] ? sw1[7:4] : sw1[3:0]};
-    assign speaker = timer_out[2] && pb[1];
+        // Port A: keyboard data, or the switches with PB7 set (as on the
+        // 5150). Port C: switch nibble (PB3 selects high or low), timer 2
+        // output, no parity errors.
+        assign port_a_in = pb[7] ? sw1 : kbd_byte;
+        assign port_c_in = {2'b00, timer_out[2], 1'b0, pb[3] ? sw1[7:4] : sw1[3:0]};
+        assign speaker = timer_out[2] && pb[1];
+        assign x_gate2 = 1;
+    end else begin : g_ppix
+        // XTCE-Blue's 8255 and its board logic (xt_ppi, the 5160's wiring)
+        xt_ppi ppix (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .wr(x_io_wr && sel_ppi), .rd(x_io_rd && sel_ppi), .addr(port[1:0]), .wdata(wr_data_x),
+            .rdata(ppi_q), .sw1(sw1), .kbd_data(kbd_byte),
+            .pit_tick(x_pit_tick), .pit_out2(x_pit_out_next[2]),
+            .b_now(), .gate2_now(x_gate2), .port_b(pb), .speaker(speaker)
+        );
+    end
+    endgenerate
 
     // AdLib: OPL2 at 3.58 MHz (osc / 4)
     logic [1:0] opl_div;
@@ -460,69 +558,113 @@ module xt_machine #(
     // bus cycle that starts meanwhile waits (READY low) until it is done.
     // Its memory cycles use the RAM port at {page, address}; the device side
     // of a transfer is the one whose DACK is active.
-    logic [3:0] dma_ack, dma_ack_n;     // the 8237's DACK outputs are active low
-    logic       dma_hrq, refresh_req, timer1_d;
-    logic       fdc_drq;
-    logic [15:0] dma_a16;
-    logic       dma_mr_n, dma_mw_n, dma_ior_n, dma_iow_n, dma_eop_n;
-    logic       dma_mr_n_d, dma_mw_n_d;
-
-    always_ff @(posedge clk) begin
-        if (!dma_hrq)
-            dma_hlda <= 0;
-        else if (cpu_ce_pos && status == S_PASV && !cyc_active && wr_cnt == 0)
-            dma_hlda <= 1;
-        if (rst)
-            dma_hlda <= 0;
-    end
-
-    assign dma_ack = ~dma_ack_n;
-
-    // Page registers: 81h channel 2, 82h channel 3, 83h channel 1
-    always_comb begin
-        dma_addr = {4'd0, dma_a16};
-        if (dma_ack[2]) dma_addr[19:16] = dma_page[1];
-        if (dma_ack[3]) dma_addr[19:16] = dma_page[2];
-        if (dma_ack[1]) dma_addr[19:16] = dma_page[3];
-    end
-
-    // Memory write at the end of the 8237's write command, with the address
-    // and data latched during it (DACK and the address may be gone by then);
-    // memory data for the device latched at the end of its read command
+    logic       fdc_drq, fdc_dma_done, fdc_tc_done;
     logic [7:0] dma_rbyte;
-    always_ff @(posedge clk) begin
-        dma_mr_n_d <= dma_mr_n;
-        dma_mw_n_d <= dma_mw_n;
-        dma_mem_we <= dma_hlda && dma_mw_n && !dma_mw_n_d;
-        if (!dma_mw_n) begin
-            dma_waddr <= dma_addr;
-            dma_wbyte <= dma_wdata;
-        end
-        if (dma_mr_n && !dma_mr_n_d)
-            dma_rbyte <= ram_q;
-    end
-    always_ff @(posedge clk) begin
-        timer1_d <= timer_out[1];
-        if (timer_out[1] && !timer1_d)
-            refresh_req <= 1;
-        else if (dma_ack[0])
-            refresh_req <= 0;
-        if (rst)
-            refresh_req <= 0;
-    end
+    logic [3:0] dma_ack;
 
-    KF8237 dma (
-        .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hlda),
-        .dma_request({1'b0, fdc_drq, 1'b0, refresh_req}), .data_bus_in(wr_data),
-        .data_bus_out(dma_q),
-        .io_read_n_in(io_read_n), .io_read_n_out(dma_ior_n), .io_read_n_io(),
-        .io_write_n_in(io_write_n), .io_write_n_out(dma_iow_n), .io_write_n_io(),
-        .end_of_process_n_in(1'b1), .end_of_process_n_out(dma_eop_n),
-        .address_in(port[3:0]), .address_out(dma_a16), .output_highst_address(),
-        .hold_request(dma_hrq), .dma_acknowledge(dma_ack_n), .address_enable(), .address_strobe(),
-        .memory_read_n(dma_mr_n), .memory_write_n(dma_mw_n)
-    );
+    generate
+    if (!EXACT_CPU) begin : g_dma
+        logic [3:0] dma_ack, dma_ack_n;     // the 8237's DACK outputs are active low
+        logic       dma_hrq, refresh_req, timer1_d;
+        logic [15:0] dma_a16;
+        logic       dma_mr_n, dma_mw_n, dma_ior_n, dma_iow_n, dma_eop_n;
+        logic       dma_mr_n_d, dma_mw_n_d;
+
+        always_ff @(posedge clk) begin
+            if (!dma_hrq)
+                dma_hlda <= 0;
+            else if (cpu_ce_pos && status == S_PASV && !cyc_active && wr_cnt == 0)
+                dma_hlda <= 1;
+            if (rst)
+                dma_hlda <= 0;
+        end
+
+        assign dma_ack = ~dma_ack_n;
+
+        // Page registers: 81h channel 2, 82h channel 3, 83h channel 1
+        always_comb begin
+            dma_addr = {4'd0, dma_a16};
+            if (dma_ack[2]) dma_addr[19:16] = dma_page[1];
+            if (dma_ack[3]) dma_addr[19:16] = dma_page[2];
+            if (dma_ack[1]) dma_addr[19:16] = dma_page[3];
+        end
+
+        // Memory write at the end of the 8237's write command, with the address
+        // and data latched during it (DACK and the address may be gone by then);
+        // memory data for the device latched at the end of its read command
+        always_ff @(posedge clk) begin
+            dma_mr_n_d <= dma_mr_n;
+            dma_mw_n_d <= dma_mw_n;
+            dma_mem_we <= dma_hlda && dma_mw_n && !dma_mw_n_d;
+            if (!dma_mw_n) begin
+                dma_waddr <= dma_addr;
+                dma_wbyte <= dma_wdata;
+            end
+            if (dma_mr_n && !dma_mr_n_d)
+                dma_rbyte <= ram_q;
+        end
+        always_ff @(posedge clk) begin
+            timer1_d <= timer_out[1];
+            if (timer_out[1] && !timer1_d)
+                refresh_req <= 1;
+            else if (dma_ack[0])
+                refresh_req <= 0;
+            if (rst)
+                refresh_req <= 0;
+        end
+
+        KF8237 dma (
+            .clock(clk), .cpu_ce_posedge(cpu_ce_pos), .cpu_ce_negedge(cpu_ce_neg), .reset(rst),
+            .chip_select_n(!(io_cyc && sel_dma)), .ready(1'b1), .hold_acknowledge(dma_hlda),
+            .dma_request({1'b0, fdc_drq, 1'b0, refresh_req}), .data_bus_in(wr_data),
+            .data_bus_out(dma_q),
+            .io_read_n_in(io_read_n), .io_read_n_out(dma_ior_n), .io_read_n_io(),
+            .io_write_n_in(io_write_n), .io_write_n_out(dma_iow_n), .io_write_n_io(),
+            .end_of_process_n_in(1'b1), .end_of_process_n_out(dma_eop_n),
+            .address_in(port[3:0]), .address_out(dma_a16), .output_highst_address(),
+            .hold_request(dma_hrq), .dma_acknowledge(dma_ack_n), .address_enable(), .address_strobe(),
+            .memory_read_n(dma_mr_n), .memory_write_n(dma_mw_n)
+        );
+
+
+        // The floppy's side of a channel 2 transfer: its end, terminal count
+        logic dack2_d, fdc_tc;
+        always_ff @(posedge clk) begin
+            dack2_d <= dma_ack[2];
+            if (!dma_ack[2])
+                fdc_tc <= 0;
+            else if (!dma_eop_n)
+                fdc_tc <= 1;
+        end
+        assign fdc_dma_done = dack2_d && !dma_ack[2];
+        assign fdc_tc_done = fdc_tc && fdc_dma_done;
+        assign dma_wdata = dma_ack[2] ? fdc_dma_out : 8'hff;
+        assign dbg_dma = {fdc_drq, dma_hrq, dma_hlda, dma_mw_n, dma_ack};    // dack active high
+    end else begin : g_dmax
+        // XTCE-Blue's 8237 and board arbitration (xt_dma); dma_hlda means
+        // the DMA has the RAM's address (S1, S2)
+        logic [3:0] page [4];
+        logic       dack0;
+        assign page[0] = 0;             // 87h: not decoded here
+        assign page[1] = dma_page[3];   // 83h
+        assign page[2] = dma_page[1];   // 81h
+        assign page[3] = dma_page[2];   // 82h
+        xt_dma dmax (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
+            .cpu_t1(x_t1), .cpu_status(x_t1_status), .cpu_address(x_t1_address),
+            .cpu_passive_or_halt(x_passive_or_halt), .cpu_lock(x_lock),
+            .wr(x_io_wr && sel_dma), .rd(x_io_rd && sel_dma), .addr(port[3:0]), .wdata(wr_data_x),
+            .rdata(dma_q), .page(page), .ready(x_board_ready),
+            .pit_tick(x_pit_tick), .pit_out1(x_pit_out_next[1]), .fdc_drq(fdc_drq),
+            .aen(), .mem_owner(dma_hlda), .dma_addr(dma_addr), .mem_rdata(ram_q),
+            .mem_we(dma_mem_we), .mem_waddr(dma_waddr), .mem_wdata(dma_wbyte),
+            .fdc_ack(fdc_dma_done), .fdc_rdata(dma_rbyte), .fdc_wdata(fdc_dma_out),
+            .fdc_tc(fdc_tc_done), .dack0(dack0)
+        );
+        assign dma_ack = {2'b00, 1'b0, dack0};
+        assign dbg_dma = {fdc_drq, 2'b00, dma_hlda, 1'b1, dma_ack};
+    end
+    endgenerate
 
     always_ff @(posedge clk) begin
         if (io_wr && sel_page) begin
@@ -628,7 +770,7 @@ module xt_machine #(
     logic  [3:0] fdc_mgmt_addr;
     logic        fdc_mgmt_fddn, fdc_mgmt_wr, fdc_mgmt_rd;
     logic [15:0] fdc_mgmt_wdata, fdc_mgmt_rdata;
-    logic        io_rd_d, io_rd_dd, dack2_d, fdc_tc;
+    logic        io_rd_d, io_rd_dd;
     logic  [7:0] fdc_rq;            // read data, latched after the read pulse
 
     // The controller's read data shows the addressed register every cycle
@@ -639,18 +781,11 @@ module xt_machine #(
         io_rd_dd <= io_rd && sel_fdc && !io_rd_d;
         if (io_rd_dd)
             fdc_rq <= fdc_q;
-        dack2_d <= dma_ack[2];
-        // Terminal count during the transfer, for its acknowledge
-        if (!dma_ack[2])
-            fdc_tc <= 0;
-        else if (!dma_eop_n)
-            fdc_tc <= 1;
     end
-    wire fdc_dma_done = dack2_d && !dma_ack[2];    // end of a channel 2 transfer
 
     floppy fdc (
         .clk(clk), .rst_n(!rst),
-        .dma_req(fdc_drq), .dma_ack(fdc_dma_done), .dma_tc(fdc_tc && fdc_dma_done),
+        .dma_req(fdc_drq), .dma_ack(fdc_dma_done), .dma_tc(fdc_tc_done),
         .dma_readdata(dma_rbyte), .dma_writedata(fdc_dma_out),
         .irq(fdc_irq),
         .io_address(port[2:0]),
@@ -662,8 +797,6 @@ module xt_machine #(
         .wp(2'b00), .clock_rate(28'(int'(14318180.0 * OSC_DIV))),
         .request(fdc_request)
     );
-    assign dma_wdata = dma_ack[2] ? fdc_dma_out : 8'hff;
-    assign dbg_dma = {fdc_drq, dma_hrq, dma_hlda, dma_mw_n, dma_ack};    // dack active high
 
     fdc_bridge fdc_mb (
         .clk(clk), .rst(rst), .media0(fd_media0), .media1(fd_media1),

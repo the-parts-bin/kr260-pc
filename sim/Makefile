@@ -53,7 +53,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite sst-xtce ucode i8088 i8088-xt cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -186,7 +186,9 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
             $(ROOT)/rtl/video/cga/cga_composite.sv $(ROOT)/rtl/video/cga/cga_composite_tables.svh \
             $(ROOT)/rtl/video/mda/mda.sv \
-            $(ROOT)/rtl/chipset/xt/xt_kbd.sv \
+            $(ROOT)/rtl/chipset/xt/xt_kbd.sv $(ROOT)/rtl/chipset/xt/pit8253x.sv \
+            $(ROOT)/rtl/chipset/xt/xt_dma.sv $(ROOT)/rtl/chipset/xt/xt_ppi.sv \
+            $(ROOT)/rtl/chipset/xt/pic8259x.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
             $(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv \
             $(PCXT)/common/floppy.v $(PCXT)/common/simple_fifo.v \
@@ -254,6 +256,33 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) \
 		--top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xt/
+
+# Machine lockstep: the cycle-exact CPU's machine (with XTCE-Blue's RAM size)
+# against XTCE-Blue's XT, compared every CPU clock (tb_xt.cpp, docs/M2.md):
+#   make xt-lockstep [LOCK_MS=3000]
+LOCK_MS ?= 3000
+XTCE_BIOS := out/xtce_glabios.rom
+
+$(XTCE_BIOS): $(XTCEB)/core/bios.h
+	mkdir -p out
+	python3 -I -c 'import re,sys; s=open(sys.argv[1]).read(); i=s.index("U18[]"); \
+		b=s[s.index("{",i)+1:s.index("}",i)]; \
+		open(sys.argv[2],"wb").write(bytes(int(x,0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+",b)))' $< $@
+
+obj/xtl/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
+	mkdir -p obj/xtl
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
+		-GRAM_BYTES=753664 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
+		--top-module tb_xt -Mdir obj/xtl $(filter-out %.svh,$(XT_RTL)) \
+		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp \
+		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
+		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vtb_xt
+
+xt-lockstep: obj/xtl/Vtb_xt $(XTCE_BIOS) $(FONT)
+	mkdir -p out/xtl
+	cd obj/xtl && ./Vtb_xt --rom ../../$(XTCE_BIOS)@fe000 --font $(FONT) --sw1 6d --ms $(LOCK_MS) \
+		--frames ../../out/xtl --every 50
 
 # The same machine with the cycle-exact CPU (EXACT_CPU)
 obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)

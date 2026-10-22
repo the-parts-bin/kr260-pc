@@ -14,6 +14,12 @@
 // milliseconds of machine time, logs POST codes (port 80h) and writes every
 // Nth video frame (as the raster arrives: from vsync, lines from hsync) as a
 // PPM image.
+//
+// Built with XTCE_LOCKSTEP (obj/xtl, the cycle-exact CPU), it also runs
+// XTCE-Blue's XT (its own GLaBIOS, switches 6Dh, 736K) and compares the CPU's
+// bus activity every CPU clock; run it with the same BIOS image and
+// switches and no option ROMs. The first difference is a timing difference
+// of our machine's devices (docs/M2.md).
 
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +32,28 @@
 
 #include "Vtb_xt.h"
 #include "verilated.h"
+
+#ifdef XTCE_LOCKSTEP
+#include <array>
+#include <cassert>
+#include <format>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <utility>
+
+#define private public
+#define protected public
+#include "Bus.h"
+#include "interpreted_808X/Cpu.h"
+#undef private
+#undef protected
+#endif
 
 namespace {
 
@@ -255,9 +283,55 @@ int main(int argc, char **argv)
 	uint8_t post = 0;
 	const uint64_t end = uint64_t(ms / 1000.0 * CLK_HZ);
 
+#ifdef XTCE_LOCKSTEP
+	auto ref = std::make_unique<Cpu<Bus>>();
+	ref->reset();
+	ref->getBus()->reset();
+	ref->setBusCycleCapture(true);
+	uint64_t cpu_clocks = 0;
+	std::deque<std::string> history;
+	static const char *lk_ts[] = { "Ti", "T1", "T2", "T3", "T4", "Tw" };
+	static const char *lk_bs[] = { "INTA", "IOR", "IOW", "HALT", "CODE", "MEMR", "MEMW", "PASV" };
+	auto fmt_cycle = [&](unsigned phase, bool ale, unsigned addr, unsigned bs, unsigned seg, unsigned mem,
+			     unsigned io, bool dv, unsigned data, unsigned qs, unsigned qb) {
+		return std::format("{} {}{:05x} {} seg{} mem{} io{} {}{:02x} q{} {:02x}", lk_ts[phase % 6],
+				   ale ? "A:" : "  ", addr, lk_bs[bs & 7], seg, mem, io, dv ? "D:" : "  ", data,
+				   "-FES"[qs & 3], qb);
+	};
+#endif
+
 	std::vector<int16_t> audio;
 	while (m.cycles < end) {
 		m.tick();
+#ifdef XTCE_LOCKSTEP
+		if (t.dbg_cpu_ce) {
+			ref->run_for(1);
+			const CpuBusCycle b = ref->getBusCycle();
+			const uint64_t c = t.dbg_cpu;
+			const std::string rtl = fmt_cycle(c >> 53 & 7, c >> 52 & 1, c >> 32 & 0xfffff, c >> 29 & 7,
+							  c >> 26 & 7, c >> 23 & 7, c >> 20 & 7, c >> 19 & 1,
+							  c >> 11 & 0xff, c >> 9 & 3, c >> 1 & 0xff);
+			const std::string rf = fmt_cycle(unsigned(b.phase), b.ale, b.address, b.bus_status,
+							 b.segment_status, b.memory_status, b.io_status, b.data_valid,
+							 b.data, unsigned(b.queue_status), b.queue_byte);
+			history.push_back(std::format("clock {:9}  {}", cpu_clocks, rf));
+			if (history.size() > 16)
+				history.pop_front();
+			if (rtl != rf) {
+				printf("first difference at CPU clock %llu (%.3f ms), CS:IP %04x:%04x\n",
+				       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000,
+				       unsigned(ref->registers_[1]), unsigned(ref->getRealIP()));
+				for (const auto &l : history)
+					printf("    ref %s\n", l.c_str());
+				printf("    rtl clock %9llu  %s\n", (unsigned long long)cpu_clocks, rtl.c_str());
+				break;
+			}
+			cpu_clocks++;
+			if (cpu_clocks % 1000000 == 0)
+				printf("%llu CPU clocks in step, CS:IP %04x:%04x\n", (unsigned long long)cpu_clocks,
+				       unsigned(ref->registers_[1]), unsigned(ref->getRealIP()));
+		}
+#endif
 		if (t.aud_valid && !wav.empty()) {
 			audio.push_back(int16_t(t.aud_l));
 			audio.push_back(int16_t(t.aud_r));
