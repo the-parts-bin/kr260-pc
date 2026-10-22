@@ -24,6 +24,17 @@ z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd
 # and its FIFO. Bring-up parts for the XT (docs/PLAN.md, M1).
 pcxt   git   https://github.com/MiSTer-devel/PCXT_MiSTer.git  efce7775a2ed748cf2ee93ef22ceb7d1a05955c4  rtl/8088,rtl/KFPC-XT/HDL,rtl/common
 
+# reenigne (Unlicense; the microcode it contains is Intel's): XTCE, the
+# cycle-exact 8088 emulator that runs the 8086 microcode, and the microcode
+# disassembler - the design reference for the cycle-exact core (M2)
+reenigne git   https://github.com/reenigne/reenigne.git  474aced6e6decd8149972fa517e0e732841f94f8  8088/xtce,8088/8086_microcode
+
+# XTCE-Blue (MIT, dbalsom; the microcode transcriptions it carries are of
+# Intel's ROMs): cycle-exact, microcode-based 8088 and XT devices (from XTCE
+# and MartyPC) - the golden model for the cycle-exact XT (M2), with the die
+# transcriptions of the microcode, translation and group decode ROMs
+xtceblue git   https://github.com/dbalsom/XTCE-Blue.git  0532ded7783fab4fe367a930eaa347410bec8751  microcode,src
+
 # GLaBIOS (GPL-3.0), open PC/XT BIOS: 8088, IBM 5160 build, and its listing
 bios/GLABIOS_0.4.2_8X.ROM file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.ROM c2bc9ec1893c0ea4098433c862b97e546c4877c6a21c5bc23792ea2b6639c7d4
 bios/GLABIOS_0.4.2_8X.lst file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.lst ec5daf0342ddec661ed91c69461d061682830617e8ec49851e0431dd157e2f8b

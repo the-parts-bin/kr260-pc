@@ -381,6 +381,7 @@ means no licence file: read only, do not copy.
 
 | Project | Licence | Use |
 | --- | --- | --- |
+| [dbalsom/XTCE-Blue](https://github.com/dbalsom/XTCE-Blue) | MIT | **Golden model for M2** (docs/M2.md): reenigne's XTCE with fixes, microcode-driven cycle-exact 8088 from the die transcriptions, MartyPC's devices and CGA; runs Area 5150. C++, so it links into the Verilator harness for lockstep |
 | [dbalsom/martypc](https://github.com/dbalsom/martypc) | MIT | **Primary golden model for XT**: cycle-accurate 8088 (99.9997% of the v2 tests), CGA/MDA/HGC/EGA/VGA at character-clock level, measured DMA/PIT behaviour. [Blog](https://martypc.blogspot.com/) |
 | [86Box](https://github.com/86Box/86Box) | GPL-2.0 | Everything from AT to Pentium: chipsets, controllers, cards |
 | [reenigne/reenigne](https://github.com/reenigne/reenigne) | Unlicense | XTCE cycle-exact XT emulator, CGA composite code, test programs |

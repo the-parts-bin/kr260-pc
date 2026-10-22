@@ -15,6 +15,11 @@
 #                    the same with a FreeDOS disk (tools/dosimg)
 #   make xt-freedos-floppy [FD_MS=20000]
 #                    FreeDOS from a 360K floppy (controller and DMA)
+#   make composite   CGA composite decoder against its reference model
+#   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
+#                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
+#                    model, every bus cycle compared
+#   make ucode       the 8088 microcode ROMs for the RTL core (out/ucode)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -42,7 +47,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite sst-xtce ucode cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -66,6 +71,44 @@ obj/cga/Vtb_composite: $(COMPOSITE_RTL) cga/tb_composite.sv
 
 composite: obj/cga/Vtb_composite
 	cd obj/cga && python3 -I ../../cga/check_composite.py Vtb_composite
+
+# XTCE-Blue's cycle-exact 8088 (the M2 golden model) on SingleStepTests in
+# their MOO format, every bus cycle compared:  make sst-xtce [SST_N=100]
+XTCEB    := $(CACHE)/xtceblue/src
+SST_MOO  := $(CACHE)/singlestep/8088_moo
+SST_N    ?= 0
+SST_OPS  ?= 00 01 88 89 8A A4 AA E8 F6.6 F7.7
+
+$(XTCEB)/core/interpreted_808X/Cpu.h:
+	$(ROOT)/scripts/fetch.sh xtceblue
+
+obj/xtce/sst_xtce: xtce/sst_xtce.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
+	mkdir -p obj/xtce
+	$(CXX) -std=c++23 -O2 -w -DMOO_USE_ZLIB -Ixtce/shim -I$(XTCEB)/.. -I$(XTCEB) -I$(XTCEB)/core -I$(XTCEB)/frontend \
+		-I$(XTCEB)/moo -o $@ xtce/sst_xtce.cpp $(XTCEB)/frontend/TestRunner.cpp \
+		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
+		$(XTCEB)/core/generated_808X/microcode_tables.cpp \
+		$(XTCEB)/core/generated_VX0/GeneratedCpu.cpp $(XTCEB)/core/generated_VX0/microcode_tables.cpp -lz
+
+# The 8088 microcode ROMs as XTCE-Blue decodes them, for the RTL core
+# ($readmemh files; Intel's ROM contents, so generated, never committed)
+UCODE    := out/ucode/ucode.mem
+
+obj/xtce/ucode_dump: xtce/ucode_dump.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
+	mkdir -p obj/xtce
+	$(CXX) -std=c++23 -O1 -w -Ixtce/shim -I$(XTCEB)/.. -I$(XTCEB) -I$(XTCEB)/core -o $@ \
+		xtce/ucode_dump.cpp $(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
+		$(XTCEB)/core/generated_808X/microcode_tables.cpp
+
+$(UCODE): obj/xtce/ucode_dump
+	mkdir -p out/ucode
+	obj/xtce/ucode_dump out/ucode
+
+ucode: $(UCODE)
+
+sst-xtce: obj/xtce/sst_xtce
+	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
+	obj/xtce/sst_xtce -n $(SST_N) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
 
 clean:
 	rm -rf obj out

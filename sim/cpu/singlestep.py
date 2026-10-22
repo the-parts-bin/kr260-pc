@@ -5,6 +5,7 @@ Downloads opcode files of a suite at a pinned commit into the cache and
 converts them into the binary format tb_cpu.cpp reads:
 
     singlestep.py fetch 8088 [OPCODE...]        download (all if none given)
+    singlestep.py fetch 8088_moo [OPCODE...]    the same in the MOO format
     singlestep.py convert 8088 OPCODE OUT [-n N]  first N tests of an opcode
 
 OPCODE is the file stem, e.g. "00", "F6.6". The cache is $PC_CACHE or
@@ -32,6 +33,8 @@ from pathlib import Path
 SUITES = {
     # suite: (repository, commit, directory)
     "8088": ("SingleStepTests/8088", "aea84484abc79d09639d855b7b0ab32bc9e4dbeb", "v2"),
+    # The same tests in the binary MOO format (XTCE-Blue's runner reads it)
+    "8088_moo": ("SingleStepTests/8088", "aea84484abc79d09639d855b7b0ab32bc9e4dbeb", "v2_binary"),
 }
 
 REGS = ["ax", "bx", "cx", "dx", "cs", "ss", "ds", "es", "sp", "bp", "si", "di", "ip", "flags"]
@@ -126,9 +129,10 @@ def main(argv):
     if cmd == "list":
         print(" ".join(opcode_list(suite)))
     elif cmd == "fetch":
+        ext = ".MOO.gz" if suite.endswith("_moo") else ".json.gz"
         for op in argv[2:] or opcode_list(suite):
             try:
-                fetch_file(suite, f"{op}.json.gz")
+                fetch_file(suite, f"{op}{ext}")
             except urllib.error.HTTPError as e:
                 print(f"{op}: {e}", file=sys.stderr)
     else:
