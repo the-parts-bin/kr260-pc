@@ -219,6 +219,6 @@ module pc_core (
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
         .post_code(m_post),
-        .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data(), .dbg_dma(), .dbg_cpu_ce(), .dbg_cpu()
+        .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data(), .dbg_dma(), .dbg_cpu_ce(), .dbg_cpu(), .dbg_fdc()
     );
 endmodule

@@ -288,6 +288,12 @@ int main(int argc, char **argv)
 	ref->reset();
 	ref->getBus()->reset();
 	ref->setBusCycleCapture(true);
+	// XTCE-Blue's XT with our floppy controller: its port reads and DMA bytes
+	// are ours from the same CPU clock, its DREQ2 and IRQ6 follow ours
+	uint8_t fdc_port_data = 0xff, fdc_dma_byte = 0xff;
+	bool fdc_drq_ref = false, fdc_irq_ref = false;
+	ref->bus_.ext_fdc_read = [&](uint16_t) { return fdc_port_data; };
+	ref->bus_.ext_fdc_dma_read = [&]() { return fdc_dma_byte; };
 	uint64_t cpu_clocks = 0;
 	std::deque<std::string> history;
 	static const char *lk_ts[] = { "Ti", "T1", "T2", "T3", "T4", "Tw" };
@@ -305,7 +311,20 @@ int main(int argc, char **argv)
 		m.tick();
 #ifdef XTCE_LOCKSTEP
 		if (t.dbg_cpu_ce) {
+			// The floppy: DREQ2 as our board took it in this clock's tick,
+			// the data of this clock; IRQ6 after the clock (as our PIC)
+			fdc_port_data = uint8_t(t.dbg_cpu >> 11);
+			fdc_dma_byte = uint8_t(t.dbg_fdc);
+			const bool drq = t.dbg_fdc >> 9 & 1, irq6 = t.dbg_fdc >> 10 & 1;
+			if (drq != fdc_drq_ref) {
+				ref->bus_.dmac_.setDMARequestLine(2, drq);
+				fdc_drq_ref = drq;
+			}
 			ref->run_for(1);
+			if (irq6 != fdc_irq_ref) {
+				ref->bus_.pic_.setIRQLine(6, irq6);
+				fdc_irq_ref = irq6;
+			}
 			const CpuBusCycle b = ref->getBusCycle();
 			const uint64_t c = t.dbg_cpu;
 			const std::string rtl = fmt_cycle(c >> 53 & 7, c >> 52 & 1, c >> 32 & 0xfffff, c >> 29 & 7,

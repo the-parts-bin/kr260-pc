@@ -109,7 +109,10 @@ module xt_machine #(
     // segment status, memory and I/O strobes, data valid, data, queue
     // status, queue byte}
     output logic        dbg_cpu_ce,
-    output logic [55:0] dbg_cpu
+    output logic [55:0] dbg_cpu,
+    // EXACT_CPU, at the CPU clock edge (with dbg_cpu_ce): {floppy IRQ6, DREQ2
+    // as the board took them, a channel 2 byte written to memory, the byte}
+    output logic [10:0] dbg_fdc
 );
     // =====================================================================
     // Clock enables
@@ -835,6 +838,11 @@ module xt_machine #(
         .wp(2'b00), .clock_rate(28'(int'(14318180.0 * OSC_DIV))),
         .request(fdc_request)
     );
+
+    always_ff @(posedge clk)
+        if (cpu_ce_pos)
+            dbg_fdc[10:9] <= {fdc_irq, fdc_drq};
+    assign dbg_fdc[8:0] = {dma_mem_we, dma_wbyte};
 
     fdc_bridge fdc_mb (
         .clk(clk), .rst(rst), .media0(fd_media0), .media1(fd_media1),

@@ -1,0 +1,88 @@
+Bus: an external floppy controller in place of fdc_
+
+For the KR260 PC's machine lockstep (sim/xt/tb_xt.cpp, docs/M2.md): XTCE-Blue's
+XT runs with the RTL machine's floppy controller, whose port reads, DMA bytes,
+DREQ2 and IRQ6 the harness supplies, so the comparison continues through disk
+access.
+
+diff --git a/src/core/Bus.h b/src/core/Bus.h
+index c65ab0f..08aa7a3 100644
+--- a/src/core/Bus.h
++++ b/src/core/Bus.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <functional>
+ 
+ #include "Log.h"
+ #include <cassert>
+@@ -43,6 +44,13 @@ public:
+     PIT* pit() { return &pit_; }
+     PPI* ppi() { return &ppi_; }
+     FDC* fdc() { return &fdc_; }
++
++    // An external floppy controller in place of fdc_ (the KR260 PC's lockstep
++    // harness): port reads at 3F0-3F7 and the bytes of DMA channel 2 writes
++    // to memory come from these; writes and fdc_'s own ticking are dropped.
++    // DREQ2 and IRQ6 are driven from outside through dmac and pic.
++    std::function<uint8_t(uint16_t)> ext_fdc_read;
++    std::function<uint8_t()> ext_fdc_dma_read;
+     DMAC* dmac() { return &dmac_; }
+ 
+     void enqueueScanCode(const uint8_t scancode) { kb_.enqueueScanCode(scancode); }
+@@ -200,7 +208,9 @@ public:
+             }
+ 
+             // Tick the FDC. The FDC needs to be ticked to simulate operational delays.
+-            fdc_.tick();
++            if (!ext_fdc_read) {
++                fdc_.tick();
++            }
+         }
+ 
+         // // Handle FDC interrupts
+@@ -271,10 +281,12 @@ public:
+ 
+                     if (dmac_.isReading()) {
+                         // xtce::log::trace() << std::format("DMAC Channel 2 READ from address {:05X}\n", addr);
+-                        fdc_.dmaDeviceWrite(peek(addr & 0xFFFFF));
++                        if (!ext_fdc_read) {
++                            fdc_.dmaDeviceWrite(peek(addr & 0xFFFFF));
++                        }
+                     }
+                     else if (dmac_.isWriting()) {
+-                        const auto b = fdc_.dmaDeviceRead();
++                        const auto b = ext_fdc_dma_read ? ext_fdc_dma_read() : fdc_.dmaDeviceRead();
+                         // xtce::log::trace() << std::format("DMAC Channel 2 WRITE to address {:02X}->{:05X}\n", b, addr);
+                         // DMA uses the same memory map as CPU writes, including CGA VRAM.
+                         writeMemoryByte(addr & 0xFFFFF, b);
+@@ -285,7 +297,9 @@ public:
+                         xtce::log::debug() << std::format(
+                             "DMAC Channel 2 terminal count reached at address [{:05X}], page [{:02X}], notifying FDC\n",
+                             addr, dma_pages_[2]);
+-                        fdc_.dmaDeviceEOP();
++                        if (!ext_fdc_read) {
++                            fdc_.dmaDeviceEOP();
++                        }
+                     }
+                 }
+                 else {
+@@ -413,7 +427,9 @@ public:
+                     cga_.writeIO(address_ & 0x0F, data);
+                     break;
+                 case 0x3E0:
+-                    fdc_.writeIO(address_ & 7, data);
++                    if (!ext_fdc_read) {
++                        fdc_.writeIO(address_ & 7, data);
++                    }
+                     break;
+ 
+                 default:
+@@ -479,7 +495,7 @@ public:
+                 case 0x3C0:
+                     return cga_.readIO(address_ & 0x0F);
+                 case 0x3E0:
+-                    return fdc_.readIO(address_ & 7);
++                    return ext_fdc_read ? ext_fdc_read(address_ & 7) : fdc_.readIO(address_ & 7);
+                 default:
+                     // xtce::log::trace() << "Unhandled IO read from port " << std::hex << _address << std::dec << "\n";
+                     return 0xFF;
