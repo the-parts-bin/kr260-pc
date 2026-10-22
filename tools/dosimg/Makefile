@@ -2,6 +2,8 @@
 #   make freedos     out/freedos.img: 32 MiB, FreeDOS (8086 kernel, FreeCOM)
 #   make freedos-floppy
 #                    out/freedos360.img: the same on a 360K floppy
+#   make mph         out/8088mph.img: 360K FreeDOS floppy that starts 8088 MPH
+#                    (the kernel runs it as its shell: no COMMAND.COM needed)
 #   make xtdev       out/xtdev.img: 32 MiB XT development disk: FreeDOS,
 #                    Turbo C++ 1.01, Turbo C 2.01, test programs (see
 #                    stage-xtdev.sh)
@@ -11,7 +13,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev clean
+.PHONY: freedos freedos-floppy xtdev mph clean
 
 freedos: $(OUT)/freedos.img
 
@@ -56,6 +58,15 @@ $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(O
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
 		DOS TC TC2 TEST)
+
+mph: $(OUT)/8088mph.img
+
+$(OUT)/8088mph.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS $(CACHE)/sources/8088MPH.ZIP
+	rm -rf $(OUT)/mph && mkdir -p $(OUT)/mph
+	unzip -qjo $(CACHE)/sources/8088MPH.ZIP '8088MPH/8088MPH.*' -x '*.NFO' -d $(OUT)/mph
+	printf 'SHELL=\\8088MPH.EXE\r\n' > $(OUT)/mph/CONFIG.SYS
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/mph/CONFIG.SYS $(OUT)/mph/8088MPH.*
 
 clean:
 	rm -rf $(OUT)

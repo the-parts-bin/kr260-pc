@@ -282,7 +282,7 @@ obj/xtl/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCOD
 xt-lockstep: obj/xtl/Vtb_xt $(XTCE_BIOS) $(FONT)
 	mkdir -p out/xtl
 	cd obj/xtl && ./Vtb_xt --rom ../../$(XTCE_BIOS)@fe000 --font $(FONT) --sw1 6d --ms $(LOCK_MS) \
-		--frames ../../out/xtl --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0)))
+		--frames ../../out/xtl --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0))) $(LOCK_FLAGS)
 
 # The same machine with the cycle-exact CPU (EXACT_CPU)
 obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
