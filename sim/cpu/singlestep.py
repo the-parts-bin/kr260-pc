@@ -65,6 +65,8 @@ def fetch_file(suite, name):
 
 
 def metadata(suite):
+    # The MOO directory has no metadata of its own; the tests are the same
+    suite = suite.removesuffix("_moo")
     with open(fetch_file(suite, "metadata.json")) as f:
         return json.load(f)
 

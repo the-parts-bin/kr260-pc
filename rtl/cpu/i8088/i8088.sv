@@ -251,7 +251,8 @@ module i8088 #(
         return i[2] ? w[15:8] : w[7:0];
     endfunction
 
-    function automatic st_t set_rb(st_t c, logic [2:0] i, logic [7:0] v);
+    function automatic st_t set_rb(st_t c_in, logic [2:0] i, logic [7:0] v);
+        st_t c = c_in;
         if (i[2])
             c.r[R_AX + i[1:0]][15:8] = v;
         else
@@ -276,7 +277,8 @@ module i8088 #(
     endfunction
 
     // queueRead(): pops the queue; the byte is returned in c.ret
-    function automatic st_t queue_read(st_t c, logic [1:0] qs);
+    function automatic st_t queue_read(st_t c_in, logic [1:0] qs);
+        st_t c = c_in;
         logic [7:0] v;
         v = c.qd[c.qhead];
         c.qhead = c.qhead + 1'b1;
@@ -289,7 +291,8 @@ module i8088 #(
     endfunction
 
     // push_word(): a full queue drops the byte
-    function automatic st_t queue_push(st_t c, logic [7:0] v);
+    function automatic st_t queue_push(st_t c_in, logic [7:0] v);
+        st_t c = c_in;
         if (c.qcount < 4) begin
             c.qd[c.qhead + c.qcount[1:0]] = v;
             c.qcount = c.qcount + 1'b1;
@@ -298,14 +301,16 @@ module i8088 #(
     endfunction
 
     // setAluCF()
-    function automatic st_t set_alu_cf(st_t c, logic v);
+    function automatic st_t set_alu_cf(st_t c_in, logic v);
+        st_t c = c_in;
         if (c.carry_latch && (c.group & G_INC_DEC) == 0)
             c.carry = v;
         return c;
     endfunction
 
     // readFlags()
-    function automatic st_t read_flags(st_t c);
+    function automatic st_t read_flags(st_t c_in);
+        st_t c = c_in;
         c.carry = cf(c);
         c.overflow = of(c);
         c.parity = pf(c) ? 8'h04 : 8'h00;
@@ -316,7 +321,8 @@ module i8088 #(
     endfunction
 
     // doPZS()
-    function automatic st_t do_pzs(st_t c, logic [15:0] v);
+    function automatic st_t do_pzs(st_t c_in, logic [15:0] v);
+        st_t c = c_in;
         c.parity = ^v[7:0] ? 8'h00 : 8'h04;
         c.zero = (v & word_mask(c)) == 0;
         c.super_zero = v == 0;
@@ -325,7 +331,8 @@ module i8088 #(
     endfunction
 
     // doFlags()
-    function automatic st_t do_flags(st_t c, logic [31:0] result, logic o, logic a);
+    function automatic st_t do_flags(st_t c_in, logic [31:0] result, logic o, logic a);
+        st_t c = c_in;
         c = do_pzs(c, result[15:0]);
         c.overflow = o;
         c.auxiliary = a;
@@ -333,7 +340,8 @@ module i8088 #(
     endfunction
 
     // updateFlags()
-    function automatic st_t update_flags(st_t c);
+    function automatic st_t update_flags(st_t c_in);
+        st_t c = c_in;
         c.r[R_FLAGS] = (c.r[R_FLAGS] & 16'hf702) | (c.overflow ? 16'h0800 : 0) | (c.sign ? 16'h0080 : 0) |
             (c.zero ? 16'h0040 : 0) | (c.auxiliary ? 16'h0010 : 0) | 16'(c.parity) | (c.carry ? 16'h0001 : 0);
         return c;
@@ -342,7 +350,8 @@ module i8088 #(
     // ---------------------------------------------------------------------
     // ALU (doALU() and its helpers); the result in c.ret
 
-    function automatic st_t alu_add(st_t c, logic [31:0] a, logic [31:0] b, logic ci);
+    function automatic st_t alu_add(st_t c_in, logic [31:0] a, logic [31:0] b, logic ci);
+        st_t c = c_in;
         logic [31:0] r;
         r = a + b + 32'(ci);
         c = do_flags(c, r, top_bit(c, (r ^ a) & (r ^ b)), ((a ^ b ^ r) & 32'h10) != 0);
@@ -351,7 +360,8 @@ module i8088 #(
         return c;
     endfunction
 
-    function automatic st_t alu_sub(st_t c, logic [31:0] a, logic [31:0] b, logic ci);
+    function automatic st_t alu_sub(st_t c_in, logic [31:0] a, logic [31:0] b, logic ci);
+        st_t c = c_in;
         logic [31:0] r;
         r = a - (b + 32'(ci));
         c = do_flags(c, r, top_bit(c, (a ^ b) & (r ^ a)), ((a ^ b ^ r) & 32'h10) != 0);
@@ -360,7 +370,8 @@ module i8088 #(
         return c;
     endfunction
 
-    function automatic st_t alu_bitwise(st_t c, logic [15:0] d);
+    function automatic st_t alu_bitwise(st_t c_in, logic [15:0] d);
+        st_t c = c_in;
         c = do_flags(c, 32'(d), 0, 0);
         c.carry = 0;
         c.ret = 32'(d);
@@ -368,7 +379,8 @@ module i8088 #(
     endfunction
 
     // doRotate(v, a, carry): v and a are uint16_t parameters
-    function automatic st_t alu_rotate(st_t c, logic [31:0] v32, logic [31:0] a32, logic carry);
+    function automatic st_t alu_rotate(st_t c_in, logic [31:0] v32, logic [31:0] a32, logic carry);
+        st_t c = c_in;
         logic [15:0] v, a;
         v = v32[15:0];
         a = a32[15:0];
@@ -379,13 +391,15 @@ module i8088 #(
     endfunction
 
     // doShift()
-    function automatic st_t alu_shift(st_t c, logic [31:0] v32, logic [31:0] a32, logic carry, logic aux);
+    function automatic st_t alu_shift(st_t c_in, logic [31:0] v32, logic [31:0] a32, logic carry, logic aux);
+        st_t c = c_in;
         c.auxiliary = aux;
         c = do_pzs(c, v32[15:0]);
         return alu_rotate(c, v32, a32, carry);
     endfunction
 
-    function automatic st_t do_alu(st_t c);
+    function automatic st_t do_alu(st_t c_in);
+        st_t c = c_in;
         logic [31:0] a, v, b;
         logic [7:0] al;
         logic low_gt9;
@@ -509,7 +523,8 @@ module i8088 #(
     endfunction
 
     // setMemOrReg()
-    function automatic st_t set_mem_or_reg(st_t c, logic mem, logic [15:0] v);
+    function automatic st_t set_mem_or_reg(st_t c_in, logic mem, logic [15:0] v);
+        st_t c = c_in;
         if (mem) begin
             if (c.use_memory)
                 c.r[R_OPR] = v;
@@ -529,7 +544,8 @@ module i8088 #(
     endfunction
 
     // readSource(): the value in c.ret
-    function automatic st_t read_source(st_t c);
+    function automatic st_t read_source(st_t c_in);
+        st_t c = c_in;
         c.ret = 0;
         case (c.source)
         5'd7: begin                                         // Q
@@ -572,7 +588,8 @@ module i8088 #(
     endfunction
 
     // writeDestination()
-    function automatic st_t write_destination(st_t c, logic [31:0] v);
+    function automatic st_t write_destination(st_t c_in, logic [31:0] v);
+        st_t c = c_in;
         case (c.destination)
         5'd8, 5'd9, 5'd10, 5'd11:
             c = set_rb(c, {1'b0, c.destination[1:0]}, v[7:0]);
@@ -619,7 +636,8 @@ module i8088 #(
     // Microcode actions
 
     // condition(): result in c.ret[0]
-    function automatic st_t condition(st_t c, logic [3:0] n);
+    function automatic st_t condition(st_t c_in, logic [3:0] n);
+        st_t c = c_in;
         logic j;
         case (n)
         4'h0: j = (c.group & G_F1ZZ_FROM_PREFIX) != 0 ? zf(c) == (c.f1 && c.repne)
@@ -662,7 +680,8 @@ module i8088 #(
     endfunction
 
     // busAccessDone()
-    function automatic st_t bus_access_done(st_t c, logic [7:0] high);
+    function automatic st_t bus_access_done(st_t c_in, logic [7:0] high);
+        st_t c = c_in;
         c.r[R_OPR] = c.r[R_OPR] | {high, 8'h00};
         if (c.operands[4]) begin
             c.rni = 1;
@@ -679,7 +698,8 @@ module i8088 #(
     endfunction
 
     // doSecondMisc()
-    function automatic st_t do_second_misc(st_t c);
+    function automatic st_t do_second_misc(st_t c_in);
+        st_t c = c_in;
         case (c.operands[2:0])
         3'd0: if (!c.skip_rni) begin                                    // RNI
             c.rni = 1;
@@ -718,7 +738,8 @@ module i8088 #(
     endfunction
 
     // startIO()
-    function automatic st_t start_io(st_t c);
+    function automatic st_t start_io(st_t c_in);
+        st_t c = c_in;
         c.mstate = M_IO_DELAY1;
         if (c.bus_state == T_3 || c.bus_state == T_WAIT || can_start_prefetch(c))
             c.mstate = M_IO_DELAY2;
@@ -734,7 +755,8 @@ module i8088 #(
     endfunction
 
     // doSecondHalf()
-    function automatic st_t do_second_half(st_t c);
+    function automatic st_t do_second_half(st_t c_in);
+        st_t c = c_in;
         case (c.typ)
         3'd0: begin                                                     // short jump
             c = condition(c, c.operands[7:4]);
@@ -802,7 +824,8 @@ module i8088 #(
     endfunction
 
     // busStart()
-    function automatic st_t bus_start(st_t c);
+    function automatic st_t bus_start(st_t c_in);
+        st_t c = c_in;
         logic memory;
         memory = (c.group & G_MEMORY) != 0;
         case (c.operands[6:5])
@@ -815,7 +838,8 @@ module i8088 #(
     endfunction
 
     // executeMicrocode()
-    function automatic st_t execute_microcode(st_t c);
+    function automatic st_t execute_microcode(st_t c_in);
+        st_t c = c_in;
         logic [31:0] w;
         logic [1:0] seg;
         logic [3:0] base_segment;
@@ -925,7 +949,8 @@ module i8088 #(
     // Instruction loader
 
     // setNextMicrocode()
-    function automatic st_t set_next_microcode(st_t c, logic [1:0] next_state, logic [15:0] next_mc);
+    function automatic st_t set_next_microcode(st_t c_in, logic [1:0] next_state, logic [15:0] next_mc);
+        st_t c = c_in;
         c.next_mc_ptr = next_mc;
         c.loader_state = next_state | 2'd1;
         c.next_group = rom_groups[next_mc[12:4]];
@@ -933,7 +958,8 @@ module i8088 #(
     endfunction
 
     // readOpcode()
-    function automatic st_t read_opcode(st_t c, logic [1:0] next_state);
+    function automatic st_t read_opcode(st_t c_in, logic [1:0] next_state);
+        st_t c = c_in;
         if (!c.read_prefix) begin
             if (interrupt_pending(c))
                 return set_next_microcode(c, next_state, 16'h1002);
@@ -956,7 +982,8 @@ module i8088 #(
     endfunction
 
     // startInstruction()
-    function automatic st_t start_instruction(st_t c);
+    function automatic st_t start_instruction(st_t c_in);
+        st_t c = c_in;
         if ((c.group & G_NON_PREFIX) != 0) begin
             c.seg_override_on = 0;
             c.f1 = 0;
@@ -970,7 +997,8 @@ module i8088 #(
     endfunction
 
     // lookupEACalculationAddress()
-    function automatic st_t lookup_ea(st_t c);
+    function automatic st_t lookup_ea(st_t c_in);
+        st_t c = c_in;
         logic [15:0] t;
         t = rom_translation[8'(8'd2 + {2'b00, c.mod_rm[2:0], 3'b000} + (c.mod_rm & 8'hc0))];
         c.segment = t[0] ? 4'd2 : 4'd3;
@@ -980,7 +1008,8 @@ module i8088 #(
     endfunction
 
     // startMicrocodeInstruction()
-    function automatic st_t start_microcode_instruction(st_t c);
+    function automatic st_t start_microcode_instruction(st_t c_in);
+        st_t c = c_in;
         c.loader_state = 2;
         c.read_prefix = 0;
         c = start_instruction(c);
@@ -1015,7 +1044,8 @@ module i8088 #(
     endfunction
 
     // startNonMicrocodeInstruction()
-    function automatic st_t start_non_microcode_instruction(st_t c);
+    function automatic st_t start_non_microcode_instruction(st_t c_in);
+        st_t c = c_in;
         c.loader_state = 0;
         c = start_instruction(c);
         c.read_prefix = 0;
@@ -1063,7 +1093,8 @@ module i8088 #(
     // ---------------------------------------------------------------------
     // One CPU clock: simulateCycle()
 
-    function automatic st_t simulate_cycle(st_t c, logic rdy, logic [7:0] data_in, logic int_line);
+    function automatic st_t simulate_cycle(st_t c_in, logic rdy, logic [7:0] data_in, logic int_line);
+        st_t c = c_in;
         logic [2:0] next_state;
         logic write, prefetch_completing, data_phase;
         logic [2:0] transfer, strobes;
