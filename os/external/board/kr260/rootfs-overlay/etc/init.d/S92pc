@@ -26,9 +26,12 @@ PC_ROMS="$R/glabios-xt.rom@fe000 $R/ide_xt.rom@c8000"
 PC_FONT=$R/cga8x8.bin
 PC_MDAFONT=$R/mda8x14.bin
 PC_FLOPPIES=2
+# CGA picture: rgb (IBM 5153 monitor) or composite (colour TV); also in the
+# menu (Menu key)
+PC_MONITOR=rgb
 
 # Disk images (empty: none). Floppies can also be changed from the menu
-# (F12).
+# (Menu key).
 PC_FD0=
 PC_FD1=
 PC_HD0=/data/pc/images/freedos.img
@@ -48,7 +51,7 @@ start() {
 	. "$CONF"
 	[ "$PC_ENABLE" = yes ] || return 0
 
-	set -- --grab --floppies "${PC_FLOPPIES:-1}"
+	set -- --grab --floppies "${PC_FLOPPIES:-1}" --monitor "${PC_MONITOR:-rgb}"
 	for r in $PC_ROMS; do
 		set -- "$@" --rom "$r"
 	done

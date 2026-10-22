@@ -20,6 +20,7 @@ public:
 	bool connected() const { return fd_ >= 0; }
 	bool menu() const { return menu_; }
 	int floppies() const { return floppies_; }
+	bool composite() const { return composite_; }
 	const std::string &image(int drive) const { return image_[drive]; }   // empty: none
 	bool read_only(int drive) const { return read_only_[drive]; }
 	const std::string &last_error() const { return error_; }
@@ -28,6 +29,7 @@ public:
 	void insert(int drive, const std::string &path);
 	void eject(int drive);
 	void reset();
+	void set_composite(bool on);
 	void set_menu(bool on);
 
 private:
@@ -42,6 +44,7 @@ private:
 	std::string in_;
 	bool menu_ = false;
 	int floppies_ = 0;
+	bool composite_ = false;
 	std::string image_[DRIVES];
 	bool read_only_[DRIVES] = {};
 	std::string error_;

@@ -11,6 +11,7 @@ module tb_xt (
     input  wire  [19:0] ld_addr,
     input  wire   [7:0] ld_data,
     input  wire   [7:0] sw1,
+    input  wire         composite,
     input  wire         kbd_valid,
     input  wire   [7:0] kbd_data,
     output wire         kbd_ready,

@@ -202,7 +202,7 @@ module pc_core (
     xt_machine #(.OSC_DIV(4)) machine (
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr(m_ld_addr), .ld_data(m_ld_data),
-        .sw1(m_cfg0[7:0]),
+        .sw1(m_cfg0[7:0]), .composite(m_cfg0[8]),
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),

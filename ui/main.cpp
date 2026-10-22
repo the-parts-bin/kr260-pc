@@ -6,9 +6,11 @@
 // shows the PL's live video underneath (kernel "live video underlay").
 //
 // While pc-run runs an emulated PC (its control socket is up), the UI stays
-// out of sight and the PC has the keyboard and mouse; F12 brings up the PC's
-// menu (floppy images, reset), and F12 or Esc gives the input back to the
-// PC. Without pc-run, the UI shows its own windows: the "Video" window
+// out of sight and the PC has the keyboard and mouse; the Menu key (next to
+// the right Windows key; it only came with the Windows 95 keyboards, so DOS
+// era software never needs it) brings up the PC's menu (floppy images,
+// monitor, reset), and Menu or Esc gives the input back to the PC. Without
+// pc-run, the UI shows its own windows: the "Video" window
 // controls the PL pattern generator through R5 core 1 (RPMsg "vid"
 // commands, see r5/core1/main.c).
 //
@@ -212,11 +214,19 @@ struct PcMenu {
 			ImGui::SameLine(label_w);
 			ImGui::TextUnformatted(base_name(link.image(d)).c_str());
 		}
+		ImGui::Text("Monitor");
+		ImGui::SameLine(label_w);
+		int monitor = link.composite() ? 1 : 0;
+		bool changed = ImGui::RadioButton("RGB", &monitor, 0);
+		ImGui::SameLine();
+		changed |= ImGui::RadioButton("Composite (TV)", &monitor, 1);
+		if (changed)
+			link.set_composite(monitor == 1);
 		if (!link.last_error().empty())
 			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", link.last_error().c_str());
 
 		ImGui::Separator();
-		if (ImGui::Button("Back to the PC (F12)"))
+		if (ImGui::Button("Back to the PC (Menu key)"))
 			link.set_menu(false);
 		ImGui::SameLine();
 		if (ImGui::Button("Reset..."))
@@ -312,7 +322,7 @@ int main(int, char **)
 			bool in_popup = ImGui::GetCurrentContext() &&
 					ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 			if (key && pc_mode && pc.link.menu() &&
-			    (ev.key.keysym.sym == SDLK_F12 ||
+			    (ev.key.keysym.sym == SDLK_APPLICATION ||
 			     (ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)))
 				pc.link.set_menu(false);
 			else if (key && !pc_mode && ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)

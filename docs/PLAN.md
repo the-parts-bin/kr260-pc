@@ -522,9 +522,9 @@ simulation (`make -C sim xt-freedos-floppy`), not yet on the board. Audio on
 the board still needs checking with the PL audio clock.
 Autostart and OSD: `/etc/init.d/S92pc` starts pc-run at boot with the
 machine in `/data/pc/pc.conf` (written with defaults on first start, images
-in `/data/pc/images`); F12 hands keyboard and mouse to kr260-ui's PC menu
+in `/data/pc/images`); the Menu key hands keyboard and mouse to kr260-ui's PC menu
 (floppy images, reset) over pc-run's control socket `/run/pc-run.sock`.
-On the board (2026-10-22): autostart, the F12 menu, floppy boot (A: first,
+On the board (2026-10-22): autostart, the on-screen menu, floppy boot (A: first,
 then C:), the PC speaker, Turbo C++ 1.01 on the XT development disk
 (`make -C tools/dosimg xtdev`). 8088 MPH runs through with good music and
 recognisable effects; its composite colour modes are missing (the CGA has

@@ -47,6 +47,8 @@ add_files -norecurse [concat [list \
     $top/rtl/audio/pcm_sampler.sv \
     $top/rtl/video/cga/crtc6845.sv \
     $top/rtl/video/cga/cga.sv \
+    $top/rtl/video/cga/cga_composite.sv \
+    $top/rtl/video/cga/cga_composite_tables.svh \
     $top/rtl/video/mda/mda.sv \
     $top/rtl/chipset/xt/xt_kbd.sv \
     $top/rtl/storage/ata_disk.sv \
@@ -64,7 +66,7 @@ add_files -norecurse [concat [list \
     $pcxt/8088/mcl86_ucode.mem \
 ] [glob $cache/jtopl/hdl/*.v] [lsearch -all -inline -not [glob $kf/KF8259/HDL/*.sv $kf/KF8253/HDL/*.sv \
     $kf/KF8255/HDL/*.sv $kf/KF8237/HDL/*.sv] *_inst.sv] [glob $kf/KF*/HDL/*.svh]]
-set_property include_dirs [list $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+set_property include_dirs [list $top/rtl/video/cga $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
 set_property file_type SystemVerilog [get_files [list $pcxt/common/floppy.v \

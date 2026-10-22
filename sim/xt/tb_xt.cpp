@@ -3,7 +3,7 @@
 //   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
 //                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N]
 //                 [--iotrace N] [--warm] [--hd IMG] [--fd0 IMG] [--fd1 IMG]
-//                 [--sw1 HEX] [--wav FILE]
+//                 [--sw1 HEX] [--wav FILE] [--composite]
 //
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
 // the memory test. --hd serves IMG (raw) as the XT-IDE disk and --fd0/--fd1
@@ -103,6 +103,7 @@ int main(int argc, char **argv)
 	bool warm = false;
 	std::string hd, wav, fd[2];
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
+	bool composite = false;     // CGA picture as on a TV
 
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
@@ -130,6 +131,8 @@ int main(int argc, char **argv)
 			wav = argv[++i];
 		} else if (a == "--sw1" && more) {
 			sw1 = strtol(argv[++i], nullptr, 16);
+		} else if (a == "--composite") {
+			composite = true;
 		} else if ((a == "--fd0" || a == "--fd1") && more) {
 			fd[a[4] - '0'] = argv[++i];
 		} else if (a == "--hd" && more) {
@@ -194,6 +197,7 @@ int main(int argc, char **argv)
 	uint32_t mb_lba = 0, mb_dev = 0;
 	bool mb_err = false;
 	t.sw1 = sw1;
+	t.composite = composite;
 	t.rst = 1;
 	for (int i = 0; i < 16; i++)
 		m.tick();

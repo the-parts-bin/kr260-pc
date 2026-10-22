@@ -6,27 +6,30 @@
 //   pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]
 //          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
-//          [--control SOCKET]
+//          [--monitor rgb|composite] [--control SOCKET]
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
 // --floppies sets the number of drives the machine has (default: as many as
 // images are given, at least 1), so images can be inserted later. Without
 // --rom the machine is not touched (only disks and input are served). On
 // exit the machine is held in reset and the display returns to the test
-// card.
+// card. --monitor picks the CGA picture: an RGBI monitor or a colour TV on
+// the composite output.
 //
 // Control socket (default /run/pc-run.sock), one command per line:
 //   state                      send all state lines again
 //   insert fd0|fd1 IMG [ro]    insert a floppy image (replacing any)
 //   eject fd0|fd1
 //   reset                      cold reset of the machine
+//   monitor rgb|composite      the CGA picture (can change any time)
 //   menu 0|1                   give the input back to the machine, or take
 //                              it away from it (for the on-screen menu)
 // Each command is answered with "ok" or "error MESSAGE". State lines, sent
 // on connecting and whenever something changes:
 //   floppies N                 number of floppy drives
+//   monitor rgb|composite
 //   drive fd0|fd1|hd0|hd1 empty | drive DEV ro|rw IMG
-//   menu 0|1                   1: the menu has the input (F12 asks for it
+//   menu 0|1                   1: the menu has the input (the Menu key asks for it
 //                              while a client is connected)
 
 #include <dirent.h>
@@ -114,7 +117,7 @@ void usage()
 		"usage: pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]\n"
 		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
-		"              [--control SOCKET]\n");
+		"              [--monitor rgb|composite] [--control SOCKET]\n");
 }
 
 bool read_file(const std::string &path, std::vector<uint8_t> &data)
@@ -201,6 +204,7 @@ int main(int argc, char **argv)
 	std::string font, mdafont, control_path = "/run/pc-run.sock";
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
+	bool composite = false;
 	Scancodes kbd = Scancodes::XT83;
 	MouseProtocol mouse = MouseProtocol::Microsoft;
 
@@ -240,6 +244,13 @@ int main(int argc, char **argv)
 			std::string m = argv[++i];
 			use_mouse = m != "none";
 			mouse = m == "ps2" ? MouseProtocol::PS2 : MouseProtocol::Microsoft;
+		} else if (a == "--monitor" && has_arg) {
+			std::string m = argv[++i];
+			if (m != "rgb" && m != "composite") {
+				usage();
+				return 2;
+			}
+			composite = m == "composite";
 		} else if (a == "--control" && has_arg) {
 			control_path = argv[++i];
 		} else {
@@ -300,7 +311,7 @@ int main(int argc, char **argv)
 		// XT switches: diskette drives present, number of drives - 1
 		if (floppies)
 			sw1 |= 0x01 | (floppies - 1) << 6;
-		shell.write(reg::MACH_CFG0, sw1);
+		shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
@@ -389,6 +400,13 @@ int main(int argc, char **argv)
 			usleep(1000);
 			shell.write(reg::MACH_CTRL, 1);
 			printf("machine reset\n");
+		} else if (w[0] == "monitor" && w.size() == 2 && (w[1] == "rgb" || w[1] == "composite")) {
+			if (roms.empty())
+				return "error no machine";
+			composite = w[1] == "composite";
+			shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
+			printf("monitor %s\n", w[1].c_str());
+			control.broadcast("monitor " + w[1]);
 		} else if (w[0] == "menu" && w.size() == 2 && (w[1] == "0" || w[1] == "1")) {
 			set_menu(w[1] == "1");
 		} else if (w[0] != "state" || w.size() != 1) {
@@ -399,6 +417,7 @@ int main(int argc, char **argv)
 
 	auto send_state = [&](int client) {
 		control.send(client, "floppies " + std::to_string(floppies));
+		control.send(client, composite ? "monitor composite" : "monitor rgb");
 		for (unsigned d = 0; d < DiskService::DEVICES; d++)
 			control.send(client, drive_state(disks, d));
 		control.send(client, menu ? "menu 1" : "menu 0");
@@ -451,7 +470,7 @@ int main(int argc, char **argv)
 					if (ev.code == BTN_RIGHT) ms.right = ev.value;
 					if (ev.code == BTN_MIDDLE) ms.middle = ev.value;
 					mouse_moved = true;
-				} else if (ev.type == EV_KEY && ev.code == KEY_F12 && control.has_clients()) {
+				} else if (ev.type == EV_KEY && ev.code == KEY_COMPOSE && control.has_clients()) {
 					if (ev.value == 1)
 						set_menu(true);
 				} else if (ev.type == EV_KEY) {

@@ -1,5 +1,7 @@
 // IBM Color Graphics Adapter: 16 KiB video RAM, MC6845 CRTC, text modes
-// (40/80 columns, 8x8 font), 320x200x4 and 640x200x2 graphics, RGBI out.
+// (40/80 columns, 8x8 font), 320x200x4 and 640x200x2 graphics. The picture
+// is that of an RGBI monitor (IBM 5153) or, with `composite`, of a colour
+// TV on the composite output (cga_composite).
 //
 // Timing follows the card: everything runs from the 14.31818 MHz dot clock
 // enable `dce`. The character clock is dce/8 in 80-column text, else
@@ -11,14 +13,14 @@
 // select, 3DA status, 3DB/3DC light pen latch clear/set.
 //
 // Not modelled yet (later, for cycle exactness, see docs/PLAN.md M2): CPU
-// wait states and snow, the exact blanking and sync widths of the card,
-// composite output.
+// wait states and snow, the exact blanking and sync widths of the card.
 `default_nettype none
 
 module cga (
     input  wire         clk,
     input  wire         rst,
     input  wire         dce,            // 14.31818 MHz dot clock enable
+    input  wire         composite,      // monitor: composite (TV), else RGBI
 
     // I/O ports 3D0-3DF (a = port[3:0])
     input  wire         io_wr,
@@ -227,20 +229,48 @@ module cga (
         return {c[2] ? 8'haa + lo : lo, c[1] ? 8'haa + lo : lo, c[0] ? 8'haa + lo : lo};
     endfunction
 
+    // The colour of the current dot: picture, border (none in 640x200,
+    // where the colour register sets the foreground) or blank
+    logic [3:0] out_c;
+    always_comb begin
+        if (!vid_en || c_hs || c_vs)
+            out_c = 0;
+        else if (c_de)
+            out_c = px;
+        else
+            out_c = hres_gfx && gfx ? 4'd0 : color[3:0];
+    end
+
+    // Composite: the decoder's picture lags by its latency, so the syncs
+    // are delayed to match
+    // cga_composite LATENCY, plus the dot rgb takes it here
+    localparam int CL = 11;
+    logic [23:0] comp_rgb;
+    logic [CL-1:0] hs_d, vs_d2, blank_d;
+    cga_composite comp (
+        .clk(clk), .dce(dce), .rgbi(out_c), .phase(dot[1:0]),
+        .bw(bw), .text80(hres && !gfx), .border(color[3:0]), .rgb(comp_rgb)
+    );
+
     always_ff @(posedge clk) begin
         ce <= dce;
         if (dce) begin
-            hs <= c_hs;
-            vs <= c_vs;
-            blank <= c_hs || c_vs;
+            hs_d <= {hs_d[CL-2:0], c_hs};
+            vs_d2 <= {vs_d2[CL-2:0], c_vs};
+            blank_d <= {blank_d[CL-2:0], c_hs || c_vs};
             disp_d <= c_de;
             vs_d <= c_vs;
-            if (!vid_en || c_hs || c_vs)
-                rgb <= 0;
-            else if (c_de)
-                rgb <= rgbi(px);
-            else
-                rgb <= hres_gfx && gfx ? 24'd0 : rgbi(color[3:0]);
+            if (composite) begin
+                hs <= hs_d[CL-1];
+                vs <= vs_d2[CL-1];
+                blank <= blank_d[CL-1];
+                rgb <= comp_rgb;
+            end else begin
+                hs <= c_hs;
+                vs <= c_vs;
+                blank <= c_hs || c_vs;
+                rgb <= rgbi(out_c);
+            end
         end
     end
 endmodule

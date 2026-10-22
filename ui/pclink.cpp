@@ -61,6 +61,7 @@ void PcLink::disconnect()
 	in_.clear();
 	menu_ = false;
 	floppies_ = 0;
+	composite_ = false;
 	for (int d = 0; d < DRIVES; d++) {
 		image_[d].clear();
 		read_only_[d] = false;
@@ -109,6 +110,8 @@ void PcLink::handle(const std::string &line)
 		return;
 	if (w[0] == "menu" && w.size() == 2) {
 		menu_ = w[1] == "1";
+	} else if (w[0] == "monitor" && w.size() == 2) {
+		composite_ = w[1] == "composite";
 	} else if (w[0] == "floppies" && w.size() == 2) {
 		floppies_ = std::atoi(w[1].c_str());
 	} else if (w[0] == "drive" && w.size() >= 3) {
@@ -145,6 +148,11 @@ void PcLink::eject(int drive)
 void PcLink::reset()
 {
 	send("reset");
+}
+
+void PcLink::set_composite(bool on)
+{
+	send(on ? "monitor composite" : "monitor rgb");
 }
 
 void PcLink::set_menu(bool on)

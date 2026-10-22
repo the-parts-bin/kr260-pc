@@ -40,7 +40,8 @@
 //   0x0A4 BLK_LBA       its first sector
 //   0x0A8 BLK_DONE      write: request handled, [0] error
 //   0x0B0 MACH_CTRL     [0] machine running (0: held in reset)
-//   0x0B4 MACH_CFG0     machine configuration word 0 (XT: [7:0] switches)
+//   0x0B4 MACH_CFG0     machine configuration word 0 (XT: [7:0] switches,
+//                       [8] CGA composite monitor)
 //   0x0B8 MACH_CFG1     machine configuration word 1 (XT: disk sectors)
 //   0x0BC MACH_STATUS   [7:0] last POST code (port 80h)
 //   0x0D0 MACH_CFG2     machine configuration word 2 (XT: floppy 0 media)

@@ -52,6 +52,7 @@ module xt_machine #(
     input  wire   [7:0] ld_data,
 
     input  wire   [7:0] sw1,            // configuration switch block 1
+    input  wire         composite,      // CGA picture: composite (TV), else RGBI
 
     // Keyboard bytes from the host
     input  wire         kbd_valid,
@@ -467,7 +468,7 @@ module xt_machine #(
     logic  [7:0] mda_io_q, mda_mem_q;
 
     cga cga_card (
-        .clk(clk), .rst(rst), .dce(osc_ce),
+        .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
         .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
         .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
         .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),

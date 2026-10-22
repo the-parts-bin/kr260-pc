@@ -42,7 +42,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -54,6 +54,18 @@ shell: obj/shell/Vtb_shell
 		mkdir -p out/shell/$$t && obj/shell/Vtb_shell $$t 4 out/shell/$$t || exit 1; \
 		for f in out/shell/$$t/*.ppm; do convert "$$f" "$${f%.ppm}.png" && rm "$$f"; done; \
 	done
+
+# CGA composite decoder against its reference model (scripts/cga_composite.py)
+COMPOSITE_RTL := ../rtl/video/cga/cga_composite.sv ../rtl/video/cga/cga_composite_tables.svh
+
+obj/cga/Vtb_composite: $(COMPOSITE_RTL) cga/tb_composite.sv
+	mkdir -p obj/cga
+	$(VERILATOR) --binary --timing -j 0 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -I../rtl/video/cga \
+		--top-module tb_composite -Mdir obj/cga cga/tb_composite.sv ../rtl/video/cga/cga_composite.sv \
+		-o Vtb_composite
+
+composite: obj/cga/Vtb_composite
+	cd obj/cga && python3 -I ../../cga/check_composite.py Vtb_composite
 
 clean:
 	rm -rf obj out
@@ -89,6 +101,7 @@ XT_RTL   := $(MCL86) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8255/HDL/*.sv)) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
             $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
+            $(ROOT)/rtl/video/cga/cga_composite.sv $(ROOT)/rtl/video/cga/cga_composite_tables.svh \
             $(ROOT)/rtl/video/mda/mda.sv \
             $(ROOT)/rtl/chipset/xt/xt_kbd.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
@@ -97,7 +110,7 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
             $(ROOT)/rtl/audio/pcm_sampler.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
             $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
-XT_INC   := -I$(KF)/KF8259/HDL -I$(KF)/KF8253/HDL -I$(KF)/KF8255/HDL -I$(KF)/KF8237/HDL
+XT_INC   := -I$(ROOT)/rtl/video/cga -I$(KF)/KF8259/HDL -I$(KF)/KF8253/HDL -I$(KF)/KF8255/HDL -I$(KF)/KF8237/HDL
 BIOS     := $(CACHE)/bios/GLABIOS_0.4.2_8X.ROM
 FONT     := $(CACHE)/fonts/cga8x8.bin
 MDAFONT  := $(CACHE)/fonts/mda8x14.bin
@@ -129,6 +142,13 @@ out/hello.img: xt/hello_mbr.asm
 	nasm -f bin -o out/hello_mbr.bin $<
 	dd if=/dev/zero of=$@ bs=1M count=4 status=none
 	dd if=out/hello_mbr.bin of=$@ conv=notrunc status=none
+
+# Composite test disk: the 640x200 artifact colours (run with --composite)
+out/composite.img: xt/comp_mbr.asm
+	mkdir -p out
+	nasm -f bin -o out/comp_mbr.bin $<
+	dd if=/dev/zero of=$@ bs=1M count=4 status=none
+	dd if=out/comp_mbr.bin of=$@ conv=notrunc status=none
 
 # Sound test disk: AdLib detection, speaker tone, OPL2 note
 out/sound.img: xt/sound_mbr.asm
