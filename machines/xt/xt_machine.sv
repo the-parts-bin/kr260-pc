@@ -163,6 +163,7 @@ module xt_machine #(
     logic        x_inta;            // an interrupt acknowledge read ends
     logic  [7:0] x_pb_now;          // PPI port B after this clock's access
     logic        kbd_clr_now;       // PB7 drops IRQ1 in this clock
+    logic        x_mem_wr;          // a memory write in its T4
     logic [19:0] x_t1_address;
     logic  [2:0] status;            // S2-S0 (passive between cycles)
     logic        intr;
@@ -198,6 +199,7 @@ module xt_machine #(
         assign wr_data_x = 0;
         assign x_t1 = 0;
         assign x_inta = 0;
+        assign x_mem_wr = 0;
         assign x_t1_status = 0;
         assign x_t1_address = 0;
         assign x_passive_or_halt = 0;
@@ -276,6 +278,7 @@ module xt_machine #(
         assign x_t1_status = c_status;
         assign x_t1_address = c_addr;
         assign x_io_wr = c_state == T4 && c_last == S_IOW;
+        assign x_mem_wr = c_state == T4 && c_last == S_MEMW;
         assign x_io_rd = (c_state == 3'd3 || c_state == 3'd5) && cpu_ready && cyc_type == S_IOR;
         assign x_inta = (c_state == 3'd3 || c_state == 3'd5) && cpu_ready && cyc_type == S_INTA;
         assign wr_data_x = c_data;
@@ -704,33 +707,36 @@ module xt_machine #(
     logic [23:0] c_rgb, h_rgb;
     logic  [7:0] mda_io_q, mda_mem_q;
 
-    // EXACT_CPU: the CPU sees XTCE-Blue's 6845 and CGA timing (cgax); cga.sv
-    // gets the same writes and still makes the picture
-    logic [7:0] cgax_io_q;
     generate
-    if (EXACT_CPU) begin : g_cgax
-        cgax cgax_timing (
-            .clk(clk), .rst(rst), .ce(cpu_ce_pos),
-            .io_wr(x_io_wr && sel_cgai), .io_rd(x_io_rd && sel_cgai), .io_a(port[3:0]),
-            .io_wdata(wr_data_x), .io_rdata(cgax_io_q)
+    if (!EXACT_CPU) begin : g_cga
+        cga cga_card (
+            .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
+            .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
+            .comp_k_wdata(ld_data),
+            .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
+            .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
+            .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),
+            .mem_rdata(cga_mem_q),
+            .font_wr(ld_we && ld_font && ld_addr[13:12] == 2'd0), .font_a(ld_addr[10:0]),
+            .font_wdata(ld_data),
+            .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
         );
-    end else begin : g_nocgax
-        assign cgax_io_q = 8'hff;
+    end else begin : g_cgax
+        // XTCE-Blue's CGA (cgax): its timing, VRAM and picture
+        cgax cga_card (
+            .clk(clk), .rst(rst), .ce(cpu_ce_pos), .dce(osc_ce), .composite(composite),
+            .io_wr(x_io_wr && sel_cgai), .io_rd(x_io_rd && sel_cgai), .io_a(port[3:0]),
+            .io_wdata(wr_data_x), .io_rdata(cga_io_q),
+            .mem_wr(x_mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data_x),
+            .mem_rdata(cga_mem_q),
+            .font_wr(ld_we && ld_font && ld_addr[13:12] == 2'd0), .font_a(ld_addr[10:0]),
+            .font_wdata(ld_data),
+            .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
+            .comp_k_wdata(ld_data),
+            .ce_out(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
+        );
     end
     endgenerate
-
-    cga cga_card (
-        .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
-        .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
-        .comp_k_wdata(ld_data),
-        .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
-        .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
-        .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),
-        .mem_rdata(cga_mem_q),
-        .font_wr(ld_we && ld_font && ld_addr[13:12] == 2'd0), .font_a(ld_addr[10:0]),
-        .font_wdata(ld_data),
-        .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
-    );
 
     // Hercules dot clock: 16.257 MHz from clk by a phase accumulator
     localparam logic [31:0] MDA_INC = 32'(longint'(16.257e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
@@ -866,7 +872,7 @@ module xt_machine #(
             else if (sel_pit)  din = pit_q;
             else if (sel_ppi)  din = ppi_q;
             else if (sel_dma)  din = dma_q;
-            else if (sel_cgai) din = EXACT_CPU ? cgax_io_q : cga_io_q;
+            else if (sel_cgai) din = cga_io_q;
             else if (sel_mdai) din = mda_io_q;
             else if (sel_ide)  din = ide_q;
             else if (sel_opl)  din = opl_q;
