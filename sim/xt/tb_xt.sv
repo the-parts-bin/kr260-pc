@@ -41,6 +41,9 @@ module tb_xt #(
     output wire         dbg_cpu_ce,
     output wire  [55:0] dbg_cpu,
     output wire  [10:0] dbg_fdc,
+    output wire  [63:0] dbg_cga,
+    output wire  [63:0] dbg_cga2,
+    output wire [143:0] dbg_crtc,
 
     // Disk mailbox, host side
     output wire         blk_pending,

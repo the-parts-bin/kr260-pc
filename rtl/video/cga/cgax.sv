@@ -49,6 +49,17 @@ module cgax (
     input  wire   [4:0] comp_k_a,
     input  wire   [7:0] comp_k_wdata,
 
+    // Debug (the lockstep compares it with XTCE-Blue's): ticks [57:54],
+    // lchar 53, in_hsync 52, in_vsync 51, horizontal_de 50, vertical_de 49,
+    // hsc [48:45], vsc [44:40], hcc [39:32], vlc [31:24], vcc [23:16],
+    // vma [13:0]
+    output logic [63:0] dbg,
+    // vtac [61:56], in_vta 55, last_line 54, last_row 53, previous_last_line
+    // 52, in_last_vblank_line 51, sel [50:46], vma_t [45:32], start address
+    // latch [29:16], cursor_active 15
+    output logic [63:0] dbg2,
+    output logic [143:0] dbg_regs,      // the 6845's R0-R17
+
     output logic        ce_out,
     output logic        hs,
     output logic        vs,
@@ -410,7 +421,8 @@ module cgax (
     logic  step_n;
 
     always_comb begin
-        logic [3:0] mask, distance, width, mon_width;
+        logic [3:0] mask, width, mon_width;
+        logic [4:0] distance;           // up to 16
         logic was_hsync, was_vsync;
         mask = 0;
         distance = 0;
@@ -448,9 +460,9 @@ module cgax (
 
             // tick3(): at most one character boundary in three ticks
             mask = cg_n.lchar ? 4'hf : 4'h7;
-            distance = mask + 1'b1 - (cg_n.ticks & mask);
+            distance = {1'b0, mask} + 1'b1 - {1'b0, cg_n.ticks & mask};
             if (distance <= 3) begin
-                cg_n.ticks = cg_n.ticks + distance;
+                cg_n.ticks = cg_n.ticks + distance[3:0];
                 // tickCharacter(): tick_lchar()/tick_hchar(), the draw
                 step_n = 1;
                 draw_n.lchar = cg_n.lchar;
@@ -503,7 +515,7 @@ module cgax (
                 end
                 // fetch_char(): the bytes come from VRAM after this edge
                 cg_n = update_clock(cg_n);
-                cg_n.ticks = cg_n.ticks + (4'd3 - distance);
+                cg_n.ticks = cg_n.ticks + (4'd3 - distance[3:0]);
             end else
                 cg_n.ticks = cg_n.ticks + 4'd3;
         end
@@ -593,6 +605,34 @@ module cgax (
                 end
             end
         end
+    end
+
+    always_comb begin
+        dbg = '0;
+        dbg[57:54] = cg.ticks;
+        dbg[53] = cg.lchar;
+        dbg[52] = cr.in_hsync;
+        dbg[51] = cr.in_vsync;
+        dbg[50] = cr.horizontal_de;
+        dbg[49] = cr.vertical_de;
+        dbg[48:45] = cr.hsc;
+        dbg[44:40] = cr.vsc[4:0];
+        dbg[39:32] = cr.hcc;
+        dbg[31:24] = cr.vlc;
+        dbg[23:16] = cr.vcc;
+        dbg[13:0] = cr.vma[13:0];
+        dbg2 = '0;
+        dbg2[61:56] = cr.vtac[5:0];
+        dbg2[55] = cr.in_vta;
+        dbg2[54] = cr.last_line;
+        dbg2[53] = cr.last_row;
+        dbg2[52] = cr.previous_last_line;
+        dbg2[51] = cr.in_last_vblank_line;
+        dbg2[50:46] = cr.sel;
+        dbg2[45:32] = cr.vma_t[13:0];
+        dbg2[29:16] = cr.start_address_latch[13:0];
+        dbg2[15] = cr.cursor_active;
+        dbg_regs = cr.r;
     end
 
     // Status and register reads

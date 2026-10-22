@@ -333,9 +333,52 @@ int main(int argc, char **argv)
 			const std::string rf = fmt_cycle(unsigned(b.phase), b.ale, b.address, b.bus_status,
 							 b.segment_status, b.memory_status, b.io_status, b.data_valid,
 							 b.data, unsigned(b.queue_status), b.queue_byte);
-			history.push_back(std::format("clock {:9}  {}", cpu_clocks, rf));
+			// The CGA's state (cgax's dbg), the same fields from XTCE-Blue's
+			const auto &cga = ref->bus_.cga_;
+			const auto &cr = cga.crtc_;
+			const uint64_t rcga = (uint64_t(cga.ticks_ & 15) << 54) | (uint64_t(cga.clock_divisor_ == 2) << 53) |
+				(uint64_t(cr.in_hsync_) << 52) | (uint64_t(cr.in_vsync_) << 51) |
+				(uint64_t(cr.horizontal_de_) << 50) | (uint64_t(cr.vertical_de_) << 49) |
+				(uint64_t(cr.hsc_c3l_ & 15) << 45) | (uint64_t(cr.vsc_c3h_ & 31) << 40) |
+				(uint64_t(cr.hcc_c0_) << 32) | (uint64_t(cr.vlc_c9_) << 24) | (uint64_t(cr.vcc_c4_) << 16) |
+				uint64_t(cr.vma_ & 0x3fff);
+			auto fmt_cga = [](uint64_t v) {
+				return std::format("ticks {:2} lchar {} hs {} vs {} hde {} vde {} hsc {:2} vsc {:2} hcc {:3} "
+						   "vlc {:2} vcc {:3} vma {:04x}",
+						   v >> 54 & 15, v >> 53 & 1, v >> 52 & 1, v >> 51 & 1, v >> 50 & 1,
+						   v >> 49 & 1, v >> 45 & 15, v >> 40 & 31, v >> 32 & 255, v >> 24 & 255,
+						   v >> 16 & 255, v & 0x3fff);
+			};
+			const uint64_t rcga2 = (uint64_t(cr.vtac_c5_ & 63) << 56) | (uint64_t(cr.in_vta_) << 55) |
+				(uint64_t(cr.last_line_) << 54) | (uint64_t(cr.last_row_) << 53) |
+				(uint64_t(cr.previous_last_line_) << 52) | (uint64_t(cr.in_last_vblank_line_) << 51) |
+				(uint64_t(unsigned(cr.reg_select_) & 31) << 46) | (uint64_t(cr.vma_t_ & 0x3fff) << 32) |
+				(uint64_t(cr.start_address_latch_ & 0x3fff) << 16) | (uint64_t(cr.cursor_active_) << 15);
+			auto fmt_cga2 = [](uint64_t v) {
+				return std::format("vtac {:2} in_vta {} last_line {} last_row {} prev_last {} last_vbl {} "
+						   "sel {:2} vma_t {:04x} sal {:04x} cursor {}",
+						   v >> 56 & 63, v >> 55 & 1, v >> 54 & 1, v >> 53 & 1, v >> 52 & 1,
+						   v >> 51 & 1, v >> 46 & 31, v >> 32 & 0x3fff, v >> 16 & 0x3fff, v >> 15 & 1);
+			};
+			history.push_back(std::format("clock {:9}  {}\n        ref {}\n        rtl {}", cpu_clocks, rf,
+						      fmt_cga(rcga), fmt_cga(t.dbg_cga)));
 			if (history.size() > 16)
 				history.pop_front();
+			if (uint64_t(t.dbg_cga) != rcga || uint64_t(t.dbg_cga2) != rcga2) {
+				printf("first CGA difference at CPU clock %llu (%.3f ms)\n    ref %s\n    rtl %s\n",
+				       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000, fmt_cga(rcga).c_str(),
+				       fmt_cga(t.dbg_cga).c_str());
+				printf("    ref %s\n    rtl %s\n", fmt_cga2(rcga2).c_str(), fmt_cga2(t.dbg_cga2).c_str());
+				for (int r = 0; r < 18; r++)
+					printf("%s%02x", r ? " " : "    ref regs ", cr.reg_[r]);
+				printf("\n");
+				for (int r = 0; r < 18; r++)
+					printf("%s%02x", r ? " " : "    rtl regs ", unsigned(t.dbg_crtc[r / 4] >> (r % 4 * 8) & 0xff));
+				printf("\n");
+				for (const auto &l : history)
+					printf("    ref %s\n", l.c_str());
+				break;
+			}
 			if (rtl != rf) {
 				printf("first difference at CPU clock %llu (%.3f ms), CS:IP %04x:%04x\n",
 				       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000,

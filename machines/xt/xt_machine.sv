@@ -114,7 +114,10 @@ module xt_machine #(
     output logic [55:0] dbg_cpu,
     // EXACT_CPU, at the CPU clock edge (with dbg_cpu_ce): {floppy IRQ6, DREQ2
     // as the board took them, a channel 2 byte written to memory, the byte}
-    output logic [10:0] dbg_fdc
+    output logic [10:0] dbg_fdc,
+    output logic [63:0] dbg_cga,        // EXACT_CPU: cgax's state (its dbg, dbg2)
+    output logic [63:0] dbg_cga2,
+    output logic [143:0] dbg_crtc
 );
     // =====================================================================
     // Clock enables
@@ -714,6 +717,9 @@ module xt_machine #(
 
     generate
     if (!EXACT_CPU) begin : g_cga
+        assign dbg_cga = 0;
+        assign dbg_cga2 = 0;
+        assign dbg_crtc = 0;
         cga cga_card (
             .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
             .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
@@ -738,6 +744,7 @@ module xt_machine #(
             .font_wdata(ld_data),
             .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
             .comp_k_wdata(ld_data),
+            .dbg(dbg_cga), .dbg2(dbg_cga2), .dbg_regs(dbg_crtc),
             .ce_out(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
         );
     end
