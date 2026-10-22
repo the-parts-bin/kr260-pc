@@ -20,6 +20,9 @@
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
 #                    model, every bus cycle compared
 #   make ucode       the 8088 microcode ROMs for the RTL core (out/ucode)
+#   make i8088 [SST_OPS=...] [SST_N=...] [I8088FLAGS=-d]
+#                    the RTL cycle-exact 8088 on the same tests (-d: diff
+#                    against XTCE-Blue's core at the first failure)
 
 ROOT     := ..
 VERILATOR ?= verilator
@@ -47,7 +50,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite sst-xtce ucode cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite sst-xtce ucode i8088 cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -105,6 +108,24 @@ $(UCODE): obj/xtce/ucode_dump
 	obj/xtce/ucode_dump out/ucode
 
 ucode: $(UCODE)
+
+# The RTL 8088 (rtl/cpu/i8088) on the same tests, cycle by cycle:
+#   make i8088 [SST_OPS="00 01 ..."] [SST_N=200] [I8088FLAGS=-d]
+I8088_INC := -I$(XTCEB)/.. -I$(XTCEB) -I$(XTCEB)/core -I$(XTCEB)/frontend -I$(XTCEB)/moo \
+	-I$(abspath xtce/shim)
+
+obj/cpu8088x/Vi8088: $(ROOT)/rtl/cpu/i8088/i8088.sv cpu8088x/tb_i8088.cpp $(UCODE)
+	mkdir -p obj/cpu8088x
+	$(VERILATOR) --cc --exe --build -j 0 -O3 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND \
+		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module i8088 -Mdir obj/cpu8088x \
+		-CFLAGS "-std=c++23 -O2 -w -DMOO_USE_ZLIB $(I8088_INC)" -LDFLAGS "-lz" \
+		$(ROOT)/rtl/cpu/i8088/i8088.sv cpu8088x/tb_i8088.cpp \
+		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
+		$(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vi8088
+
+i8088: obj/cpu8088x/Vi8088
+	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
+	obj/cpu8088x/Vi8088 -n $(SST_N) $(I8088FLAGS) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
 
 sst-xtce: obj/xtce/sst_xtce
 	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
