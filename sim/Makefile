@@ -273,7 +273,7 @@ obj/xtl/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCOD
 	mkdir -p obj/xtl
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
-		-GRAM_BYTES=753664 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
+		-GRAM_BYTES=753664 -GHAS_MDA=0 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
 		--top-module tb_xt -Mdir obj/xtl $(filter-out %.svh,$(XT_RTL)) \
 		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \

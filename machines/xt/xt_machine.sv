@@ -48,7 +48,9 @@ module xt_machine #(
     parameter bit EXACT_CPU = 0,
     parameter string UCODE_DIR = "ucode",
     // Conventional RAM from 0 (640K; XTCE-Blue's machine has 736K)
-    parameter int RAM_BYTES = 655360
+    parameter int RAM_BYTES = 655360,
+    // The Hercules card next to the CGA (XTCE-Blue's machine has none)
+    parameter bit HAS_MDA = 1
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -361,7 +363,7 @@ module xt_machine #(
     wire sel_ram  = cyc_addr < 20'(RAM_BYTES);
     wire sel_b0   = cyc_addr[19:16] == 4'hb;            // B0000-BFFFF
     logic mda_mem_sel;                                  // Hercules claims it
-    wire sel_mda  = sel_b0 && mda_mem_sel;
+    wire sel_mda  = HAS_MDA && sel_b0 && mda_mem_sel;
     wire sel_cga  = cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
     wire sel_romc = cyc_addr[19:15] == 5'b11001;        // C8000-CFFFF
     wire sel_romf = cyc_addr[19:16] == 4'hf;            // F0000-FFFFF
@@ -374,7 +376,7 @@ module xt_machine #(
     wire sel_page = port[9:4] == 6'h08;
     wire sel_nmi  = port[9:4] == 6'h0a;
     wire sel_cgai = port[9:4] == 6'h3d;
-    wire sel_mdai = port[9:4] == 6'h3b;
+    wire sel_mdai = HAS_MDA && port[9:4] == 6'h3b;
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
     wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
     wire sel_fdc  = port[9:3] == 7'h7e;                  // 3F0-3F7
