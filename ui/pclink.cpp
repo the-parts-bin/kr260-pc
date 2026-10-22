@@ -110,6 +110,9 @@ void PcLink::handle(const std::string &line)
 		return;
 	if (w[0] == "menu" && w.size() == 2) {
 		menu_ = w[1] == "1";
+	} else if (w[0] == "picture" && w.size() == 3) {
+		saturation_ = std::atoi(w[1].c_str());
+		hue_ = std::atoi(w[2].c_str());
 	} else if (w[0] == "monitor" && w.size() == 2) {
 		composite_ = w[1] == "composite";
 	} else if (w[0] == "floppies" && w.size() == 2) {
@@ -153,6 +156,13 @@ void PcLink::reset()
 void PcLink::set_composite(bool on)
 {
 	send(on ? "monitor composite" : "monitor rgb");
+}
+
+void PcLink::set_picture(int saturation, int hue)
+{
+	send("picture " + std::to_string(saturation) + ' ' + std::to_string(hue));
+	saturation_ = saturation;   // at once, for the sliders
+	hue_ = hue;
 }
 
 void PcLink::set_menu(bool on)

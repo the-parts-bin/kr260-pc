@@ -21,6 +21,8 @@ public:
 	bool menu() const { return menu_; }
 	int floppies() const { return floppies_; }
 	bool composite() const { return composite_; }
+	int saturation() const { return saturation_; }
+	int hue() const { return hue_; }
 	const std::string &image(int drive) const { return image_[drive]; }   // empty: none
 	bool read_only(int drive) const { return read_only_[drive]; }
 	const std::string &last_error() const { return error_; }
@@ -30,6 +32,7 @@ public:
 	void eject(int drive);
 	void reset();
 	void set_composite(bool on);
+	void set_picture(int saturation, int hue);
 	void set_menu(bool on);
 
 private:
@@ -45,6 +48,7 @@ private:
 	bool menu_ = false;
 	int floppies_ = 0;
 	bool composite_ = false;
+	int saturation_ = 100, hue_ = 0;
 	std::string image_[DRIVES];
 	bool read_only_[DRIVES] = {};
 	std::string error_;

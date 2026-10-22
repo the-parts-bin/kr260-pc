@@ -6,9 +6,14 @@
 // One sample per dot (14.31818 MHz, four per colour carrier cycle): the
 // level depends on the dot's colour, the previous dot's and the carrier
 // phase. The decoder separates chroma (I, Q, from short FIR filters around
-// the sample) from luma and turns them into RGB. With the colour burst off
-// (mode register bit 2), and in 80-column text with a black border (the
-// burst is too short for a TV to lock to), it decodes luma only.
+// the sample) from luma and turns them into RGB. Without a colour burst on
+// the line (`burst`, see cga.sv) or with it turned off (mode register bit
+// 2), a TV shows black and white: luma only.
+//
+// The YIQ to RGB coefficients (two sets: other modes, 80-column text) set
+// the TV's saturation and hue; they start as the defaults and can be
+// rewritten any time (k_wr: byte k_a[0] of coefficient k_a[4:1], 0-5 for
+// other modes, 6-11 for 80-column text, ri rq gi gq bi bq each).
 //
 // Latency: the colour of dot n comes out LATENCY dots after the dot's
 // RGBI went in.
@@ -21,12 +26,29 @@ module cga_composite (
     input  wire   [1:0] phase,          // carrier phase of the dot
     input  wire         bw,             // mode: colour burst off
     input  wire         text80,         // mode: 80-column text
-    input  wire   [3:0] border,         // colour select register
+    input  wire         burst,          // the line had a colour burst
+    input  wire         k_wr,
+    input  wire   [4:0] k_a,
+    input  wire   [7:0] k_wdata,
     output logic [23:0] rgb
 );
     localparam int LATENCY = 10;
 
 `include "cga_composite_tables.svh"
+
+    logic signed [15:0] k [12];
+    initial
+        for (int i = 0; i < 6; i++) begin
+            k[i] = 16'(COMP_K0[i]);
+            k[i + 6] = 16'(COMP_K1[i]);
+        end
+    always_ff @(posedge clk)
+        if (k_wr && k_a[4:1] < 4'd12) begin
+            if (k_a[0])
+                k[k_a[4:1]][15:8] <= k_wdata;
+            else
+                k[k_a[4:1]][7:0] <= k_wdata;
+        end
 
     // ---------------------------------------------------------------------
     // Composite samples: s(n) = T[prev, cur, phase of the previous dot]
@@ -55,7 +77,7 @@ module cga_composite (
                 w[k] <= w[k - 1];
                 wph[k] <= wph[k - 1];
             end
-            mono <= bw || (text80 && border == 4'd0);
+            mono <= bw || !burst;
         end
     end
 
@@ -107,20 +129,15 @@ module cga_composite (
         end
     end
 
+    wire [3:0] ks = text80 ? 4'd6 : 4'd0;
     logic signed [27:0] r_s, g_s, b_s;
     logic signed [24:0] ym_d;
     logic               mono_dd;
     always_ff @(posedge clk) begin
         if (dce) begin
-            if (text80) begin
-                r_s <= 28'(y) + 28'(COMP_K1[0] * ci) + 28'(COMP_K1[1] * cq);
-                g_s <= 28'(y) + 28'(COMP_K1[2] * ci) + 28'(COMP_K1[3] * cq);
-                b_s <= 28'(y) + 28'(COMP_K1[4] * ci) + 28'(COMP_K1[5] * cq);
-            end else begin
-                r_s <= 28'(y) + 28'(COMP_K0[0] * ci) + 28'(COMP_K0[1] * cq);
-                g_s <= 28'(y) + 28'(COMP_K0[2] * ci) + 28'(COMP_K0[3] * cq);
-                b_s <= 28'(y) + 28'(COMP_K0[4] * ci) + 28'(COMP_K0[5] * cq);
-            end
+            r_s <= 28'(y) + 28'(k[ks + 0] * ci) + 28'(k[ks + 1] * cq);
+            g_s <= 28'(y) + 28'(k[ks + 2] * ci) + 28'(k[ks + 3] * cq);
+            b_s <= 28'(y) + 28'(k[ks + 4] * ci) + 28'(k[ks + 5] * cq);
             ym_d <= ymono;
             mono_dd <= mono_d;
         end

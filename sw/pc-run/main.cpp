@@ -6,7 +6,8 @@
 //   pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]
 //          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
-//          [--monitor rgb|composite] [--control SOCKET]
+//          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
+//          [--control SOCKET]
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
 // --floppies sets the number of drives the machine has (default: as many as
@@ -14,7 +15,8 @@
 // --rom the machine is not touched (only disks and input are served). On
 // exit the machine is held in reset and the display returns to the test
 // card. --monitor picks the CGA picture: an RGBI monitor or a colour TV on
-// the composite output.
+// the composite output, whose saturation (default 100) and hue (default 0)
+// can be turned like a TV's.
 //
 // Control socket (default /run/pc-run.sock), one command per line:
 //   state                      send all state lines again
@@ -22,12 +24,14 @@
 //   eject fd0|fd1
 //   reset                      cold reset of the machine
 //   monitor rgb|composite      the CGA picture (can change any time)
+//   picture SATURATION HUE     the composite picture's settings
 //   menu 0|1                   give the input back to the machine, or take
 //                              it away from it (for the on-screen menu)
 // Each command is answered with "ok" or "error MESSAGE". State lines, sent
 // on connecting and whenever something changes:
 //   floppies N                 number of floppy drives
 //   monitor rgb|composite
+//   picture SATURATION HUE
 //   drive fd0|fd1|hd0|hd1 empty | drive DEV ro|rw IMG
 //   menu 0|1                   1: the menu has the input (the Menu key asks for it
 //                              while a client is connected)
@@ -39,6 +43,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <ctime>
@@ -52,6 +57,7 @@
 #include "control.h"
 #include "disk.h"
 #include "input.h"
+#include "picture.h"
 #include "shell.h"
 
 using namespace pc;
@@ -117,7 +123,8 @@ void usage()
 		"usage: pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]\n"
 		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
-		"              [--monitor rgb|composite] [--control SOCKET]\n");
+		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
+		"              [--control SOCKET]\n");
 }
 
 bool read_file(const std::string &path, std::vector<uint8_t> &data)
@@ -149,7 +156,8 @@ uint32_t floppy_media(uint64_t sectors, bool read_only)
 	return 0;
 }
 
-// Writes bytes through the shell's load port (the machine must be in reset)
+// Writes bytes through the shell's load port (RAM and ROMs: with the machine
+// in reset)
 void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data)
 {
 	regs.write(reg::LD_ADDR, addr | (font ? 0x80000000u : 0));
@@ -159,6 +167,20 @@ void load(Regs &regs, uint32_t addr, bool font, const std::vector<uint8_t> &data
 			}
 		regs.write(reg::LD_DATA, data[i]);
 	}
+}
+
+// The CGA composite picture settings, through the load port (font space
+// 2000h, see machines/xt/xt_machine.sv); takes effect at once
+void set_picture(Regs &regs, int saturation, int hue)
+{
+	int16_t k[12];
+	cga_composite_coefficients(saturation, hue, k);
+	std::vector<uint8_t> d;
+	for (int16_t v : k) {
+		d.push_back(uint8_t(v));
+		d.push_back(uint8_t(uint16_t(v) >> 8));
+	}
+	load(regs, 0x2000, true, d);
 }
 
 
@@ -205,6 +227,7 @@ int main(int argc, char **argv)
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
 	bool composite = false;
+	int saturation = 100, hue = 0;
 	Scancodes kbd = Scancodes::XT83;
 	MouseProtocol mouse = MouseProtocol::Microsoft;
 
@@ -251,6 +274,10 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			composite = m == "composite";
+		} else if (a == "--saturation" && has_arg) {
+			saturation = atoi(argv[++i]);
+		} else if (a == "--hue" && has_arg) {
+			hue = atoi(argv[++i]);
 		} else if (a == "--control" && has_arg) {
 			control_path = argv[++i];
 		} else {
@@ -312,6 +339,7 @@ int main(int argc, char **argv)
 		if (floppies)
 			sw1 |= 0x01 | (floppies - 1) << 6;
 		shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
+		set_picture(shell, saturation, hue);
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
@@ -407,6 +435,13 @@ int main(int argc, char **argv)
 			shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
 			printf("monitor %s\n", w[1].c_str());
 			control.broadcast("monitor " + w[1]);
+		} else if (w[0] == "picture" && w.size() == 3) {
+			if (roms.empty())
+				return "error no machine";
+			saturation = std::clamp(atoi(w[1].c_str()), 0, 400);
+			hue = std::clamp(atoi(w[2].c_str()), -180, 180);
+			set_picture(shell, saturation, hue);
+			control.broadcast("picture " + std::to_string(saturation) + " " + std::to_string(hue));
 		} else if (w[0] == "menu" && w.size() == 2 && (w[1] == "0" || w[1] == "1")) {
 			set_menu(w[1] == "1");
 		} else if (w[0] != "state" || w.size() != 1) {
@@ -418,6 +453,7 @@ int main(int argc, char **argv)
 	auto send_state = [&](int client) {
 		control.send(client, "floppies " + std::to_string(floppies));
 		control.send(client, composite ? "monitor composite" : "monitor rgb");
+		control.send(client, "picture " + std::to_string(saturation) + " " + std::to_string(hue));
 		for (unsigned d = 0; d < DiskService::DEVICES; d++)
 			control.send(client, drive_state(disks, d));
 		control.send(client, menu ? "menu 1" : "menu 0");

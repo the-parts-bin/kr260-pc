@@ -1,6 +1,6 @@
 // Unit test of rtl/video/cga/cga_composite.sv against the reference model
 // (scripts/cga_composite.py, see sim/cga/check_composite.py): reads dots
-// from in.hex ({bw, text80, border[3:0], rgbi[3:0]} per dot, the carrier
+// from in.hex ({bw, text80, 3'b0, burst, rgbi[3:0]} per dot, the carrier
 // phase counting from 0 at the first dot), writes one RGB per dot to
 // out.hex.
 `timescale 1ns/1ps
@@ -9,11 +9,16 @@
 module tb_composite;
     logic        clk = 0;
     logic        dce = 0;
-    logic  [3:0] rgbi = 0, border = 0;
+    logic  [3:0] rgbi = 0;
+    logic  [2:0] pad;
+    logic        burst = 1;
     logic  [1:0] phase = 0;
     logic        bw = 0, text80 = 0;
     logic [23:0] rgb;
 
+    wire         k_wr = 0;
+    wire   [4:0] k_a = 0;
+    wire   [7:0] k_wdata = 0;
     cga_composite dut (.*);
 
     always #8.73 clk = !clk;
@@ -29,7 +34,7 @@ module tb_composite;
         for (int k = 0; k < n + 16; k++) begin
             // Inputs change away from the rising edge the DUT samples on
             @(negedge clk);
-            {bw, text80, border, rgbi} = k < n ? dots[k] : {dots[n - 1][9:4], 4'd0};
+            {bw, text80, pad, burst, rgbi} = k < n ? dots[k] : {dots[n - 1][9:4], 4'd0};
             phase = 2'(k);
             dce = 1;
             @(negedge clk) dce = 0;

@@ -15,8 +15,10 @@
 // B0000-B7FFF Hercules (B8000-BFFFF too when its second page is enabled).
 // ROMs and the fonts are written by the host through the load port (ld_*):
 //   ld_font = 0: ld_addr is a physical address in RAM or a ROM area
-//   ld_font = 1: ld_addr[12] = 0: CGA font byte (character * 8 + row),
-//                ld_addr[12] = 1: MDA font byte (character * 16 + row)
+//   ld_font = 1: ld_addr[13:12] = 0: CGA font byte (character * 8 + row),
+//                ld_addr[13:12] = 1: MDA font byte (character * 16 + row),
+//                ld_addr[13] = 1: CGA composite picture settings (bytes 0-23,
+//                see cga_composite), also while the machine runs
 //
 // Both display cards run; the one the switches name as the primary display
 // (SW1 bits 5-4: 11 monochrome) drives the raster output.
@@ -469,11 +471,13 @@ module xt_machine #(
 
     cga cga_card (
         .clk(clk), .rst(rst), .dce(osc_ce), .composite(composite),
+        .comp_k_wr(ld_we && ld_font && ld_addr[13]), .comp_k_a(ld_addr[4:0]),
+        .comp_k_wdata(ld_data),
         .io_wr(io_wr && sel_cgai && wr_cnt == 2), .io_rd(io_rd && sel_cgai),
         .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(cga_io_q),
         .mem_wr(mem_wr && sel_cga), .mem_a(cyc_addr[13:0]), .mem_wdata(wr_data),
         .mem_rdata(cga_mem_q),
-        .font_wr(ld_we && ld_font && !ld_addr[12]), .font_a(ld_addr[10:0]),
+        .font_wr(ld_we && ld_font && ld_addr[13:12] == 2'd0), .font_a(ld_addr[10:0]),
         .font_wdata(ld_data),
         .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb)
     );
@@ -491,7 +495,7 @@ module xt_machine #(
         .io_a(port[3:0]), .io_wdata(wr_data), .io_rdata(mda_io_q),
         .mem_wr(mem_wr && sel_mda), .mem_a(cyc_addr[15:0]), .mem_wdata(wr_data),
         .mem_rdata(mda_mem_q), .mem_sel(mda_mem_sel),
-        .font_wr(ld_we && ld_font && ld_addr[12]), .font_a(ld_addr[11:0]),
+        .font_wr(ld_we && ld_font && ld_addr[13:12] == 2'd1), .font_a(ld_addr[11:0]),
         .font_wdata(ld_data),
         .ce(h_ce), .hs(h_hs), .vs(h_vs), .blank(h_blank), .rgb(h_rgb)
     );

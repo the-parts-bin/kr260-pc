@@ -104,7 +104,8 @@ module pc_shell (
 
     // Machine control (m_clk domain): m_rst holds the machine in reset;
     // m_cfg0/1 are quasi-static configuration words; the load port writes
-    // ROM, RAM or font bytes (while the machine is in reset)
+    // ROM and RAM bytes (while the machine is in reset) or display settings
+    // such as fonts (any time)
     output wire         m_rst_o,
     output wire  [31:0] m_cfg0,
     output wire  [31:0] m_cfg1,

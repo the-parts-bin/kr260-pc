@@ -222,6 +222,21 @@ struct PcMenu {
 		changed |= ImGui::RadioButton("Composite (TV)", &monitor, 1);
 		if (changed)
 			link.set_composite(monitor == 1);
+		if (link.composite()) {
+			int sat = link.saturation(), hue = link.hue();
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+			bool pic = ImGui::SliderInt("Saturation", &sat, 0, 300, "%d %%");
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+			pic |= ImGui::SliderInt("Hue", &hue, -60, 60, "%d deg");
+			ImGui::SameLine();
+			if (ImGui::Button("Default")) {
+				sat = 100;
+				hue = 0;
+				pic = true;
+			}
+			if (pic)
+				link.set_picture(sat, hue);
+		}
 		if (!link.last_error().empty())
 			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", link.last_error().c_str());
 

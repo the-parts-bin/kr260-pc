@@ -21,15 +21,15 @@ def main(argv):
     sim = os.path.abspath(argv[0])
     random.seed(5150)
     cases = []
-    for bw, text80, border in [(0, 0, 0), (0, 1, 1), (1, 0, 0), (0, 1, 0)]:
+    for bw, text80, burst in [(0, 0, 1), (0, 1, 1), (1, 0, 1), (0, 1, 0)]:
         for _ in range(6):
             line = [random.randrange(16) for _ in range(LINE)]
             if random.random() < 0.5:   # long runs, as in real pictures
                 line = [line[k // 8 * 8] for k in range(LINE)]
-            cases.append((bw, text80, border, line))
+            cases.append((bw, text80, burst, line))
     dots = []
-    for bw, text80, border, line in cases:
-        dots += [(bw << 9) | (text80 << 8) | (border << 4) | c for c in line]
+    for bw, text80, burst, line in cases:
+        dots += [(bw << 9) | (text80 << 8) | (burst << 4) | c for c in line]
     with open("in.hex", "w") as f:
         f.write("\n".join(f"{d:03x}" for d in dots) + "\n")
     subprocess.run([sim], check=True, stdout=subprocess.DEVNULL)
@@ -38,10 +38,10 @@ def main(argv):
     # The lines run back to back, so compare where the model's filters
     # (up to five samples each side) stay inside one line
     bad = 0
-    for c, (bw, text80, border, _) in enumerate(cases):
+    for c, (bw, text80, burst, _) in enumerate(cases):
         base = c * LINE
         want = model.decode_line([d & 15 for d in dots], bw=bool(bw),
-                                 mono=bool(bw) or (bool(text80) and border == 0),
+                                 mono=bool(bw) or not burst,
                                  text80=bool(text80))
         for j in range(base + 8, base + LINE - 12):
             got = out[j + LATENCY]

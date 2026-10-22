@@ -21,6 +21,9 @@ module cga (
     input  wire         rst,
     input  wire         dce,            // 14.31818 MHz dot clock enable
     input  wire         composite,      // monitor: composite (TV), else RGBI
+    input  wire         comp_k_wr,      // composite picture settings, see
+    input  wire   [4:0] comp_k_a,       // cga_composite
+    input  wire   [7:0] comp_k_wdata,
 
     // I/O ports 3D0-3DF (a = port[3:0])
     input  wire         io_wr,
@@ -241,6 +244,26 @@ module cga (
             out_c = hres_gfx && gfx ? 4'd0 : color[3:0];
     end
 
+    // Composite colour burst. The card's sync circuit makes the burst only
+    // when the CRTC's hsync lasts 7 LCLKs (112 dots): with the BIOS's width
+    // of 10 characters that holds in 40-column and graphics modes, not in
+    // 80-column text (8088 MPH sets the width to 16 there). A border colour
+    // with chroma also gives the TV something to lock to (reenigne).
+    logic [7:0] hs_len;
+    logic       hs_prev, hs_burst;
+    always_ff @(posedge clk) begin
+        if (dce) begin
+            hs_prev <= c_hs;
+            if (c_hs)
+                hs_len <= hs_len == 8'hff ? hs_len : hs_len + 1'b1;
+            else
+                hs_len <= 0;
+            if (hs_prev && !c_hs)
+                hs_burst <= hs_len >= 8'd112;
+        end
+    end
+    wire burst = hs_burst || color[3:0] != 4'd0;
+
     // Composite: the decoder's picture lags by its latency, so the syncs
     // are delayed to match
     // cga_composite LATENCY, plus the dot rgb takes it here
@@ -249,7 +272,8 @@ module cga (
     logic [CL-1:0] hs_d, vs_d2, blank_d;
     cga_composite comp (
         .clk(clk), .dce(dce), .rgbi(out_c), .phase(dot[1:0]),
-        .bw(bw), .text80(hres && !gfx), .border(color[3:0]), .rgb(comp_rgb)
+        .bw(bw), .text80(hres && !gfx), .burst(burst),
+        .k_wr(comp_k_wr), .k_a(comp_k_a), .k_wdata(comp_k_wdata), .rgb(comp_rgb)
     );
 
     always_ff @(posedge clk) begin
