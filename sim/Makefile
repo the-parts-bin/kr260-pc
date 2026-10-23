@@ -20,7 +20,8 @@
 #                    the EGA's CPU side (rtl/video/ega) against MartyPC's EGA
 #                    and 86Box's memory mapping: random register and memory
 #                    operations (docs/M3.md)
-#   make ega-display the EGA's picture against MartyPC's in modes 10h and 3
+#   make ega-display the EGA's picture against MartyPC's in modes 10h, 0Dh,
+#                    4 and 3
 #                    (out/ega: rtl_*.ppm, marty_*.ppm)
 #   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
@@ -112,6 +113,8 @@ obj/egad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega_disp.cpp $(MARTY_LIB)
 ega-display: obj/egad/Vega $(FONT)
 	mkdir -p out/ega
 	obj/egad/Vega --mode 10 --out out/ega
+	obj/egad/Vega --mode d --out out/ega
+	obj/egad/Vega --mode 4 --out out/ega
 	obj/egad/Vega --mode 3 --font $(FONT) --out out/ega
 
 # XTCE-Blue's cycle-exact 8088 (the M2 golden model) on SingleStepTests in
