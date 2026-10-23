@@ -43,3 +43,4 @@ __pycache__/
 !/sw/pc-run/test_*.cpp
 /sw/pc-run/pc-run
 /tools/dosimg/out/
+/sim/marty/Cargo.lock

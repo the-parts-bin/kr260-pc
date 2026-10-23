@@ -16,6 +16,10 @@
 #   make xt-freedos-floppy [FD_MS=20000]
 #                    FreeDOS from a 360K floppy (controller and DMA)
 #   make composite   CGA composite decoder against its reference model
+#   make ega [EGA_FLAGS="--seed 2 --batches 500"]
+#                    the EGA's CPU side (rtl/video/ega) against MartyPC's EGA
+#                    and 86Box's memory mapping: random register and memory
+#                    operations (docs/M3.md)
 #   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
 #                    model, every bus cycle compared
@@ -56,7 +60,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -80,6 +84,23 @@ obj/cga/Vtb_composite: $(COMPOSITE_RTL) cga/tb_composite.sv
 
 composite: obj/cga/Vtb_composite
 	cd obj/cga && python3 -I ../../cga/check_composite.py Vtb_composite
+
+# MartyPC (the M3 golden model) through a C interface (sim/marty), built
+# with MartyPC's Cargo.lock
+MARTY_LIB := obj/marty/release/libmarty_shim.a
+
+$(MARTY_LIB): marty/Cargo.toml marty/src/lib.rs
+	$(ROOT)/scripts/fetch.sh martypc
+	cp $(CACHE)/martypc/Cargo.lock marty/Cargo.lock
+	cd marty && CARGO_TARGET_DIR=$(abspath obj/marty) cargo build --release
+
+obj/ega/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega.cpp $(MARTY_LIB)
+	mkdir -p obj/ega
+	$(VERILATOR) $(VFLAGS) --top-module ega -Mdir obj/ega $(ROOT)/rtl/video/ega/ega.sv \
+		ega/tb_ega.cpp $(abspath $(MARTY_LIB)) -LDFLAGS "-lbz2 -lpthread -ldl -lm" -o Vega
+
+ega: obj/ega/Vega
+	obj/ega/Vega $(EGA_FLAGS)
 
 # XTCE-Blue's cycle-exact 8088 (the M2 golden model) on SingleStepTests in
 # their MOO format, every bus cycle compared:  make sst-xtce [SST_N=100]

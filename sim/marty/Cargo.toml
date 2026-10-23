@@ -1,0 +1,21 @@
+# C interface to MartyPC's EGA (and later VGA) for the RTL test harnesses
+# (docs/M3.md). Built by sim/Makefile with MartyPC's Cargo.lock.
+[package]
+name = "marty_shim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+marty_core = { path = "../../cache/martypc/crates/lib/marty_core" }
+
+[profile.release]
+debug = false
+panic = "abort"
+
+[workspace]
