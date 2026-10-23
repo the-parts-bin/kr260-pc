@@ -33,6 +33,10 @@
 #   make i8088 [SST_OPS=...] [SST_N=...] [I8088FLAGS=-d]
 #                    the RTL cycle-exact 8088 on the same tests (-d: diff
 #                    against XTCE-Blue's core at the first failure)
+#   make i8088-netlist [SST_N=...]
+#                    the same tests on the 8088 as Vivado synthesises it for
+#                    the board (the core project, EXACT=1; needs Vivado):
+#                    catches synthesis that differs from the RTL
 #   make i8088-xt [LOCK_CYCLES=20000000]
 #                    the RTL 8088 in lockstep with XTCE-Blue's core in its XT
 #                    (BIOS POST and on: interrupts, DMA refresh, waits)
@@ -66,7 +70,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite ega ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: i8088-netlist shell composite ega ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -195,6 +199,31 @@ i8088-xt: obj/cpu8088x_xt/Vcpu8088_xt
 i8088: obj/cpu8088x/Vcpu8088
 	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
 	obj/cpu8088x/Vcpu8088 -n $(SST_N) $(I8088FLAGS) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
+
+# The synthesised 8088: Vivado's netlist (out of context, as in the board's
+# build) with minimal primitive models (netlist/prims), behind the RTL's
+# interface (netlist/mkwrap.py)
+XILINX ?= $(HOME)/amd/2026.1
+obj/cpunet/cpu8088_net.v: $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv $(UCODE) netlist/synth_cpu.tcl
+	mkdir -p obj/cpunet
+	$(MAKE) -C $(ROOT)/core project EXACT=1
+	$(XILINX)/Vivado/bin/vivado -mode batch -nojournal -log obj/cpunet/vivado.log \
+		-source netlist/synth_cpu.tcl -tclargs $(abspath $@)
+
+obj/cpunet/v/Vcpu8088: obj/cpunet/cpu8088_net.v netlist/mkwrap.py $(wildcard netlist/prims/*.v) cpu8088x/tb_i8088.cpp
+	python3 -I netlist/mkwrap.py cpu8088 $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv $< \
+		obj/cpunet/cpu8088_net_r.v obj/cpunet/cpu8088_wrap.sv
+	$(VERILATOR) --cc --exe --build -j 0 -O3 --no-timing -Wno-fatal -Wno-lint -Wno-style \
+		-Wno-MULTIDRIVEN -Wno-UNOPTFLAT --top-module cpu8088 -Mdir obj/cpunet/v \
+		-MAKEFLAGS "OPT_FAST=-O1 OPT_GLOBAL=-O1" \
+		-CFLAGS "-std=c++23 -O2 -w -DMOO_USE_ZLIB $(I8088_INC)" -LDFLAGS "-lz" \
+		obj/cpunet/cpu8088_wrap.sv obj/cpunet/cpu8088_net_r.v $(wildcard netlist/prims/*.v) \
+		cpu8088x/tb_i8088.cpp $(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
+		$(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vcpu8088
+
+i8088-netlist: obj/cpunet/v/Vcpu8088
+	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
+	obj/cpunet/v/Vcpu8088 -n $(SST_N) $(I8088FLAGS) $(addprefix $(SST_MOO)/,$(addsuffix .MOO.gz,$(SST_OPS)))
 
 sst-xtce: obj/xtce/sst_xtce
 	python3 -I cpu/singlestep.py fetch 8088_moo $(SST_OPS)
