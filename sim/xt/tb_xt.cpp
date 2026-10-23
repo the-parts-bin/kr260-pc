@@ -68,7 +68,7 @@
 namespace {
 
 constexpr double CLK_HZ = 4 * 14318180.0;   // xt_machine OSC_DIV = 4
-constexpr int FW = 1024, FH = 320;      // frame canvas
+constexpr int FW = 1024, FH = 400;      // frame canvas (350-line EGA modes too)
 
 struct Machine {
 	Vtb_xt top;
