@@ -20,6 +20,13 @@
 // bus activity every CPU clock; run it with the same BIOS image and
 // switches and no option ROMs. The first difference is a timing difference
 // of our machine's devices (docs/M2.md).
+//
+// --checkpoint N (lockstep) forks the whole simulation every N ms of machine
+// time; the children wait as snapshots of both machines (the last three are
+// kept). After a difference the snapshot at least --replay-history clocks
+// before it runs again and prints that many clocks of history (default 2000;
+// the run itself keeps 16). --stop-at C stops at CPU clock C as at a
+// difference.
 
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +41,9 @@
 #include "verilated.h"
 
 #ifdef XTCE_LOCKSTEP
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <array>
 #include <cassert>
 #include <format>
@@ -132,6 +142,9 @@ int main(int argc, char **argv)
 	std::string hd, wav, fd[2];
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
 	bool composite = false;     // CGA picture as on a TV
+	double ckpt_ms = 0;
+	size_t replay_history = 2000;
+	uint64_t stop_at = ~0ull;
 
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
@@ -171,6 +184,12 @@ int main(int argc, char **argv)
 			iotrace = atol(argv[++i]);
 		} else if (a == "--trace" && more) {
 			trace = atol(argv[++i]);
+		} else if (a == "--checkpoint" && more) {
+			ckpt_ms = atof(argv[++i]);
+		} else if (a == "--replay-history" && more) {
+			replay_history = atol(argv[++i]);
+		} else if (a == "--stop-at" && more) {
+			stop_at = strtoull(argv[++i], nullptr, 0);
 		} else if (a[0] != '+') {
 			fprintf(stderr, "unknown argument %s\n", a.c_str());
 			return 2;
@@ -296,6 +315,17 @@ int main(int argc, char **argv)
 	ref->bus_.ext_fdc_dma_read = [&]() { return fdc_dma_byte; };
 	uint64_t cpu_clocks = 0;
 	std::deque<std::string> history;
+	size_t history_max = 16;
+	// Snapshots: forked children blocked on a pipe ('r' replays, EOF quits)
+	struct Checkpoint { pid_t pid; int fd; uint64_t clock; };
+	std::deque<Checkpoint> ckpts;
+	double next_ckpt = ckpt_ms;
+	bool replay = false, diverged = false;
+	uint64_t diverged_at = 0;
+	auto quit_checkpoint = [](const Checkpoint &c) {
+		close(c.fd);
+		waitpid(c.pid, nullptr, 0);
+	};
 	static const char *lk_ts[] = { "Ti", "T1", "T2", "T3", "T4", "Tw" };
 	static const char *lk_bs[] = { "INTA", "IOR", "IOW", "HALT", "CODE", "MEMR", "MEMW", "PASV" };
 	auto fmt_cycle = [&](unsigned phase, bool ale, unsigned addr, unsigned bs, unsigned seg, unsigned mem,
@@ -311,6 +341,41 @@ int main(int argc, char **argv)
 		m.tick();
 #ifdef XTCE_LOCKSTEP
 		if (t.dbg_cpu_ce) {
+			if (ckpt_ms > 0 && m.cycles / CLK_HZ * 1000 >= next_ckpt) {
+				next_ckpt += ckpt_ms;
+				int p[2];
+				fflush(stdout);
+				if (pipe(p) == 0) {
+					const pid_t pid = fork();
+					if (pid == 0) {
+						// The snapshot: only this pipe keeps it waiting
+						close(p[1]);
+						for (const auto &c : ckpts)
+							close(c.fd);
+						ckpts.clear();
+						char cmd;
+						if (read(p[0], &cmd, 1) != 1 || cmd != 'r')
+							_exit(0);
+						close(p[0]);
+						replay = true;
+						ckpt_ms = 0;
+						history_max = replay_history;
+						printf("replay from CPU clock %llu (%.3f ms)\n",
+						       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000);
+					} else if (pid > 0) {
+						close(p[0]);
+						ckpts.push_back({ pid, p[1], cpu_clocks });
+						if (ckpts.size() > 3) {
+							quit_checkpoint(ckpts.front());
+							ckpts.pop_front();
+						}
+					} else {
+						perror("fork");
+						close(p[0]);
+						close(p[1]);
+					}
+				}
+			}
 			// The floppy: DREQ2 as our board took it in this clock's tick,
 			// the data of this clock; IRQ6 after the clock (as our PIC)
 			fdc_port_data = uint8_t(t.dbg_cpu >> 11);
@@ -362,11 +427,11 @@ int main(int argc, char **argv)
 			};
 			history.push_back(std::format("clock {:9}  {}\n        ref {}\n        rtl {}", cpu_clocks, rf,
 						      fmt_cga(rcga), fmt_cga(t.dbg_cga)));
-			if (history.size() > 16)
+			if (history.size() > history_max)
 				history.pop_front();
-			if (uint64_t(t.dbg_cga) != rcga || uint64_t(t.dbg_cga2) != rcga2) {
-				printf("first CGA difference at CPU clock %llu (%.3f ms)\n    ref %s\n    rtl %s\n",
-				       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000, fmt_cga(rcga).c_str(),
+			if (uint64_t(t.dbg_cga) != rcga || uint64_t(t.dbg_cga2) != rcga2 || cpu_clocks == stop_at) {
+				printf("%s at CPU clock %llu (%.3f ms)\n    ref %s\n    rtl %s\n",
+				       cpu_clocks == stop_at ? "stop" : "first CGA difference", (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000, fmt_cga(rcga).c_str(),
 				       fmt_cga(t.dbg_cga).c_str());
 				printf("    ref %s\n    rtl %s\n", fmt_cga2(rcga2).c_str(), fmt_cga2(t.dbg_cga2).c_str());
 				for (int r = 0; r < 18; r++)
@@ -377,6 +442,8 @@ int main(int argc, char **argv)
 				printf("\n");
 				for (const auto &l : history)
 					printf("    ref %s\n", l.c_str());
+				diverged = true;
+				diverged_at = cpu_clocks;
 				break;
 			}
 			if (rtl != rf) {
@@ -386,6 +453,8 @@ int main(int argc, char **argv)
 				for (const auto &l : history)
 					printf("    ref %s\n", l.c_str());
 				printf("    rtl clock %9llu  %s\n", (unsigned long long)cpu_clocks, rtl.c_str());
+				diverged = true;
+				diverged_at = cpu_clocks;
 				break;
 			}
 			cpu_clocks++;
@@ -523,6 +592,25 @@ int main(int argc, char **argv)
 		}
 	}
 	printf("%.0f ms, %d frames, POST %02x\n", m.cycles / CLK_HZ * 1000, nframes, post);
+#ifdef XTCE_LOCKSTEP
+	if (replay) {
+		// A forked copy: the exit handlers would wait for threads it lacks
+		fflush(stdout);
+		_exit(0);
+	}
+	if (diverged && !ckpts.empty()) {
+		// The latest snapshot far enough back for the long history
+		auto c = ckpts.begin();
+		for (auto i = ckpts.begin(); i != ckpts.end(); ++i)
+			if (i->clock + replay_history <= diverged_at)
+				c = i;
+		fflush(stdout);
+		if (write(c->fd, "r", 1) != 1)
+			perror("checkpoint");
+	}
+	for (const auto &c : ckpts)
+		quit_checkpoint(c);
+#endif
 	if (!frames.empty())
 		write_ppm(frames + "/last.ppm", frame, FW, FH);
 	if (!wav.empty()) {

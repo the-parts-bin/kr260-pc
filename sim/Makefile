@@ -259,8 +259,12 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 
 # Machine lockstep: the cycle-exact CPU's machine (with XTCE-Blue's RAM size)
 # against XTCE-Blue's XT, compared every CPU clock (tb_xt.cpp, docs/M2.md):
-#   make xt-lockstep [LOCK_MS=3000] [LOCK_FD0=floppy.img]
+#   make xt-lockstep [LOCK_MS=3000] [LOCK_FD0=floppy.img] [LOCK_CKPT=2000]
+# LOCK_CKPT: ms of machine time between snapshots for the replay of the
+# clocks before a difference (0: none)
 LOCK_MS ?= 3000
+LOCK_CKPT ?= 2000
+LOCK_OBJ ?= obj/xtl
 XTCE_BIOS := out/xtce_glabios.rom
 
 $(XTCE_BIOS): $(XTCEB)/core/bios.h
@@ -269,20 +273,20 @@ $(XTCE_BIOS): $(XTCEB)/core/bios.h
 		b=s[s.index("{",i)+1:s.index("}",i)]; \
 		open(sys.argv[2],"wb").write(bytes(int(x,0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+",b)))' $< $@
 
-obj/xtl/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
-	mkdir -p obj/xtl
+$(LOCK_OBJ)/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
+	mkdir -p $(LOCK_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
 		-GRAM_BYTES=753664 -GHAS_MDA=0 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
-		--top-module tb_xt -Mdir obj/xtl $(filter-out %.svh,$(XT_RTL)) \
+		--top-module tb_xt -Mdir $(LOCK_OBJ) $(filter-out %.svh,$(XT_RTL)) \
 		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
 		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vtb_xt
 
-xt-lockstep: obj/xtl/Vtb_xt $(XTCE_BIOS) $(FONT)
+xt-lockstep: $(LOCK_OBJ)/Vtb_xt $(XTCE_BIOS) $(FONT)
 	mkdir -p out/xtl
-	cd obj/xtl && ./Vtb_xt --rom ../../$(XTCE_BIOS)@fe000 --font $(FONT) --sw1 6d --ms $(LOCK_MS) \
-		--frames ../../out/xtl --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0))) $(LOCK_FLAGS)
+	cd $(LOCK_OBJ) && ./Vtb_xt --rom $(abspath $(XTCE_BIOS))@fe000 --font $(FONT) --sw1 6d --ms $(LOCK_MS) \
+		--checkpoint $(LOCK_CKPT) --frames $(abspath out/xtl) --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0))) $(LOCK_FLAGS)
 
 # The same machine with the cycle-exact CPU (EXACT_CPU)
 obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
