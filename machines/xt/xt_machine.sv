@@ -12,7 +12,8 @@
 //
 // Memory map: 00000-9FFFF RAM, B8000-BFFFF CGA (16 KiB, mirrored),
 // C8000-CFFFF option ROM (32 KiB), F0000-FFFFF system ROM (64 KiB);
-// with HAS_EGA, the EGA instead of the CGA and its ROM at C0000-C3FFF;
+// with HAS_EGA, the EGA instead of the CGA and its ROM at C0000-C3FFF; with
+// HAS_VGA, the VGA and its ROM at C0000-C7FFF;
 // B0000-B7FFF Hercules (B8000-BFFFF too when its second page is enabled).
 // ROMs and the fonts are written by the host through the load port (ld_*):
 //   ld_font = 0: ld_addr is a physical address in RAM or a ROM area
@@ -54,7 +55,9 @@ module xt_machine #(
     parameter bit HAS_MDA = 1,
     // An EGA (rtl/video/ega) in place of the CGA: ports 3B0-3DF, memory
     // A0000-BFFFF by its memory map, its ROM at C0000-C3FFF, IRQ2
-    parameter bit HAS_EGA = 0
+    parameter bit HAS_EGA = 0,
+    // The VGA (the same card, VGA mode) in place of the CGA, its ROM 32K
+    parameter bit HAS_VGA = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -372,9 +375,11 @@ module xt_machine #(
     logic mda_mem_sel;                                  // Hercules claims it
     wire sel_mda  = HAS_MDA && sel_b0 && mda_mem_sel;
     logic ega_mem_sel, ega_io_sel;                      // the EGA claims it
-    wire sel_ega  = HAS_EGA && ega_mem_sel && !sel_mda;
-    wire sel_cga  = !HAS_EGA && cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
-    wire sel_rome = HAS_EGA && cyc_addr[19:14] == 6'b110000; // C0000-C3FFF
+    localparam bit EGAVGA = HAS_EGA || HAS_VGA;
+    wire sel_ega  = EGAVGA && ega_mem_sel && !sel_mda;
+    wire sel_cga  = !EGAVGA && cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
+    wire sel_rome = HAS_VGA ? cyc_addr[19:15] == 5'b11000                // C0000-C7FFF
+                            : HAS_EGA && cyc_addr[19:14] == 6'b110000;  // C0000-C3FFF
     wire sel_romc = cyc_addr[19:15] == 5'b11001;        // C8000-CFFFF
     wire sel_romf = cyc_addr[19:16] == 4'hf;            // F0000-FFFFF
 
@@ -385,8 +390,8 @@ module xt_machine #(
     wire sel_ppi  = port[9:4] == 6'h06;
     wire sel_page = port[9:4] == 6'h08;
     wire sel_nmi  = port[9:4] == 6'h0a;
-    wire sel_cgai = !HAS_EGA && port[9:4] == 6'h3d;
-    wire sel_egai = HAS_EGA && port[9:4] >= 6'h3b && port[9:4] <= 6'h3d;
+    wire sel_cgai = !EGAVGA && port[9:4] == 6'h3d;
+    wire sel_egai = EGAVGA && port[9:4] >= 6'h3b && port[9:4] <= 6'h3d;
     wire sel_mdai = HAS_MDA && port[9:4] == 6'h3b;
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
     wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
@@ -428,16 +433,18 @@ module xt_machine #(
         romf_q <= rom_f[cyc_addr[15:0]];
     end
 
-    // The EGA's ROM (16K at C0000)
+    // The EGA's ROM (16K at C0000) or the VGA's (32K)
     generate
-    if (HAS_EGA) begin : g_rome
-        logic [7:0] rom_e [0:16'h3fff];
+    if (EGAVGA) begin : g_rome
+        localparam int ROME = HAS_VGA ? 32768 : 16384;
+        logic [7:0] rom_e [0:ROME-1];
         initial
-            for (int i = 0; i < 16384; i++) rom_e[i] = 8'hff;
+            for (int i = 0; i < ROME; i++) rom_e[i] = 8'hff;
         always_ff @(posedge clk) begin
-            if (ld_we && !ld_font && ld_addr[19:14] == 6'b110000)
-                rom_e[ld_addr[13:0]] <= ld_data;
-            rome_q <= rom_e[cyc_addr[13:0]];
+            if (ld_we && !ld_font && ld_addr[19:15] == 5'b11000 &&
+                (HAS_VGA || !ld_addr[14]))
+                rom_e[ld_addr[14:0] & 15'(ROME - 1)] <= ld_data;
+            rome_q <= rom_e[cyc_addr[14:0] & 15'(ROME - 1)];
         end
     end else begin : g_no_rome
         assign rome_q = 8'hff;
@@ -742,13 +749,23 @@ module xt_machine #(
     always_ff @(posedge clk)
         {mda_ce, mda_phase} <= {1'b0, mda_phase} + {1'b0, MDA_INC};
 
+    // VGA dot clocks: 25.175 and 28.322 MHz, the same way
+    localparam logic [31:0] VGA25_INC = 32'(longint'(25.175e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    localparam logic [31:0] VGA28_INC = 32'(longint'(28.322e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] vga25_phase, vga28_phase;
+    logic        vga25_ce, vga28_ce;
+    always_ff @(posedge clk) begin
+        {vga25_ce, vga25_phase} <= {1'b0, vga25_phase} + {1'b0, VGA25_INC};
+        {vga28_ce, vga28_phase} <= {1'b0, vga28_phase} + {1'b0, VGA28_INC};
+    end
+
     logic        c_ce, c_hs, c_vs, c_blank, h_ce, h_hs, h_vs, h_blank;
     logic [23:0] c_rgb, h_rgb;
     logic  [7:0] mda_io_q, mda_mem_q, ega_io_q, ega_mem_q;
     logic        ega_irq;
 
     generate
-    if (HAS_EGA) begin : g_ega
+    if (EGAVGA) begin : g_ega
         // Writes as one pulse (the attribute controller's flip-flop toggles
         // on each); reads as levels (loading the latches again from the
         // same address changes nothing)
@@ -757,8 +774,9 @@ module xt_machine #(
         assign dbg_crtc = 0;
         assign cga_io_q = 8'hff;
         assign cga_mem_q = 8'hff;
-        ega ega_card (
+        ega #(.VGA(HAS_VGA)) ega_card (
             .clk(clk), .rst(rst), .dce14(osc_ce), .dce16(mda_ce),
+            .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_egai && (EXACT_CPU ? x_io_wr && cpu_ce_pos : io_wr && wr_cnt == 2)),
             .io_rd(sel_egai && (EXACT_CPU ? x_io_rd : io_rd)),
             .io_a(port[9:0]), .io_wdata(EXACT_CPU ? wr_data_x : wr_data),

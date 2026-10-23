@@ -29,8 +29,9 @@
 // 6-bit colours (EGA) or DAC indices (VGA; in 256-colour mode a byte per
 // pixel, each half through the palette). A character comes out two
 // character clocks after its fetch, the display enable delayed by one plus
-// the display enable skew (CRTC 3 bits 5-6, 1 in the standard modes) to
-// match.
+// the display enable skew (CRTC 3 bits 5-6, 1 in the EGA's standard modes)
+// to match; the VGA ignores the skew (FreeVGA: "always programmed to 0",
+// IBM: "not adjustable") and delays it by two.
 //
 // Video RAM is one 64K x 32 RAM, a byte per plane: the CPU path on one port,
 // the display fetch (all four planes at once) on the other.
@@ -739,7 +740,8 @@ module ega #(
         logic [3:0] w;
         w = dots8 ? 4'd8 : 4'd9;
         k = 5'(dot) + 5'(pan);
-        of = cf[1 + deskew];
+        // (the VGA ignores the display enable skew: FreeVGA, IBM)
+        of = VGA ? cf[2] : cf[1 + deskew];
         if (k < 5'(w))
             cidx = s_dots[k[3:0]];
         else

@@ -23,11 +23,16 @@
 #   make vga [VGA_FLAGS="--seed 2"]
 #                    the VGA's CPU side (rtl/video/ega, VGA=1) against 86Box's
 #                    VGA memory paths, its registers and DAC
+#   make vga-display the VGA's picture against MartyPC's in modes 13h, 12h and
+#                    3 (out/vga)
 #   make ega-display the EGA's picture against MartyPC's in modes 10h, 0Dh,
 #                    4 and 3
 #   make xt-ega      the XT machine with the EGA (HAS_EGA): GLaBIOS runs a test
 #                    ROM at C0000 (ega/egatest.asm) that draws through the
 #                    EGA's write and read modes (out/xte)
+#   make xt-vga [VGA_MS=12000]
+#                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
+#                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
 #                    (out/ega: rtl_*.ppm, marty_*.ppm)
 #   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
@@ -73,7 +78,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: i8088-netlist shell composite ega vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -122,6 +127,17 @@ obj/vga/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_vga.cpp
 
 vga: obj/vga/Vega
 	obj/vga/Vega $(VGA_FLAGS)
+
+obj/vgad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_vga_disp.cpp $(MARTY_LIB)
+	mkdir -p obj/vgad
+	$(VERILATOR) $(VFLAGS) -GVGA=1 --top-module ega -Mdir obj/vgad $(ROOT)/rtl/video/ega/ega.sv \
+		ega/tb_vga_disp.cpp $(abspath $(MARTY_LIB)) -LDFLAGS "-lbz2 -lpthread -ldl -lm" -o Vega
+
+vga-display: obj/vgad/Vega $(FONT)
+	mkdir -p out/vga
+	obj/vgad/Vega --mode 13 --out out/vga
+	obj/vgad/Vega --mode 12 --out out/vga
+	obj/vgad/Vega --mode 3 --font $(FONT) --out out/vga
 
 obj/egad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega_disp.cpp $(MARTY_LIB)
 	mkdir -p obj/egad
@@ -374,6 +390,25 @@ xt-ega: obj/xte/Vtb_xt obj/xtxe/Vtb_xt $(BIOS) $(FONT) out/egatest.rom
 		--sw1 0c --warm --ms 1500 --frames ../../out/xte --every 10
 	cd obj/xtxe && ./Vtb_xt --rom $(BIOS)@fe000 --rom ../../out/egatest.rom@c0000 --font $(FONT) \
 		--sw1 0c --warm --ms 1500 --frames ../../out/xtxe --every 10
+
+# The XT with the VGA
+VGABIOS := $(CACHE)/martypc/install/media/roms/VGA/BOCHS-VGABIOS.bin
+VGA_MS ?= 12000
+obj/xtv/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
+	mkdir -p obj/xtv
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GHAS_VGA=1 \
+		--top-module tb_xt -Mdir obj/xtv $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+	cp $(PCXT)/8088/mcl86_ucode.mem obj/xtv/
+
+$(VGABIOS):
+	$(ROOT)/scripts/fetch.sh martypc
+
+xt-vga: obj/xtv/Vtb_xt $(BIOS) $(FONT) $(XUB) $(VGABIOS) $(ROOT)/tools/dosimg/out/freedos.img
+	mkdir -p out/xtv
+	cd obj/xtv && ./Vtb_xt --rom $(BIOS)@fe000 --rom $(XUB)@c8000 --rom $(VGABIOS)@c0000 \
+		--font $(FONT) --sw1 0c --warm --hd $(abspath $(ROOT)/tools/dosimg/out/freedos.img) --ms $(VGA_MS) \
+		--frames ../../out/xtv --every 50
 
 # Machine lockstep: the cycle-exact CPU's machine (with XTCE-Blue's RAM size)
 # against XTCE-Blue's XT, compared every CPU clock (tb_xt.cpp, docs/M2.md):
