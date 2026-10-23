@@ -20,6 +20,9 @@
 #                    the EGA's CPU side (rtl/video/ega) against MartyPC's EGA
 #                    and 86Box's memory mapping: random register and memory
 #                    operations (docs/M3.md)
+#   make vga [VGA_FLAGS="--seed 2"]
+#                    the VGA's CPU side (rtl/video/ega, VGA=1) against 86Box's
+#                    VGA memory paths, its registers and DAC
 #   make ega-display the EGA's picture against MartyPC's in modes 10h, 0Dh,
 #                    4 and 3
 #   make xt-ega      the XT machine with the EGA (HAS_EGA): GLaBIOS runs a test
@@ -70,7 +73,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: i8088-netlist shell composite ega ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: i8088-netlist shell composite ega vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -111,6 +114,14 @@ obj/ega/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega.cpp $(MARTY_LIB)
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
+
+obj/vga/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_vga.cpp
+	mkdir -p obj/vga
+	$(VERILATOR) $(VFLAGS) -GVGA=1 --top-module ega -Mdir obj/vga $(ROOT)/rtl/video/ega/ega.sv \
+		ega/tb_vga.cpp -o Vega
+
+vga: obj/vga/Vega
+	obj/vga/Vega $(VGA_FLAGS)
 
 obj/egad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega_disp.cpp $(MARTY_LIB)
 	mkdir -p obj/egad

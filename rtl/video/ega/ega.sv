@@ -1,38 +1,53 @@
-// IBM EGA (docs/M3.md), structured after its chips: sequencer, CRTC,
-// graphics controller (two chips on the card, one unit here), attribute
-// controller, with 256K of video RAM (four 64K planes).
+// IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md), structured after the
+// EGA's chips: sequencer, CRTC, graphics controller (two chips on the card,
+// one unit here), attribute controller, with 256K of video RAM (four 64K
+// planes); the VGA adds the DAC.
 //
 // The CPU side: the I/O registers, and the CPU's reads and writes of video
 // memory through the graphics controller (rotate, set/reset, logic
 // function, bit mask, the latches, colour compare) and the sequencer (map
 // mask, odd/even). The CPU address mapping is the hardware's as 86Box has
-// it from the card's schematics: in chain odd/even mode CPU A0 picks the
-// even or odd plane and is itself replaced by the inverted page bit
-// (miscellaneous output bit 5), or by A16 with the 128K map. MartyPC (the
-// golden model of the rest) keeps A0 there.
+// it: on the EGA (from the card's schematics) in chain odd/even mode CPU A0
+// picks the even or odd plane and is itself replaced by the inverted page
+// bit (miscellaneous output bit 5), or by A16 with the 128K map; on the VGA
+// odd/even clears A0, and chain 4 picks the plane with A1-A0 and clears
+// them (86Box's vid_svga.c, which also loads the latches from the CPU's
+// address itself, before either). MartyPC (the golden model of the rest)
+// keeps A0 there.
 //
-// The display: the dot clock (14.318 or 16.257 MHz) divided into
-// characters of 8 or 9 dots (twice as long with the half dot clock) by the
-// sequencer; the CRTC counts characters, scan lines and character rows and
-// gives the memory address of each character; the fetch reads the four
-// planes there (and in text modes the glyph row from plane 2); the
-// serialiser and the attribute controller turn them into 6-bit colours. A
-// character comes out two character clocks after its fetch, the display
-// enable delayed by one plus the display enable skew (CRTC 3 bits 5-6, 1 in
-// the standard modes) to match.
+// The VGA's further registers: all readable, the attribute controller's
+// colour select, the CRTC's wider fields (10-bit vertical, 6-bit end of
+// horizontal blanking), scan doubling, doubleword addressing, the register
+// protection, the DAC (256 x 18 bits, pel mask) and write mode 3.
+//
+// The display: the dot clock (EGA: 14.318 or 16.257 MHz, VGA: 25.175 or
+// 28.322 MHz) divided into characters of 8 or 9 dots (twice as long with
+// the half dot clock) by the sequencer; the CRTC counts characters, scan
+// lines and character rows and gives the memory address of each character;
+// the fetch reads the four planes there (and in text modes the glyph row
+// from plane 2); the serialiser and the attribute controller turn them into
+// 6-bit colours (EGA) or DAC indices (VGA; in 256-colour mode a byte per
+// pixel, each half through the palette). A character comes out two
+// character clocks after its fetch, the display enable delayed by one plus
+// the display enable skew (CRTC 3 bits 5-6, 1 in the standard modes) to
+// match.
 //
 // Video RAM is one 64K x 32 RAM, a byte per plane: the CPU path on one port,
 // the display fetch (all four planes at once) on the other.
 
 module ega #(
+    parameter bit VGA = 0,
     parameter logic [3:0] SWITCHES = 4'b1001    // EGA, enhanced colour monitor
 ) (
     input  wire         clk,
     input  wire         rst,
-    input  wire         dce14,          // 14.31818 MHz dot clock enable
-    input  wire         dce16,          // 16.257 MHz dot clock enable
+    input  wire         dce14,          // EGA: 14.31818 MHz dot clock enable
+    input  wire         dce16,          // EGA: 16.257 MHz
+    input  wire         dce25,          // VGA: 25.175 MHz
+    input  wire         dce28,          // VGA: 28.322 MHz
 
     // CPU I/O: ports 3B0-3DF. io_sel: the card answers a read of io_a.
+    // Reads may be levels: side effects happen on the first cycle.
     input  wire         io_wr,
     input  wire         io_rd,
     input  wire   [9:0] io_a,
@@ -41,7 +56,8 @@ module ega #(
     output logic        io_sel,
 
     // CPU memory, A0000-BFFFF. mem_sel: the card decodes mem_a (with the
-    // RAM enabled); mem_rdata is valid two cycles after mem_rd.
+    // RAM enabled); mem_rdata is valid three cycles after mem_rd rises (a
+    // level is fine).
     input  wire         mem_wr,
     input  wire         mem_rd,
     input  wire  [19:0] mem_a,
@@ -77,16 +93,25 @@ module ega #(
     logic       ac_ff;                  // attribute controller: 0 address, 1 data
     logic [5:0] ac_a;                   // bit 5: palette address source
     logic [5:0] ac_pal [0:15];
-    logic [7:0] ac_mode, ac_overscan, ac_plane_en, ac_pan;
+    logic [7:0] ac_mode, ac_overscan, ac_plane_en, ac_pan, ac_csel;
     logic [4:0] crtc_a;                 // CRTC (3x4/3x5)
     logic [7:0] crtc [0:24];
+    logic       vga_en;                 // VGA: video subsystem enable (3C3)
+    // VGA DAC: pel mask, write and read index, the component (0-2) of the
+    // entry being written or read, the state (3C7: 0 written 3C8, 3 3C7)
+    logic [7:0]  dac_mask, dac_wi, dac_ri;
+    logic [1:0]  dac_wc, dac_rc, dac_state;
+    logic [11:0] dac_rg;                // red and green, written
+    logic [17:0] dac [0:255];
+    logic [7:0]  dac_rq;                // the component read
 
     wire colour = misc[0];              // CRTC and status at 3Dx, else 3Bx
     wire [9:0] crtc_base = colour ? 10'h3d0 : 10'h3b0;
 
     wire [3:0] map_mask    = seq[2][3:0];
-    wire       ext_mem     = seq[4][1]; // more than 64K installed
+    wire       ext_mem     = VGA || seq[4][1];     // more than 64K installed
     wire       seq_oe      = !seq[4][2];// odd/even writes
+    wire       chain4      = VGA && seq[4][3];
     wire [3:0] set_reset   = gc[0][3:0];
     wire [3:0] en_set_reset= gc[1][3:0];
     wire [3:0] col_cmp     = gc[2][3:0];
@@ -97,10 +122,21 @@ module ega #(
     wire       read_mode   = gc[5][3];
     wire       gc_oe       = gc[5][4];  // odd/even reads
     wire       cga_shift   = gc[5][5];  // serialiser: CGA 2-bit pixels
+    wire       shift256    = VGA && gc[5][6];      // serialiser: 8-bit pixels
     wire       chain_oe    = gc[6][1];
     wire [1:0] mem_map     = gc[6][3:2];
     wire [3:0] col_dc      = gc[7][3:0];
     wire [7:0] bit_mask    = gc[8];
+
+    // VGA: CRTC registers 0-7 are write-protected by 11h bit 7 (but for
+    // 7's line compare bit)
+    wire crtc_protect = VGA && crtc[17][7];
+
+    // Reads: side effects (the DAC) once, on the first cycle of a read
+    logic io_rd_d;
+    always_ff @(posedge clk)
+        io_rd_d <= io_rd;
+    wire io_rd_first = io_rd && !io_rd_d;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -121,11 +157,21 @@ module ega #(
             ac_overscan <= 0;
             ac_plane_en <= 0;
             ac_pan <= 0;
+            ac_csel <= 0;
+            vga_en <= 1;
+            dac_mask <= 8'hff;
+            dac_wi <= 0;
+            dac_ri <= 0;
+            dac_wc <= 0;
+            dac_rc <= 0;
+            dac_state <= 0;
         end else begin
             if (io_wr)
                 casez (io_a)
                 10'h3c0, 10'h3c1:
-                    if (!ac_ff) begin
+                    if (io_a == 10'h3c1 && VGA)
+                        ;                       // VGA: read only
+                    else if (!ac_ff) begin
                         ac_a <= io_wdata[5:0];
                         ac_ff <= 1;
                     end else begin
@@ -138,34 +184,78 @@ module ega #(
                             5'h11: ac_overscan <= io_wdata;
                             5'h12: ac_plane_en <= io_wdata;
                             5'h13: ac_pan <= io_wdata;
+                            5'h14: if (VGA) ac_csel <= io_wdata;
                             default: ;
                             endcase
                         ac_ff <= 0;
                     end
                 10'h3c2: misc <= io_wdata;
+                10'h3c3: if (VGA) vga_en <= io_wdata[0];
                 10'h3c4: seq_a <= io_wdata[4:0];
                 10'h3c5: if (seq_a < 5) seq[seq_a[2:0]] <= io_wdata;
+                10'h3c6: if (VGA) dac_mask <= io_wdata;
+                10'h3c7: if (VGA) begin
+                    dac_ri <= io_wdata;
+                    dac_rc <= 0;
+                    dac_state <= 2'd3;
+                end
+                10'h3c8: if (VGA) begin
+                    dac_wi <= io_wdata;
+                    dac_wc <= 0;
+                    dac_state <= 2'd0;
+                end
+                10'h3c9: if (VGA) begin
+                    case (dac_wc)
+                    2'd0: dac_rg[11:6] <= io_wdata[5:0];
+                    2'd1: dac_rg[5:0] <= io_wdata[5:0];
+                    default: begin
+                        dac[dac_wi] <= {dac_rg, io_wdata[5:0]};
+                        dac_wi <= dac_wi + 1'b1;
+                    end
+                    endcase
+                    dac_wc <= dac_wc == 2'd2 ? 2'd0 : dac_wc + 1'b1;
+                end
                 10'h3ce: gc_a <= io_wdata[3:0];
                 10'h3cf: if (gc_a < 9) gc[gc_a] <= io_wdata;
                 default:
                     if (io_a == crtc_base + 4)
                         crtc_a <= io_wdata[4:0];
                     else if (io_a == crtc_base + 5) begin
-                        if (crtc_a < 25)
-                            crtc[crtc_a] <= io_wdata;
+                        if (crtc_a < 25) begin
+                            if (crtc_protect && crtc_a < 7)
+                                ;
+                            else if (crtc_protect && crtc_a == 7)
+                                crtc[7][4] <= io_wdata[4];
+                            else
+                                crtc[crtc_a] <= io_wdata;
+                        end
                     end else if (io_a == crtc_base + 10)
                         feature <= io_wdata[1:0];
                 endcase
             // Input status 1 resets the attribute controller's flip-flop
             if (io_rd && io_a == crtc_base + 10)
                 ac_ff <= 0;
+            // VGA DAC reads: the component, then the next
+            if (VGA && io_rd_first && io_a == 10'h3c9) begin
+                case (dac_rc)
+                2'd0: dac_rq <= {2'b00, dac[dac_ri][17:12]};
+                2'd1: dac_rq <= {2'b00, dac[dac_ri][11:6]};
+                default: dac_rq <= {2'b00, dac[dac_ri][5:0]};
+                endcase
+                if (dac_rc == 2'd2) begin
+                    dac_rc <= 0;
+                    dac_ri <= dac_ri + 1'b1;
+                end else
+                    dac_rc <= dac_rc + 1'b1;
+            end
         end
     end
 
     // ---------------------------------------------------------------------
     // CPU memory: the mapping
 
-    logic [15:0] cpu_off;
+    logic [15:0] cpu_off;               // where the data goes or comes from
+    logic [15:0] latch_off;             // where reads load the latches
     always_comb begin
         mem_sel = 0;
         case (mem_map)
@@ -174,21 +264,32 @@ module ega #(
         2'd2: mem_sel = mem_a[19:15] == 5'b10110;       // B0000, 32K
         2'd3: mem_sel = mem_a[19:15] == 5'b10111;       // B8000, 32K
         endcase
-        mem_sel = mem_sel && misc[1];
+        mem_sel = mem_sel && misc[1] && (!VGA || vga_en);
         cpu_off = mem_map[1] ? {1'b0, mem_a[14:0]} : mem_a[15:0];
-        if (chain_oe)
-            cpu_off[0] = mem_map == 0 ? mem_a[16] : !misc[5];
-        if (!ext_mem)
-            cpu_off[15:14] = 0;
+        latch_off = cpu_off;
+        if (VGA) begin
+            // Writes: odd/even by the sequencer; reads by the graphics
+            // controller; chain 4 for both
+            if (chain4)
+                cpu_off[1:0] = 0;
+            else if (mem_wr ? seq_oe : gc_oe)
+                cpu_off[0] = 0;
+        end else begin
+            if (chain_oe)
+                cpu_off[0] = mem_map == 0 ? mem_a[16] : !misc[5];
+            if (!ext_mem)
+                cpu_off[15:14] = 0;
+            latch_off = cpu_off;
+        end
     end
 
     // Write data per plane (the graphics controller)
-    function automatic logic [7:0] logic_fn(logic [7:0] d, logic [7:0] latch);
+    function automatic logic [7:0] logic_fn(logic [7:0] d, logic [7:0] latch, logic [7:0] mask);
         case (rot_fn)
-        2'd0: return (d & bit_mask) | (latch & ~bit_mask);
-        2'd1: return (d | ~bit_mask) & latch;
-        2'd2: return (d & bit_mask) | latch;
-        default: return (d & bit_mask) ^ latch;
+        2'd0: return (d & mask) | (latch & ~mask);
+        2'd1: return (d | ~mask) & latch;
+        2'd2: return (d & mask) | latch;
+        default: return (d & mask) ^ latch;
         endcase
     endfunction
 
@@ -198,14 +299,19 @@ module ega #(
     always_comb begin
         logic [7:0] rot;
         rot = 8'((({mem_wdata, mem_wdata}) >> rot_count));
-        wr_en = map_mask & (seq_oe ? (4'b0101 << mem_a[0]) : 4'hf);
+        if (chain4)
+            wr_en = map_mask & (4'b0001 << mem_a[1:0]);
+        else
+            wr_en = map_mask & (seq_oe ? (4'b0101 << mem_a[0]) : 4'hf);
         for (int p = 0; p < 4; p++)
             case (write_mode)
-            2'd0: wr_q[p*8 +: 8] = logic_fn(en_set_reset[p] ? {8{set_reset[p]}} : rot, latch[p]);
+            2'd0: wr_q[p*8 +: 8] = logic_fn(en_set_reset[p] ? {8{set_reset[p]}} : rot, latch[p], bit_mask);
             2'd1: wr_q[p*8 +: 8] = latch[p];
-            default: wr_q[p*8 +: 8] = logic_fn({8{mem_wdata[p]}}, latch[p]);
+            2'd2: wr_q[p*8 +: 8] = logic_fn({8{mem_wdata[p]}}, latch[p], bit_mask);
+            // VGA: set/reset through the bit mask and the rotated data
+            default: wr_q[p*8 +: 8] = logic_fn({8{set_reset[p]}}, latch[p], bit_mask & rot);
             endcase
-        if (write_mode == 2'd3)
+        if (write_mode == 2'd3 && !VGA)
             wr_en = 0;
     end
 
@@ -215,7 +321,8 @@ module ega #(
     (* ram_style = "block" *) logic [31:0] vram [0:65535];
     logic [31:0] cpu_q, disp_q;
     logic [15:0] disp_a;
-    wire  [15:0] cpu_ram_a = test_en ? test_a : cpu_off;
+    logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read
+    wire  [15:0] cpu_ram_a = test_en ? test_a : rd_st == 2'd1 ? latch_off : cpu_off;
     always_ff @(posedge clk) begin
         if (mem_wr && mem_sel)
             for (int p = 0; p < 4; p++)
@@ -227,34 +334,67 @@ module ega #(
         disp_q <= vram[disp_a];
     assign test_q = cpu_q;
 
-    // Reads: the latches load from all planes, then read mode 0 returns one
-    // plane (odd/even: the pair's plane by A0), read mode 1 the colour
-    // compare
-    logic       rd_d;
-    logic       rd_a0;
+    // Reads, once per read (a level is fine): the data from cpu_off, then
+    // the latches from latch_off (the same on the EGA); read mode 0 returns
+    // one plane (odd/even: the pair's plane by A0, chain 4: by A1-A0), read
+    // mode 1 the colour compare
+    logic       rd_lvl;
+    logic [1:0] rd_a;
     always_ff @(posedge clk) begin
-        rd_d <= mem_rd && mem_sel;
-        rd_a0 <= mem_a[0];
-        if (rd_d) begin
+        rd_lvl <= mem_rd && mem_sel;
+        case (rd_st)
+        2'd0:
+            if (mem_rd && mem_sel && !rd_lvl) begin
+                rd_st <= 2'd1;
+                rd_a <= mem_a[1:0];
+            end
+        2'd1: begin
+            // cpu_q: the data's address
             logic [7:0] diff;
-            for (int p = 0; p < 4; p++)
-                latch[p] <= cpu_q[p*8 +: 8];
+            logic [1:0] plane;
             diff = 0;
             for (int p = 0; p < 4; p++)
                 diff |= (cpu_q[p*8 +: 8] ^ {8{col_cmp[p]}}) & {8{col_dc[p]}};
+            if (chain4)
+                plane = rd_a;
+            else if (gc_oe)
+                plane = {read_map[1], rd_a[0]};
+            else
+                plane = read_map;
+            // (read mode 1 compares the latches, loaded next)
+            if (!read_mode)
+                mem_rdata <= cpu_q[{plane, 3'b000} +: 8];
+            rd_st <= 2'd2;
+        end
+        default: begin
+            // cpu_q: the latches' address
+            logic [7:0] diff;
+            diff = 0;
+            for (int p = 0; p < 4; p++) begin
+                latch[p] <= cpu_q[p*8 +: 8];
+                diff |= (cpu_q[p*8 +: 8] ^ {8{col_cmp[p]}}) & {8{col_dc[p]}};
+            end
             if (read_mode)
                 mem_rdata <= ~diff;
-            else
-                mem_rdata <= cpu_q[{gc_oe ? {read_map[1], rd_a0} : read_map, 3'b000} +: 8];
+            rd_st <= 2'd0;
         end
+        endcase
+        if (rst)
+            rd_st <= 0;
     end
 
     // ---------------------------------------------------------------------
     // Sequencer: dots and characters
 
-    wire       dce     = misc[3:2] == 2'b01 ? dce16 : dce14;
+    logic dce;
+    always_comb
+        if (VGA)
+            dce = misc[3:2] == 2'b01 ? dce28 : dce25;
+        else
+            dce = misc[3:2] == 2'b01 ? dce16 : dce14;
     wire       dots8   = seq[1][0];     // else 9-dot characters
     wire       half    = seq[1][3];     // dot clock / 2
+    wire       screen_off = VGA && seq[1][5];
     logic      hph;                     // half clock phase
     logic [3:0] dot;                    // dot within the character
     wire       pce     = dce && (!half || hph);   // a pixel
@@ -273,32 +413,54 @@ module ega #(
     // ---------------------------------------------------------------------
     // CRTC
 
-    wire [8:0] vt  = {crtc[7][0], crtc[6]};
-    wire [8:0] vde = {crtc[7][1], crtc[18]};
-    wire [8:0] vrs = {crtc[7][2], crtc[16]};
-    wire [8:0] svb = {crtc[7][3], crtc[21]};
-    wire [8:0] lcmp = {crtc[7][4], crtc[24]};
+    logic [9:0] vt, vde, vrs, svb, lcmp;
+    logic [7:0] htot;                   // the last character of a line
+    always_comb
+        if (VGA) begin
+            vt   = {crtc[7][5], crtc[7][0], crtc[6]};
+            vde  = {crtc[7][6], crtc[7][1], crtc[18]};
+            vrs  = {crtc[7][7], crtc[7][2], crtc[16]};
+            svb  = {crtc[9][5], crtc[7][3], crtc[21]};
+            lcmp = {crtc[9][6], crtc[7][4], crtc[24]};
+            htot = crtc[0] + 8'd4;
+        end else begin
+            vt   = {1'b0, crtc[7][0], crtc[6]};
+            vde  = {1'b0, crtc[7][1], crtc[18]};
+            vrs  = {1'b0, crtc[7][2], crtc[16]};
+            svb  = {1'b0, crtc[7][3], crtc[21]};
+            lcmp = {1'b0, crtc[7][4], crtc[24]};
+            htot = crtc[0] + 8'd1;
+        end
     wire [1:0] hskew = crtc[5][6:5];    // horizontal retrace delay
     wire [1:0] deskew = crtc[3][6:5];   // display enable skew
-    wire [15:0] start_a = {crtc[12], crtc[13]};
+    wire [15:0] start_a = {crtc[12], crtc[13]} + (VGA ? 16'(crtc[8][6:5]) : 16'd0);
     wire [15:0] cursor_a = {crtc[14], crtc[15]};
     wire [7:0] mode_ctl = crtc[23];
+    wire       dword = VGA && crtc[20][6];
+    wire       count4 = VGA && crtc[20][5];
+    wire       dbl_scan = VGA && crtc[9][7];
+    wire [4:0] max_scan = crtc[9][4:0];
+    wire [4:0] underline = crtc[20][4:0];
 
     logic [7:0]  hc;                    // character in the line
-    logic [8:0]  vc;                    // scan line
+    logic [9:0]  vc;                    // scan line
     logic [4:0]  rs;                    // row scan (line in the character row)
+    logic        rs_half;               // scan doubling: the second line
     logic [15:0] ma_row;                // memory address of the row
     logic [15:0] sa_latch;              // start address, latched at vertical retrace
     logic        hblank, hsync, vblank, vsync, vint;
     logic [4:0]  frame;                 // blink counter
 
-    // EGA cursor rows (MartyPC's update_cursor_data): end is one past the
-    // last row; start > end gives a split cursor
+    // Cursor rows. EGA (MartyPC's update_cursor_data): end is one past the
+    // last row; start > end gives a split cursor. VGA: start to end, none
+    // when start > end or 0Ah bit 5 set.
     function automatic logic cursor_row(logic [4:0] r);
         logic [4:0] cs, ce_;
         cs = crtc[10][4:0];
         ce_ = crtc[11][4:0];
-        if (cs > crtc[9][4:0])
+        if (VGA)
+            return !crtc[10][5] && r >= cs && r <= ce_;
+        if (cs > max_scan)
             return 0;
         if (cs == ce_)
             return r == cs;
@@ -313,7 +475,9 @@ module ega #(
     function automatic logic [15:0] crtc_addr(logic [15:0] ma, logic [4:0] row);
         logic [15:0] a;
         a = ma;
-        if (!mode_ctl[6])               // word mode
+        if (dword)                      // VGA doubleword mode
+            a = {ma[13:0], ma[15:14]};
+        else if (!mode_ctl[6])          // word mode
             a = {ma[14:0], mode_ctl[5] ? ma[15] : ma[13]};
         if (!mode_ctl[0])               // CGA: A13 from row scan bit 0
             a[13] = row[0];
@@ -338,6 +502,7 @@ module ega #(
             hc <= 0;
             vc <= 0;
             rs <= 0;
+            rs_half <= 0;
             ma_row <= 0;
             sa_latch <= 0;
             hblank <= 0;
@@ -351,40 +516,49 @@ module ega #(
                 vint <= 0;
             if (cclk) begin
                 logic [7:0]  nhc;
-                logic [8:0]  nvc;
+                logic [9:0]  nvc;
                 logic [4:0]  nrs;
+                logic        nhalf;
                 logic [15:0] nrow, ma;
                 logic        nhb, nhs, nvb, nvs, line;
                 nhc = hc;
                 nvc = vc;
                 nrs = rs;
+                nhalf = rs_half;
                 nrow = ma_row;
                 nvb = vblank;
                 nvs = vsync;
-                line = hc == crtc[0] + 8'd1;
+                line = hc == htot;
                 nhc = line ? 8'd0 : hc + 1'b1;
                 if (line) begin
                     if (vc == vt) begin
                         // A new frame
                         nvc = 0;
                         nrs = crtc[8][4:0];
+                        nhalf = 0;
                         nrow = sa_latch;
                         frame <= frame + 1'b1;
                     end else begin
                         nvc = vc + 1'b1;
-                        if (rs == crtc[9][4:0]) begin
-                            nrs = 0;
-                            nrow = ma_row + {7'd0, crtc[19], 1'b0};
-                        end else
-                            nrs = rs + 1'b1;
+                        if (dbl_scan && !rs_half)
+                            nhalf = 1;
+                        else begin
+                            nhalf = 0;
+                            if (rs == max_scan) begin
+                                nrs = 0;
+                                nrow = ma_row + {7'd0, crtc[19], 1'b0};
+                            end else
+                                nrs = rs + 1'b1;
+                        end
                     end
                     if (nvc == lcmp) begin
                         nrow = 0;
                         nrs = 0;
+                        nhalf = 0;
                     end
                     if (nvc == svb)
                         nvb = 1;
-                    else if (vblank && nvc[4:0] == crtc[22][4:0])
+                    else if (vblank && (VGA ? nvc[7:0] == crtc[22] : nvc[4:0] == crtc[22][4:0]))
                         nvb = 0;
                     if (nvc == vrs) begin
                         nvs = 1;
@@ -397,7 +571,8 @@ module ega #(
                 nhb = hblank;
                 if (nhc == crtc[2])
                     nhb = 1;
-                else if (hblank && nhc[4:0] == crtc[3][4:0])
+                else if (hblank && (VGA ? nhc[5:0] == {crtc[5][7], crtc[3][4:0]}
+                                        : nhc[4:0] == crtc[3][4:0]))
                     nhb = 0;
                 nhs = hsync;
                 if (nhc == crtc[4] + 8'(hskew))
@@ -407,6 +582,7 @@ module ega #(
                 hc <= nhc;
                 vc <= nvc;
                 rs <= nrs;
+                rs_half <= nhalf;
                 ma_row <= nrow;
                 hblank <= nhb;
                 hsync <= nhs;
@@ -414,7 +590,8 @@ module ega #(
                 vsync <= nvs;
 
                 // This character's fetch
-                ma = nrow + (mode_ctl[3] ? {9'd0, nhc[7:1]} : {8'd0, nhc});
+                ma = nrow + (count4 ? {10'd0, nhc[7:2]} :
+                             mode_ctl[3] ? {9'd0, nhc[7:1]} : {8'd0, nhc});
                 fetch_a <= crtc_addr(ma, nrs);
                 fetch_rs <= nrs;
                 for (int i = 4; i > 0; i--)
@@ -429,14 +606,15 @@ module ega #(
 
     // ---------------------------------------------------------------------
     // Fetch: the four planes at the character's address, then in text modes
-    // the glyph row from plane 2
+    // the glyph row from plane 2. Character maps: EGA 4 at 16K steps; VGA 8,
+    // the third select bit for the 8K half.
 
     logic [2:0]  fst;
     logic [31:0] f_planes;
     logic [7:0]  f_glyph;
     logic [4:0]  f_rs;
-    wire  [1:0]  font_a = {seq[3][3:2]};
-    wire  [1:0]  font_b = {seq[3][1:0]};
+    wire  [2:0]  font_a = {VGA && seq[3][5], seq[3][3:2]};
+    wire  [2:0]  font_b = {VGA && seq[3][4], seq[3][1:0]};
 
     always_ff @(posedge clk) begin
         if (rst)
@@ -451,11 +629,11 @@ module ega #(
             end
             3'd2: fst <= 3;                     // the RAM reads
             3'd3: begin
-                logic [1:0] font;
+                logic [2:0] font;
                 f_planes <= disp_q;
                 f_rs <= fetch_rs;
                 font = disp_q[11] && font_a != font_b ? font_a : font_b;
-                disp_a <= {font, 1'b0, disp_q[7:0], fetch_rs};
+                disp_a <= {font[1:0], font[2], disp_q[7:0], fetch_rs};
                 fst <= 4;
             end
             3'd4: fst <= 5;
@@ -468,16 +646,31 @@ module ega #(
     end
 
     // ---------------------------------------------------------------------
-    // Serialiser and attribute controller: per character, nine 6-bit dots
+    // Serialiser and attribute controller: per character, nine dots (EGA: a
+    // 6-bit colour, VGA: an 8-bit DAC index)
 
-    logic [5:0] s_dots [0:8];           // the character being shifted out
-    logic [5:0] n_dots [0:8];           // the next one (for pel panning)
+    logic [7:0] s_dots [0:8];           // the character being shifted out
+    logic [7:0] n_dots [0:8];           // the next one (for pel panning)
     logic       text_blink;             // the blink phase for attribute bit 7
 
     always_comb text_blink = frame[4];
 
-    function automatic logic [5:0] palette(logic [3:0] idx);
-        return ac_a[5] ? ac_pal[idx] : 6'd0;
+    // A 4-bit colour through the palette: EGA the 6-bit colour; VGA the DAC
+    // index, its top bits from the colour select register
+    function automatic logic [7:0] palette(logic [3:0] idx);
+        logic [5:0] p;
+        p = ac_a[5] ? ac_pal[idx] : 6'd0;
+        if (!VGA)
+            return {2'b00, p};
+        return {ac_csel[3:2], ac_mode[7] ? ac_csel[1:0] : p[5:4], p[3:0]};
+    endfunction
+
+    // VGA 256 colours: each half of the byte through the palette's low bits
+    function automatic logic [7:0] palette8(logic [7:0] b);
+        logic [5:0] hi, lo;
+        hi = ac_a[5] ? ac_pal[b[7:4]] : 6'd0;
+        lo = ac_a[5] ? ac_pal[b[3:0]] : 6'd0;
+        return {hi[3:0], lo[3:0]};
     endfunction
 
     always_ff @(posedge clk)
@@ -494,7 +687,7 @@ module ega #(
                 blink_mode = ac_mode[3];
                 fg = attr[3:0];
                 bg = blink_mode ? {1'b0, attr[6:4]} : attr[7:4];
-                if (ac_mode[1] && f_rs == crtc[20][4:0] && attr[2:0] == 3'b001)
+                if (ac_mode[1] && f_rs == underline && attr[2:0] == 3'b001)
                     g = 8'hff;
                 if (blink_mode && attr[7] && !text_blink)
                     g = 0;
@@ -504,6 +697,11 @@ module ega #(
                 for (int i = 0; i < 8; i++)
                     n_dots[i] <= palette(g[7-i] ? fg : bg);
                 n_dots[8] <= palette(d8 ? fg : bg);
+            end else if (shift256) begin
+                // VGA 256 colours: a byte per plane, a pixel two dots wide
+                for (int i = 0; i < 8; i++)
+                    n_dots[i] <= palette8(f_planes[(i / 2) * 8 +: 8]);
+                n_dots[8] <= palette8(f_planes[31:24]);
             end else begin
                 // Graphics: 4-bit pixels from the planes, or 2-bit
                 // CGA pixels (two bits from each of planes 0/1 and 2/3)
@@ -534,7 +732,7 @@ module ega #(
         else
             pan = ac_pan[3:0] >= 8 ? 4'd0 : ac_pan[3:0] + 1'b1;
 
-    logic [5:0] c6;
+    logic [7:0] cidx;                   // the dot: EGA 6-bit colour, VGA DAC index
     cflags_t    of;                     // the output character's flags
     always_comb begin
         logic [4:0] k;
@@ -543,15 +741,16 @@ module ega #(
         k = 5'(dot) + 5'(pan);
         of = cf[1 + deskew];
         if (k < 5'(w))
-            c6 = s_dots[k[3:0]];
+            cidx = s_dots[k[3:0]];
         else
-            c6 = n_dots[4'(k - 5'(w))];
+            cidx = n_dots[4'(k - 5'(w))];
         if (!of.de)
-            c6 = ac_overscan[5:0];
+            cidx = VGA ? ac_overscan : {2'b00, ac_overscan[5:0]};
     end
+    wire [5:0] c6 = cidx[5:0];
 
-    // 350-line monitors take six colour bits; at 200 lines the monitor is
-    // RGBI with intensity on bit 4 (and makes brown from dark yellow)
+    // EGA: 350-line monitors take six colour bits; at 200 lines the monitor
+    // is RGBI with intensity on bit 4 (and makes brown from dark yellow)
     function automatic logic [23:0] to_rgb(logic [5:0] c, logic six);
         logic [7:0] r, g, b;
         if (six) begin
@@ -568,22 +767,32 @@ module ega #(
         return {r, g, b};
     endfunction
 
+    // VGA: the DAC's 6-bit components to 8 bits
+    function automatic logic [23:0] dac_rgb(logic [17:0] e);
+        return {e[17:12], e[17:16], e[11:6], e[11:10], e[5:0], e[5:4]};
+    endfunction
+
     always_ff @(posedge clk) begin
         ce <= dce;
         if (dce) begin
             hs <= hsync;
             vs <= vsync;
             blank <= of.blank;
-            rgb <= of.blank ? 24'd0 : to_rgb(c6, misc[7]);
+            if (of.blank || screen_off)
+                rgb <= 24'd0;
+            else if (VGA)
+                rgb <= dac_rgb(dac[cidx & dac_mask]);
+            else
+                rgb <= to_rgb(c6, misc[7]);
         end
     end
 
     assign irq = vint;
 
     // ---------------------------------------------------------------------
-    // Readable registers: input status 0 (switch sense, retrace), input
+    // Readable registers. EGA: input status 0 (switch sense, retrace), input
     // status 1 (display disabled, vertical retrace, the diagnostic colour
-    // bits), CRTC start address, cursor location and light pen
+    // bits), CRTC start address, cursor location and light pen. VGA: all.
 
     always_comb begin
         logic [1:0] diag;
@@ -597,13 +806,51 @@ module ega #(
         io_rdata = 8'hff;
         if (io_a == 10'h3c2) begin
             io_sel = 1;
-            io_rdata = {!vblank, feature, SWITCHES[3 - misc[3:2]], 4'hf};
+            if (VGA)
+                io_rdata = {vint, 2'b00, 1'b1, 4'h0};  // monitor sense: colour
+            else
+                io_rdata = {!vblank, feature, SWITCHES[3 - misc[3:2]], 4'hf};
         end else if (io_a == crtc_base + 10) begin
             io_sel = 1;
             io_rdata = {2'b00, diag, vsync, 2'b00, !of.de};
-        end else if (io_a == crtc_base + 5 && crtc_a >= 5'h0c && crtc_a <= 5'h11) begin
+        end else if (io_a == crtc_base + 5 && crtc_a >= 5'h0c && crtc_a <= 5'h11 && !VGA) begin
             io_sel = 1;
             io_rdata = crtc[crtc_a];
+        end else if (VGA) begin
+            io_sel = 1;
+            case (io_a)
+            10'h3c0: io_rdata = {2'b00, ac_a};
+            10'h3c1:
+                if (ac_a[4:0] < 16)
+                    io_rdata = {2'b00, ac_pal[ac_a[3:0]]};
+                else
+                    case (ac_a[4:0])
+                    5'h10: io_rdata = ac_mode;
+                    5'h11: io_rdata = ac_overscan;
+                    5'h12: io_rdata = ac_plane_en;
+                    5'h13: io_rdata = ac_pan;
+                    5'h14: io_rdata = ac_csel;
+                    default: io_rdata = 8'h00;
+                    endcase
+            10'h3c3: io_rdata = {7'd0, vga_en};
+            10'h3c4: io_rdata = {3'b000, seq_a};
+            10'h3c5: io_rdata = seq_a < 5 ? seq[seq_a[2:0]] : 8'hff;
+            10'h3c6: io_rdata = dac_mask;
+            10'h3c7: io_rdata = {6'd0, dac_state};
+            10'h3c8: io_rdata = dac_wi;
+            10'h3c9: io_rdata = dac_rq;
+            10'h3ca: io_rdata = {6'd0, feature};
+            10'h3cc: io_rdata = misc;
+            10'h3ce: io_rdata = {4'h0, gc_a};
+            10'h3cf: io_rdata = gc_a < 9 ? gc[gc_a] : 8'hff;
+            default:
+                if (io_a == crtc_base + 4)
+                    io_rdata = {3'b000, crtc_a};
+                else if (io_a == crtc_base + 5)
+                    io_rdata = crtc_a < 25 ? crtc[crtc_a] : 8'hff;
+                else
+                    io_sel = 0;
+            endcase
         end
     end
 
