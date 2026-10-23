@@ -29,9 +29,12 @@
 
 ROOT     := ..
 VERILATOR ?= verilator
+# The C++ of the models: Verilator's default is -Os (the exact XT runs 27%
+# faster with this)
+VOPT     ?= -MAKEFLAGS "OPT_FAST=-O2\ -march=native OPT_GLOBAL=-O2\ -march=native"
 VFLAGS   := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast \
             -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-            -Wno-PINCONNECTEMPTY
+            -Wno-PINCONNECTEMPTY $(VOPT)
 
 SHELL_RTL := $(ROOT)/rtl/common/cdc.sv \
              $(ROOT)/rtl/video/monitor/vmon_pkg.sv \

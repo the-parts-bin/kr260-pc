@@ -314,7 +314,9 @@ int main(int argc, char **argv)
 	ref->bus_.ext_fdc_read = [&](uint16_t) { return fdc_port_data; };
 	ref->bus_.ext_fdc_dma_read = [&]() { return fdc_dma_byte; };
 	uint64_t cpu_clocks = 0;
-	std::deque<std::string> history;
+	// Per clock: XTCE-Blue's bus cycle, both CGA states
+	struct HistoryEntry { uint64_t clock, cycle, ref_cga, rtl_cga; };
+	std::deque<HistoryEntry> history;
 	size_t history_max = 16;
 	// Snapshots: forked children blocked on a pipe ('r' replays, EOF quits)
 	struct Checkpoint { pid_t pid; int fd; uint64_t clock; };
@@ -391,13 +393,19 @@ int main(int argc, char **argv)
 				fdc_irq_ref = irq6;
 			}
 			const CpuBusCycle b = ref->getBusCycle();
-			const uint64_t c = t.dbg_cpu;
-			const std::string rtl = fmt_cycle(c >> 53 & 7, c >> 52 & 1, c >> 32 & 0xfffff, c >> 29 & 7,
-							  c >> 26 & 7, c >> 23 & 7, c >> 20 & 7, c >> 19 & 1,
-							  c >> 11 & 0xff, c >> 9 & 3, c >> 1 & 0xff);
-			const std::string rf = fmt_cycle(unsigned(b.phase), b.ale, b.address, b.bus_status,
-							 b.segment_status, b.memory_status, b.io_status, b.data_valid,
-							 b.data, unsigned(b.queue_status), b.queue_byte);
+			// Both bus cycles packed as dbg_cpu, formatted only to print
+			const uint64_t rtl = t.dbg_cpu & 0x00fffffffffffffeull;
+			const uint64_t rf = (uint64_t(unsigned(b.phase) & 7) << 53) | (uint64_t(b.ale) << 52) |
+				(uint64_t(b.address & 0xfffff) << 32) | (uint64_t(b.bus_status & 7) << 29) |
+				(uint64_t(b.segment_status & 7) << 26) | (uint64_t(b.memory_status & 7) << 23) |
+				(uint64_t(b.io_status & 7) << 20) | (uint64_t(b.data_valid) << 19) |
+				(uint64_t(b.data & 0xff) << 11) | (uint64_t(unsigned(b.queue_status) & 3) << 9) |
+				(uint64_t(b.queue_byte & 0xff) << 1);
+			auto fmt_packed = [&](uint64_t c) {
+				return fmt_cycle(c >> 53 & 7, c >> 52 & 1, c >> 32 & 0xfffff, c >> 29 & 7, c >> 26 & 7,
+						 c >> 23 & 7, c >> 20 & 7, c >> 19 & 1, c >> 11 & 0xff, c >> 9 & 3,
+						 c >> 1 & 0xff);
+			};
 			// The CGA's state (cgax's dbg), the same fields from XTCE-Blue's
 			const auto &cga = ref->bus_.cga_;
 			const auto &cr = cga.crtc_;
@@ -425,10 +433,15 @@ int main(int argc, char **argv)
 						   v >> 56 & 63, v >> 55 & 1, v >> 54 & 1, v >> 53 & 1, v >> 52 & 1,
 						   v >> 51 & 1, v >> 46 & 31, v >> 32 & 0x3fff, v >> 16 & 0x3fff, v >> 15 & 1);
 			};
-			history.push_back(std::format("clock {:9}  {}\n        ref {}\n        rtl {}", cpu_clocks, rf,
-						      fmt_cga(rcga), fmt_cga(t.dbg_cga)));
+			history.push_back({ cpu_clocks, rf, rcga, uint64_t(t.dbg_cga) });
 			if (history.size() > history_max)
 				history.pop_front();
+			auto print_history = [&]() {
+				for (const auto &h : history)
+					printf("    ref clock %9llu  %s\n        ref %s\n        rtl %s\n",
+					       (unsigned long long)h.clock, fmt_packed(h.cycle).c_str(),
+					       fmt_cga(h.ref_cga).c_str(), fmt_cga(h.rtl_cga).c_str());
+			};
 			if (uint64_t(t.dbg_cga) != rcga || uint64_t(t.dbg_cga2) != rcga2 || cpu_clocks == stop_at) {
 				printf("%s at CPU clock %llu (%.3f ms)\n    ref %s\n    rtl %s\n",
 				       cpu_clocks == stop_at ? "stop" : "first CGA difference", (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000, fmt_cga(rcga).c_str(),
@@ -440,8 +453,7 @@ int main(int argc, char **argv)
 				for (int r = 0; r < 18; r++)
 					printf("%s%02x", r ? " " : "    rtl regs ", unsigned(t.dbg_crtc[r / 4] >> (r % 4 * 8) & 0xff));
 				printf("\n");
-				for (const auto &l : history)
-					printf("    ref %s\n", l.c_str());
+				print_history();
 				diverged = true;
 				diverged_at = cpu_clocks;
 				break;
@@ -450,9 +462,8 @@ int main(int argc, char **argv)
 				printf("first difference at CPU clock %llu (%.3f ms), CS:IP %04x:%04x\n",
 				       (unsigned long long)cpu_clocks, m.cycles / CLK_HZ * 1000,
 				       unsigned(ref->registers_[1]), unsigned(ref->getRealIP()));
-				for (const auto &l : history)
-					printf("    ref %s\n", l.c_str());
-				printf("    rtl clock %9llu  %s\n", (unsigned long long)cpu_clocks, rtl.c_str());
+				print_history();
+				printf("    rtl clock %9llu  %s\n", (unsigned long long)cpu_clocks, fmt_packed(rtl).c_str());
 				diverged = true;
 				diverged_at = cpu_clocks;
 				break;
