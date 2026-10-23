@@ -57,3 +57,27 @@ pub unsafe extern "C" fn marty_ega_mem_read(ega: *mut EGACard, address: u32) -> 
 pub unsafe extern "C" fn marty_ega_plane(ega: *const EGACard, plane: u32, offset: u32) -> u8 {
     VideoCard::plane_slice(&*ega, plane as usize)[offset as usize & 0xffff]
 }
+
+/// Runs the card for `us` microseconds of its dot clock.
+///
+/// # Safety
+/// `ega` comes from marty_ega_new.
+#[no_mangle]
+pub unsafe extern "C" fn marty_ega_run(ega: *mut EGACard, us: f64) {
+    VideoCard::run(&mut *ega, DeviceRunTimeUnit::Microseconds(us), &mut None, None);
+}
+
+/// The last complete frame: one byte per dot (a 6-bit EGA colour), `*w` by
+/// `*h` with rows `*stride` bytes apart; returns the buffer.
+///
+/// # Safety
+/// `ega` comes from marty_ega_new; the pointers are valid. The buffer lives
+/// until the next call on `ega`.
+#[no_mangle]
+pub unsafe extern "C" fn marty_ega_frame(ega: *const EGACard, w: *mut u32, h: *mut u32, stride: *mut u32) -> *const u8 {
+    let e = VideoCard::display_extents(&*ega);
+    *w = e.field_w;
+    *h = e.field_h;
+    *stride = e.row_stride as u32;
+    VideoCard::display_buf(&*ega).as_ptr()
+}

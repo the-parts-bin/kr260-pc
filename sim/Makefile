@@ -20,6 +20,8 @@
 #                    the EGA's CPU side (rtl/video/ega) against MartyPC's EGA
 #                    and 86Box's memory mapping: random register and memory
 #                    operations (docs/M3.md)
+#   make ega-display the EGA's picture against MartyPC's in modes 10h and 3
+#                    (out/ega: rtl_*.ppm, marty_*.ppm)
 #   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
 #                    model, every bus cycle compared
@@ -60,7 +62,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite ega ega-display sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -101,6 +103,16 @@ obj/ega/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega.cpp $(MARTY_LIB)
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
+
+obj/egad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega_disp.cpp $(MARTY_LIB)
+	mkdir -p obj/egad
+	$(VERILATOR) $(VFLAGS) --top-module ega -Mdir obj/egad $(ROOT)/rtl/video/ega/ega.sv \
+		ega/tb_ega_disp.cpp $(abspath $(MARTY_LIB)) -LDFLAGS "-lbz2 -lpthread -ldl -lm" -o Vega
+
+ega-display: obj/egad/Vega $(FONT)
+	mkdir -p out/ega
+	obj/egad/Vega --mode 10 --out out/ega
+	obj/egad/Vega --mode 3 --font $(FONT) --out out/ega
 
 # XTCE-Blue's cycle-exact 8088 (the M2 golden model) on SingleStepTests in
 # their MOO format, every bus cycle compared:  make sst-xtce [SST_N=100]

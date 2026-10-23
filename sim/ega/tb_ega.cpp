@@ -172,12 +172,14 @@ static int rtl_mem_read(uint32_t a)
 	return top->mem_rdata;
 }
 
-// The four planes at off, through the display port
+// The four planes at off, through the test port
 static uint32_t rtl_planes(uint32_t off)
 {
-	top->disp_a = off;
+	top->test_en = 1;
+	top->test_a = off;
 	tick();
-	return top->disp_q;
+	top->test_en = 0;
+	return top->test_q;
 }
 
 int main(int argc, char **argv)
