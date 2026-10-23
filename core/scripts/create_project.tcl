@@ -97,6 +97,10 @@ if {[info exists ::env(PC_EXACT_CPU)] && $::env(PC_EXACT_CPU) == 1} {
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
     lappend defines PC_EGA
 }
+# The VGA in place of the CGA (PC_VGA=1 from make VGA=1)
+if {[info exists ::env(PC_VGA)] && $::env(PC_VGA) == 1} {
+    lappend defines PC_VGA
+}
 if {[llength $defines]} {
     set_property verilog_define $defines [current_fileset]
 }

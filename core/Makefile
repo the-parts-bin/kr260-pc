@@ -6,11 +6,12 @@ XSDB   := $(XILINX)/Vivado/bin/xsdb
 
 all: bitstream
 
-# EXACT=1: the cycle-exact XT (docs/M2.md); EGA=1: the EGA in place of the
-# CGA (docs/M3.md). Changing either recreates the project.
+# EXACT=1: the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA or the
+# VGA in place of the CGA (docs/M3.md). Changing any recreates the project.
 EXACT ?= 0
 EGA ?= 0
-CFG := build/.cfg-exact$(EXACT)-ega$(EGA)
+VGA ?= 0
+CFG := build/.cfg-exact$(EXACT)-ega$(EGA)-vga$(VGA)
 $(CFG):
 	rm -f build/.cfg-* build/.exact-*
 	mkdir -p build
@@ -24,7 +25,7 @@ endif
 
 build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
 	mkdir -p build
-	PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) $(VIVADO) -source $<
+	PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) $(VIVADO) -source $<
 
 project: build/core.xpr
 
