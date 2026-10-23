@@ -140,7 +140,12 @@ obj/xtce/sst_xtce: xtce/sst_xtce.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
 
 # The 8088 microcode ROMs as XTCE-Blue decodes them, for the RTL core
 # ($readmemh files; Intel's ROM contents, so generated, never committed)
-UCODE    := out/ucode/cpu8088_ucode.mem
+UCODE_MEM := out/ucode/cpu8088_ucode.mem
+# ... and the translation ROM as a function (Vivado gets it wrong as a
+# $readmemh array, see rtl/cpu/cpu8088)
+UCODE    := $(UCODE_MEM) out/ucode/cpu8088_translation.svh
+# The RTL 8088 for Verilator, with its generated include
+CPU8088_SRC := -I$(abspath out/ucode) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv
 
 obj/xtce/ucode_dump: xtce/ucode_dump.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
 	mkdir -p obj/xtce
@@ -148,9 +153,12 @@ obj/xtce/ucode_dump: xtce/ucode_dump.cpp $(XTCEB)/core/interpreted_808X/Cpu.h
 		xtce/ucode_dump.cpp $(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
 		$(XTCEB)/core/generated_808X/microcode_tables.cpp
 
-$(UCODE): obj/xtce/ucode_dump
+$(UCODE_MEM): obj/xtce/ucode_dump
 	mkdir -p out/ucode
 	obj/xtce/ucode_dump out/ucode
+
+out/ucode/cpu8088_translation.svh: $(UCODE_MEM) $(ROOT)/scripts/mkromfn.py
+	python3 -I $(ROOT)/scripts/mkromfn.py rom_translation 8 16 out/ucode/cpu8088_translation.mem $@
 
 ucode: $(UCODE)
 
@@ -164,7 +172,7 @@ obj/cpu8088x/Vcpu8088: $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/tb_i8088.cpp 
 	$(VERILATOR) --cc --exe --build -j 0 -O3 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND \
 		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module cpu8088 -Mdir obj/cpu8088x \
 		-CFLAGS "-std=c++23 -O2 -w -DMOO_USE_ZLIB $(I8088_INC)" -LDFLAGS "-lz" \
-		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/tb_i8088.cpp \
+		$(CPU8088_SRC) cpu8088x/tb_i8088.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp \
 		$(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vcpu8088
 
@@ -177,7 +185,7 @@ obj/cpu8088x_xt/Vcpu8088_xt: $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/lockste
 	$(VERILATOR) --cc --exe --build -j 0 -O3 -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND \
 		-GUCODE_DIR='"$(abspath out/ucode)"' --top-module cpu8088 -Mdir obj/cpu8088x_xt \
 		-CFLAGS "-std=c++23 -O2 -w $(I8088_INC)" \
-		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv cpu8088x/lockstep_xt.cpp \
+		$(CPU8088_SRC) cpu8088x/lockstep_xt.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
 		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vcpu8088_xt
 
@@ -318,7 +326,7 @@ obj/xtxe/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCO
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
 		-GHAS_EGA=1 --top-module tb_xt -Mdir obj/xtxe $(filter-out %.svh,$(XT_RTL)) \
-		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp -o Vtb_xt
+		$(CPU8088_SRC) xt/tb_xt.cpp -o Vtb_xt
 
 xt-ega: obj/xte/Vtb_xt obj/xtxe/Vtb_xt $(BIOS) $(FONT) out/egatest.rom
 	mkdir -p out/xte out/xtxe
@@ -349,7 +357,7 @@ $(LOCK_OBJ)/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
 		-GRAM_BYTES=753664 -GHAS_MDA=0 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
 		--top-module tb_xt -Mdir $(LOCK_OBJ) $(filter-out %.svh,$(XT_RTL)) \
-		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp \
+		$(CPU8088_SRC) xt/tb_xt.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
 		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vtb_xt
 
@@ -364,7 +372,7 @@ obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCOD
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
 		--top-module tb_xt -Mdir obj/xtx $(filter-out %.svh,$(XT_RTL)) \
-		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp -o Vtb_xt
+		$(CPU8088_SRC) xt/tb_xt.cpp -o Vtb_xt
 
 MS ?= 2000
 

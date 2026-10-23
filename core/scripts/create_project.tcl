@@ -79,12 +79,17 @@ set defines {}
 # the repository)
 if {[info exists ::env(PC_EXACT_CPU)] && $::env(PC_EXACT_CPU) == 1} {
     set ucode $top/sim/out/ucode
-    foreach f {cpu8088_ucode cpu8088_index cpu8088_translation cpu8088_groups} {
+    foreach f {cpu8088_ucode cpu8088_index cpu8088_groups} {
         if {![file exists $ucode/$f.mem]} {
             error "$ucode/$f.mem missing: run make -C sim ucode"
         }
         add_files -norecurse $ucode/$f.mem
     }
+    # The translation ROM as a function, included by cpu8088.sv
+    if {![file exists $ucode/cpu8088_translation.svh]} {
+        error "$ucode/cpu8088_translation.svh missing: run make -C sim ucode"
+    }
+    add_files -norecurse $ucode/cpu8088_translation.svh
     add_files -norecurse $top/rtl/cpu/cpu8088/cpu8088.sv
     lappend defines PC_EXACT_CPU
 }
@@ -95,7 +100,7 @@ if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
 if {[llength $defines]} {
     set_property verilog_define $defines [current_fileset]
 }
-set_property include_dirs [list $top/rtl/video/cga $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+set_property include_dirs [list $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
 set_property file_type SystemVerilog [get_files [list $pcxt/common/floppy.v \

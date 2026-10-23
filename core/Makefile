@@ -17,7 +17,7 @@ $(CFG):
 	touch $@
 
 ifeq ($(EXACT),1)
-UCODE_FILES := ../sim/out/ucode/cpu8088_ucode.mem
+UCODE_FILES := ../sim/out/ucode/cpu8088_ucode.mem ../sim/out/ucode/cpu8088_translation.svh
 $(UCODE_FILES):
 	$(MAKE) -C ../sim ucode
 endif

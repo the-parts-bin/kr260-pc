@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -34,6 +35,9 @@
 #include <vector>
 
 #include "Vcpu8088.h"
+#if VM_TRACE
+#include "verilated_vcd_c.h"
+#endif
 #include "verilated.h"
 
 #include "SingleStep.h"
@@ -72,13 +76,40 @@ Register moo_to_register(Moo::REG16 r)
 struct Harness {
 	std::unique_ptr<Vcpu8088> t{ new Vcpu8088 };
 	SstBus bus;
+#if VM_TRACE
+	// Built with --trace: I8088_VCD=FILE writes the waveforms
+	std::unique_ptr<VerilatedVcdC> vcd;
+	uint64_t vtime = 0;
+	Harness()
+	{
+		if (const char *f = std::getenv("I8088_VCD")) {
+			Verilated::traceEverOn(true);
+			vcd.reset(new VerilatedVcdC);
+			t->trace(vcd.get(), 99);
+			vcd->open(f);
+		}
+	}
+	~Harness()
+	{
+		if (vcd)
+			vcd->close();
+	}
+#endif
 
 	void tick()
 	{
 		t->clk = 0;
 		t->eval();
+#if VM_TRACE
+		if (vcd)
+			vcd->dump(vtime++);
+#endif
 		t->clk = 1;
 		t->eval();
+#if VM_TRACE
+		if (vcd)
+			vcd->dump(vtime++);
+#endif
 	}
 
 	// One CPU clock, with the bus served as XTCE-Blue's core serves it
