@@ -42,3 +42,9 @@ sync
 /etc/init.d/S80pl restart
 /etc/init.d/S90r5 start
 /etc/init.d/S92pc start
+# The UI (a DRM client) only shows its plane over the PL's video again after
+# a modeset, which it does when it starts. This runs detached when the UI
+# started it, so it survives that.
+if [ -f /var/run/kr260-ui.pid ]; then
+	/etc/init.d/S95ui restart
+fi
