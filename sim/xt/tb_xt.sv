@@ -7,7 +7,8 @@ module tb_xt #(
     parameter bit EXACT_CPU = 0,        // see xt_machine
     parameter string UCODE_DIR = "ucode",
     parameter int RAM_BYTES = 655360,
-    parameter bit HAS_MDA = 1
+    parameter bit HAS_MDA = 1,
+    parameter bit HAS_EGA = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -65,7 +66,8 @@ module tb_xt #(
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
 
-    xt_machine #(.EXACT_CPU(EXACT_CPU), .UCODE_DIR(UCODE_DIR), .RAM_BYTES(RAM_BYTES), .HAS_MDA(HAS_MDA)) m (.*);
+    xt_machine #(.EXACT_CPU(EXACT_CPU), .UCODE_DIR(UCODE_DIR), .RAM_BYTES(RAM_BYTES), .HAS_MDA(HAS_MDA),
+                 .HAS_EGA(HAS_EGA)) m (.*);
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

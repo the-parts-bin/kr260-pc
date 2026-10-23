@@ -12,6 +12,7 @@
 //
 // Memory map: 00000-9FFFF RAM, B8000-BFFFF CGA (16 KiB, mirrored),
 // C8000-CFFFF option ROM (32 KiB), F0000-FFFFF system ROM (64 KiB);
+// with HAS_EGA, the EGA instead of the CGA and its ROM at C0000-C3FFF;
 // B0000-B7FFF Hercules (B8000-BFFFF too when its second page is enabled).
 // ROMs and the fonts are written by the host through the load port (ld_*):
 //   ld_font = 0: ld_addr is a physical address in RAM or a ROM area
@@ -50,7 +51,10 @@ module xt_machine #(
     // Conventional RAM from 0 (640K; XTCE-Blue's machine has 736K)
     parameter int RAM_BYTES = 655360,
     // The Hercules card next to the CGA (XTCE-Blue's machine has none)
-    parameter bit HAS_MDA = 1
+    parameter bit HAS_MDA = 1,
+    // An EGA (rtl/video/ega) in place of the CGA: ports 3B0-3DF, memory
+    // A0000-BFFFF by its memory map, its ROM at C0000-C3FFF, IRQ2
+    parameter bit HAS_EGA = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -367,7 +371,10 @@ module xt_machine #(
     wire sel_b0   = cyc_addr[19:16] == 4'hb;            // B0000-BFFFF
     logic mda_mem_sel;                                  // Hercules claims it
     wire sel_mda  = HAS_MDA && sel_b0 && mda_mem_sel;
-    wire sel_cga  = cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
+    logic ega_mem_sel, ega_io_sel;                      // the EGA claims it
+    wire sel_ega  = HAS_EGA && ega_mem_sel && !sel_mda;
+    wire sel_cga  = !HAS_EGA && cyc_addr[19:15] == 5'b10111 && !sel_mda; // B8000-BFFFF
+    wire sel_rome = HAS_EGA && cyc_addr[19:14] == 6'b110000; // C0000-C3FFF
     wire sel_romc = cyc_addr[19:15] == 5'b11001;        // C8000-CFFFF
     wire sel_romf = cyc_addr[19:16] == 4'hf;            // F0000-FFFFF
 
@@ -378,7 +385,8 @@ module xt_machine #(
     wire sel_ppi  = port[9:4] == 6'h06;
     wire sel_page = port[9:4] == 6'h08;
     wire sel_nmi  = port[9:4] == 6'h0a;
-    wire sel_cgai = port[9:4] == 6'h3d;
+    wire sel_cgai = !HAS_EGA && port[9:4] == 6'h3d;
+    wire sel_egai = HAS_EGA && port[9:4] >= 6'h3b && port[9:4] <= 6'h3d;
     wire sel_mdai = HAS_MDA && port[9:4] == 6'h3b;
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
     wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
@@ -389,7 +397,7 @@ module xt_machine #(
 
     logic [7:0] rom_c [0:16'h7fff];
     logic [7:0] rom_f [0:16'hffff];
-    logic [7:0] ram_q, romc_q, romf_q;
+    logic [7:0] ram_q, romc_q, romf_q, rome_q;
 
     initial begin
         for (int i = 0; i < 32768; i++) rom_c[i] = 8'hff;
@@ -419,6 +427,22 @@ module xt_machine #(
         romc_q <= rom_c[cyc_addr[14:0]];
         romf_q <= rom_f[cyc_addr[15:0]];
     end
+
+    // The EGA's ROM (16K at C0000)
+    generate
+    if (HAS_EGA) begin : g_rome
+        logic [7:0] rom_e [0:16'h3fff];
+        initial
+            for (int i = 0; i < 16384; i++) rom_e[i] = 8'hff;
+        always_ff @(posedge clk) begin
+            if (ld_we && !ld_font && ld_addr[19:14] == 6'b110000)
+                rom_e[ld_addr[13:0]] <= ld_data;
+            rome_q <= rom_e[cyc_addr[13:0]];
+        end
+    end else begin : g_no_rome
+        assign rome_q = 8'hff;
+    end
+    endgenerate
 
     // =====================================================================
     // Chipset
@@ -575,7 +599,7 @@ module xt_machine #(
     endgenerate
 
     logic fdc_irq;
-    assign irq = {1'b0, fdc_irq, 4'd0, kbd_irq, timer_out[0]};
+    assign irq = {1'b0, fdc_irq, 3'd0, ega_irq, kbd_irq, timer_out[0]};
 
     // DMA controller. Channel 0 does the DRAM refresh: on the XT, PIT
     // channel 1 sets a flip-flop that requests it every 15 us, and DACK0
@@ -711,12 +735,48 @@ module xt_machine #(
     // =====================================================================
     // Display cards
 
+    // Hercules and EGA 16.257 MHz dot clock: 16.257 MHz from clk by a phase accumulator
+    localparam logic [31:0] MDA_INC = 32'(longint'(16.257e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] mda_phase;
+    logic        mda_ce;
+    always_ff @(posedge clk)
+        {mda_ce, mda_phase} <= {1'b0, mda_phase} + {1'b0, MDA_INC};
+
     logic        c_ce, c_hs, c_vs, c_blank, h_ce, h_hs, h_vs, h_blank;
     logic [23:0] c_rgb, h_rgb;
-    logic  [7:0] mda_io_q, mda_mem_q;
+    logic  [7:0] mda_io_q, mda_mem_q, ega_io_q, ega_mem_q;
+    logic        ega_irq;
 
     generate
-    if (!EXACT_CPU) begin : g_cga
+    if (HAS_EGA) begin : g_ega
+        // Writes as one pulse (the attribute controller's flip-flop toggles
+        // on each); reads as levels (loading the latches again from the
+        // same address changes nothing)
+        assign dbg_cga = 0;
+        assign dbg_cga2 = 0;
+        assign dbg_crtc = 0;
+        assign cga_io_q = 8'hff;
+        assign cga_mem_q = 8'hff;
+        ega ega_card (
+            .clk(clk), .rst(rst), .dce14(osc_ce), .dce16(mda_ce),
+            .io_wr(sel_egai && (EXACT_CPU ? x_io_wr && cpu_ce_pos : io_wr && wr_cnt == 2)),
+            .io_rd(sel_egai && (EXACT_CPU ? x_io_rd : io_rd)),
+            .io_a(port[9:0]), .io_wdata(EXACT_CPU ? wr_data_x : wr_data),
+            .io_rdata(ega_io_q), .io_sel(ega_io_sel),
+            .mem_wr(!sel_mda && (EXACT_CPU ? x_mem_wr && cpu_ce_pos : mem_wr)),
+            .mem_rd(!sel_mda && cyc_active && (cyc_type == S_MEMR || cyc_type == S_CODE)),
+            .mem_a(cyc_addr), .mem_wdata(EXACT_CPU ? wr_data_x : wr_data),
+            .mem_rdata(ega_mem_q), .mem_sel(ega_mem_sel),
+            .irq(ega_irq),
+            .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb),
+            .test_en(1'b0), .test_a(16'd0), .test_q()
+        );
+    end else if (!EXACT_CPU) begin : g_cga
+        assign ega_io_q = 8'hff;
+        assign ega_mem_q = 8'hff;
+        assign ega_io_sel = 0;
+        assign ega_mem_sel = 0;
+        assign ega_irq = 0;
         assign dbg_cga = 0;
         assign dbg_cga2 = 0;
         assign dbg_crtc = 0;
@@ -734,6 +794,11 @@ module xt_machine #(
         );
     end else begin : g_cgax
         // XTCE-Blue's CGA (cgax): its timing, VRAM and picture
+        assign ega_io_q = 8'hff;
+        assign ega_mem_q = 8'hff;
+        assign ega_io_sel = 0;
+        assign ega_mem_sel = 0;
+        assign ega_irq = 0;
         cgax cga_card (
             .clk(clk), .rst(rst), .ce(cpu_ce_pos), .dce(osc_ce), .composite(composite),
             .io_wr(x_io_wr && sel_cgai), .io_rd(x_io_rd && sel_cgai), .io_a(port[3:0]),
@@ -749,13 +814,6 @@ module xt_machine #(
         );
     end
     endgenerate
-
-    // Hercules dot clock: 16.257 MHz from clk by a phase accumulator
-    localparam logic [31:0] MDA_INC = 32'(longint'(16.257e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
-    logic [31:0] mda_phase;
-    logic        mda_ce;
-    always_ff @(posedge clk)
-        {mda_ce, mda_phase} <= {1'b0, mda_phase} + {1'b0, MDA_INC};
 
     mda #(.HERCULES(1)) mda_card (
         .clk(clk), .rst(rst), .dce(mda_ce),
@@ -882,7 +940,9 @@ module xt_machine #(
         S_CODE, S_MEMR:
             if (sel_ram)       din = ram_q;
             else if (sel_mda)  din = mda_mem_q;
+            else if (sel_ega)  din = ega_mem_q;
             else if (sel_cga)  din = cga_mem_q;
+            else if (sel_rome) din = rome_q;
             else if (sel_romc) din = romc_q;
             else if (sel_romf) din = romf_q;
         S_IOR:
@@ -891,6 +951,7 @@ module xt_machine #(
             else if (sel_ppi)  din = ppi_q;
             else if (sel_dma)  din = dma_q;
             else if (sel_cgai) din = cga_io_q;
+            else if (sel_egai && ega_io_sel) din = ega_io_q;
             else if (sel_mdai) din = mda_io_q;
             else if (sel_ide)  din = ide_q;
             else if (sel_opl)  din = opl_q;

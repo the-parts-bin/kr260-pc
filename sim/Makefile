@@ -22,6 +22,9 @@
 #                    operations (docs/M3.md)
 #   make ega-display the EGA's picture against MartyPC's in modes 10h, 0Dh,
 #                    4 and 3
+#   make xt-ega      the XT machine with the EGA (HAS_EGA): GLaBIOS runs a test
+#                    ROM at C0000 (ega/egatest.asm) that draws through the
+#                    EGA's write and read modes (out/xte)
 #                    (out/ega: rtl_*.ppm, marty_*.ppm)
 #   make sst-xtce [SST_OPS="00 01 ..."] [SST_N=200]
 #                    SingleStepTests 8088 (MOO) on XTCE-Blue, the M2 golden
@@ -63,7 +66,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: shell composite ega ega-display sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: shell composite ega ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -224,7 +227,7 @@ XT_RTL   := $(MCL86) \
             $(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
             $(ROOT)/rtl/video/cga/crtc6845.sv $(ROOT)/rtl/video/cga/cga.sv \
             $(ROOT)/rtl/video/cga/cga_composite.sv $(ROOT)/rtl/video/cga/cgax.sv $(ROOT)/rtl/video/cga/cga_composite_tables.svh \
-            $(ROOT)/rtl/video/mda/mda.sv \
+            $(ROOT)/rtl/video/mda/mda.sv $(ROOT)/rtl/video/ega/ega.sv \
             $(ROOT)/rtl/chipset/xt/xt_kbd.sv $(ROOT)/rtl/chipset/xt/pit8253x.sv \
             $(ROOT)/rtl/chipset/xt/xt_dma.sv $(ROOT)/rtl/chipset/xt/xt_ppi.sv \
             $(ROOT)/rtl/chipset/xt/pic8259x.sv $(ROOT)/rtl/chipset/xt/xt_kbdx.sv \
@@ -295,6 +298,34 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) \
 		--top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xt/
+
+# The XT with the EGA and a test option ROM in place of the EGA BIOS
+obj/xte/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
+	mkdir -p obj/xte
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GHAS_EGA=1 \
+		--top-module tb_xt -Mdir obj/xte $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+	cp $(PCXT)/8088/mcl86_ucode.mem obj/xte/
+
+out/egatest.rom: ega/egatest.asm $(ROOT)/scripts/mkoptrom.py
+	mkdir -p out
+	nasm -f bin -o out/egatest.bin $<
+	python3 -I $(ROOT)/scripts/mkoptrom.py out/egatest.bin $@
+
+# ... and with the cycle-exact CPU
+obj/xtxe/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
+	mkdir -p obj/xtxe
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
+		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
+		-GHAS_EGA=1 --top-module tb_xt -Mdir obj/xtxe $(filter-out %.svh,$(XT_RTL)) \
+		$(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp -o Vtb_xt
+
+xt-ega: obj/xte/Vtb_xt obj/xtxe/Vtb_xt $(BIOS) $(FONT) out/egatest.rom
+	mkdir -p out/xte out/xtxe
+	cd obj/xte && ./Vtb_xt --rom $(BIOS)@fe000 --rom ../../out/egatest.rom@c0000 --font $(FONT) \
+		--sw1 0c --warm --ms 1500 --frames ../../out/xte --every 10
+	cd obj/xtxe && ./Vtb_xt --rom $(BIOS)@fe000 --rom ../../out/egatest.rom@c0000 --font $(FONT) \
+		--sw1 0c --warm --ms 1500 --frames ../../out/xtxe --every 10
 
 # Machine lockstep: the cycle-exact CPU's machine (with XTCE-Blue's RAM size)
 # against XTCE-Blue's XT, compared every CPU clock (tb_xt.cpp, docs/M2.md):

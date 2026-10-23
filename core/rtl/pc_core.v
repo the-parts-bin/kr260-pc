@@ -201,10 +201,16 @@ module pc_core (
 
     // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
     // microcode images added to the project by name
-`ifdef PC_EXACT_CPU
-    xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR("")) machine (
+    // PC_EGA (make EGA=1): the EGA in place of the CGA (docs/M3.md)
+`ifdef PC_EGA
+    localparam HAS_EGA = 1;
 `else
-    xt_machine #(.OSC_DIV(4)) machine (
+    localparam HAS_EGA = 0;
+`endif
+`ifdef PC_EXACT_CPU
+    xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR(""), .HAS_EGA(HAS_EGA)) machine (
+`else
+    xt_machine #(.OSC_DIV(4), .HAS_EGA(HAS_EGA)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr(m_ld_addr), .ld_data(m_ld_data),
