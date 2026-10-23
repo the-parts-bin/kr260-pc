@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# pc-machine        lists the machines, one per line, tab-separated:
+#                   "*" for the selected one, ID, name, "missing FILE" when
+#                   one of its files is not there
+# pc-machine ID     switches to machine ID: selects it, reloads the PL with
+#                   its bitstream and restarts the PC (S80pl, S92pc)
+#
+# Machines: /usr/share/pc/machine.sh
+
+. /usr/share/pc/machine.sh
+
+if [ $# -eq 0 ]; then
+	sel=$(machine_selected)
+	for id in $(machine_ids); do
+		(
+			machine_load "$id"
+			m=$(machine_missing)
+			mark=" "
+			[ "$id" = "$sel" ] && mark="*"
+			printf '%s\t%s\t%s\t%s\n' "$mark" "$id" "$PC_NAME" "${m:+missing $m}"
+		)
+	done
+	exit 0
+fi
+
+id=$1
+if ! machine_conf "$id" >/dev/null; then
+	echo "pc-machine: no machine $id" >&2
+	exit 1
+fi
+machine_load "$id"
+if m=$(machine_missing); then
+	echo "pc-machine: $id needs $m" >&2
+	exit 1
+fi
+echo "$id" > "$MACHINE_SEL"
+sync
+# The PC lets go of the shell, the R5s of the PL; then the new bitstream
+/etc/init.d/S92pc stop
+/etc/init.d/S90r5 stop
+/etc/init.d/S80pl restart
+/etc/init.d/S90r5 start
+/etc/init.d/S92pc start

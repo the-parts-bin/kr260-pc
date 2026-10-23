@@ -1,8 +1,10 @@
 #!/bin/sh
 #
-# Starts the emulated PC (pc-run) once the PL is up (S80pl), as described in
-# /data/pc/pc.conf, which is written with defaults on first start. Disk
-# images go in /data/pc/images. The log is /var/log/pc-run.log.
+# Starts the emulated PC (pc-run) once the PL is up (S80pl): the selected
+# machine (its ROMs and options, see /usr/share/pc/machine.sh and
+# pc-machine) with what /data/pc/pc.conf says (written with defaults on
+# first start). Disk images go in /data/pc/images. The log is
+# /var/log/pc-run.log.
 #
 
 DAEMON=/usr/bin/pc-run
@@ -20,9 +22,9 @@ write_default_conf() {
 # no: don't start it
 PC_ENABLE=yes
 
-# Machine: ROMs (FILE@ADDRESS) and character generators, see pc-run's usage
+# The machine (bitstream, ROMs, switches) is chosen with pc-machine or in
+# the menu (Menu key). Character generators, see pc-run's usage:
 R=/usr/share/pc
-PC_ROMS="$R/glabios-xt.rom@fe000 $R/ide_xt.rom@c8000"
 PC_FONT=$R/cga8x8.bin
 PC_MDAFONT=$R/mda8x14.bin
 PC_FLOPPIES=2
@@ -50,6 +52,10 @@ start() {
 	[ -f "$CONF" ] || write_default_conf
 	. "$CONF"
 	[ "$PC_ENABLE" = yes ] || return 0
+	# The machine's ROMs and options (an old pc.conf's PC_ROMS give way)
+	. /usr/share/pc/machine.sh
+	id=$(machine_selected)
+	machine_load "$id"
 
 	set -- --grab --floppies "${PC_FLOPPIES:-1}" --monitor "${PC_MONITOR:-rgb}"
 	for r in $PC_ROMS; do
@@ -67,10 +73,11 @@ start() {
 		fi
 	fi
 	# shellcheck disable=SC2086
-	set -- "$@" $PC_OPTS
+	set -- "$@" $PC_MACHINE_OPTS $PC_OPTS
 
-	printf 'Starting pc-run: '
-	echo "pc-run $*" > "$LOG"
+	printf 'Starting pc-run (%s): ' "$id"
+	echo "machine $id: $PC_NAME" > "$LOG"
+	echo "pc-run $*" >> "$LOG"
 	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
 		-c 'exec "$0" "$@" >> '"$LOG"' 2>&1' "$DAEMON" "$@" && echo OK || echo FAIL
 }

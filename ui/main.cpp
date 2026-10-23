@@ -9,8 +9,9 @@
 // out of sight and the PC has the keyboard and mouse; the Menu key (next to
 // the right Windows key; it only came with the Windows 95 keyboards, so DOS
 // era software never needs it) brings up the PC's menu (floppy images,
-// monitor, reset), and Menu or Esc gives the input back to the PC. Without
-// pc-run, the UI shows its own windows: the "Video" window
+// monitor, the machine, reset), and Menu or Esc gives the input back to the
+// PC. Without pc-run, the UI shows its own windows (with the machine
+// selector, so another one can be started): the "Video" window
 // controls the PL pattern generator through R5 core 1 (RPMsg "vid"
 // commands, see r5/core1/main.c).
 //
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -132,11 +134,107 @@ bool power_off_button()
 	return confirmed;
 }
 
+// The machines (pc-machine, /usr/share/pc/machine.sh): which one runs, and
+// switching to another, which reloads the PL with its bitstream and
+// restarts the PC
+struct Machines {
+	struct Entry {
+		std::string id, name, missing;
+		bool selected = false;
+	};
+	std::vector<Entry> list;
+	Entry pending;
+	bool ask = false;
+	std::string status;
+	uint32_t loaded_ms = 0;
+
+	// pc-machine's list: "*" or " ", ID, name, "missing FILE" (tabs)
+	void load(uint32_t now_ms)
+	{
+		loaded_ms = now_ms;
+		list.clear();
+		FILE *p = popen("pc-machine 2>/dev/null", "r");
+		if (!p)
+			return;
+		char line[1024];
+		while (std::fgets(line, sizeof(line), p)) {
+			std::string l(line);
+			while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
+				l.pop_back();
+			std::vector<std::string> f;
+			size_t a = 0, b;
+			while ((b = l.find('\t', a)) != std::string::npos) {
+				f.push_back(l.substr(a, b - a));
+				a = b + 1;
+			}
+			f.push_back(l.substr(a));
+			if (f.size() < 3 || f[1].find('\'') != std::string::npos)
+				continue;
+			Entry e;
+			e.selected = f[0] == "*";
+			e.id = f[1];
+			e.name = f[2];
+			if (f.size() > 3 && f[3].rfind("missing ", 0) == 0)
+				e.missing = f[3].substr(8);
+			list.push_back(e);
+		}
+		pclose(p);
+	}
+
+	void draw(float label_w)
+	{
+		ImGui::Text("Machine");
+		ImGui::SameLine(label_w);
+		const Entry *cur = nullptr;
+		for (const Entry &e : list)
+			if (e.selected)
+				cur = &e;
+		ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+		if (ImGui::BeginCombo("##machine", cur ? cur->name.c_str() : "(none)")) {
+			for (const Entry &e : list) {
+				ImGui::BeginDisabled(!e.missing.empty());
+				if (ImGui::Selectable(e.name.c_str(), e.selected) && !e.selected) {
+					pending = e;
+					ask = true;
+				}
+				ImGui::EndDisabled();
+				if (!e.missing.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("needs %s", e.missing.c_str());
+			}
+			ImGui::EndCombo();
+		}
+		if (ask) {
+			ImGui::OpenPopup("Switch machine?");
+			ask = false;
+		}
+		if (ImGui::BeginPopupModal("Switch machine?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::Text("Switch to %s?", pending.name.c_str());
+			ImGui::Text("The PC restarts; unsaved work in it is lost.");
+			if (ImGui::Button("Switch")) {
+				// In the background: it stops pc-run (this menu goes) and
+				// reloads the PL
+				std::string cmd = "pc-machine '" + pending.id +
+						  "' </dev/null >/var/log/pc-machine.log 2>&1 &";
+				status = std::system(cmd.c_str()) == 0 ? "Switching to " + pending.name + "..."
+								       : "pc-machine failed";
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel"))
+				ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+		if (!status.empty())
+			ImGui::TextDisabled("%s", status.c_str());
+	}
+};
+
 // The emulated PC's menu, through pc-run's control socket
 struct PcMenu {
 	static constexpr const char *IMAGE_DIR = "/data/pc/images";
 
 	PcLink link{"/run/pc-run.sock"};
+	Machines machines;
 	std::vector<std::string> floppy_images;     // paths in IMAGE_DIR
 	bool was_open = false;
 
@@ -174,6 +272,8 @@ struct PcMenu {
 		was_open = true;
 		if (opening) {
 			scan();
+			machines.load(SDL_GetTicks());
+			machines.status.clear();
 			link.clear_error();
 			ImGui::SetNextWindowFocus();
 		}
@@ -214,6 +314,7 @@ struct PcMenu {
 			ImGui::SameLine(label_w);
 			ImGui::TextUnformatted(base_name(link.image(d)).c_str());
 		}
+		machines.draw(label_w);
 		ImGui::Text("Monitor");
 		ImGui::SameLine(label_w);
 		int monitor = link.composite() ? 1 : 0;
@@ -398,6 +499,16 @@ int main(int, char **)
 
 		video.poll(SDL_GetTicks());
 		video.draw();
+
+		// No PC running (stopped, starting, or a machine that did not
+		// start): the machine selector
+		if (SDL_GetTicks() - pc.machines.loaded_ms > 2000)
+			pc.machines.load(SDL_GetTicks());
+		ImGui::SetNextWindowPos(ImVec2(40, 260), ImGuiCond_FirstUseEver);
+		ImGui::Begin("PC");
+		ImGui::TextDisabled("The PC is not running (pc-run, /var/log/pc-run.log)");
+		pc.machines.draw(ImGui::CalcTextSize("Machine  ").x);
+		ImGui::End();
 
 		ImGui::Render();
 		glViewport(0, 0, static_cast<int>(io.DisplaySize.x),

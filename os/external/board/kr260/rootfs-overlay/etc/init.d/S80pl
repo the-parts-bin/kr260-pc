@@ -1,7 +1,8 @@
 #!/bin/sh
 #
 # Loads the PL bitstream through the FPGA manager by applying its device
-# tree overlay (/lib/firmware/core.dtbo, which names core.bin), starts the
+# tree overlay (/lib/firmware/core.dtbo, which names core.bin: a link to the
+# selected machine's bitstream, see /usr/share/pc/machine.sh), starts the
 # platform shell (pcctl start: test card -> capture -> scanout) once its
 # driver is up, then switches the DisplayPort to the PL's live video (shown
 # under the graphics plane).
@@ -24,6 +25,24 @@ live_video() {
 	fi
 }
 
+# core.bin -> the selected machine's bitstream, or the image's own (kept as
+# core-image.bin)
+select_bitstream() {
+	fw=/lib/firmware
+	[ -e $fw/core-image.bin ] || mv $fw/core.bin $fw/core-image.bin
+	bit=$fw/core-image.bin
+	if [ -r /usr/share/pc/machine.sh ] && grep -q " /data " /proc/mounts; then
+		. /usr/share/pc/machine.sh
+		id=$(machine_selected)
+		machine_load "$id"
+		if [ -n "$PC_BITSTREAM" ]; then
+			bit=$PC_BITSTREAM
+			echo "machine $id: $bit"
+		fi
+	fi
+	ln -sf "$bit" $fw/core.bin
+}
+
 # The pcshell driver binds to the overlay's node (udev loads the module)
 start_shell() {
 	command -v pcctl >/dev/null || return 0
@@ -42,6 +61,7 @@ start)
 	[ -f "$OVERLAY" ] || exit 0
 	grep -q configfs /proc/mounts || mount -t configfs none /sys/kernel/config
 	[ -d "$CFG" ] && exit 0
+	select_bitstream
 	printf 'Loading PL bitstream: '
 	mkdir "$CFG"
 	cat "$OVERLAY" > "$CFG/dtbo"
@@ -63,6 +83,9 @@ stop)
 	[ -w "$AUDIO" ] && echo 0 > "$AUDIO"
 	live_video 0
 	command -v pcctl >/dev/null && pcctl stop 2>/dev/null
+	# Let the last DMA bursts finish before the PL goes away (a burst cut
+	# short leaves the PS port stuck until a hardware reset)
+	usleep 200000
 	[ -d "$CFG" ] && rmdir "$CFG"
 	;;
 restart)
