@@ -15,3 +15,8 @@ CONFIG_DRM_FBDEV_EMULATION=y
 CONFIG_FRAMEBUFFER_CONSOLE=y
 # Mali-400 MP2 GPU (open-source lima driver, used by Mesa)
 CONFIG_DRM_LIMA=y
+# SMB server for the disk images pc-disk shares (ksmbd, with ksmbd-tools)
+CONFIG_NETWORK_FILESYSTEMS=y
+CONFIG_SMB_SERVER=y
+# Partitioned disk images on loop devices (losetup -P)
+CONFIG_MSDOS_PARTITION=y

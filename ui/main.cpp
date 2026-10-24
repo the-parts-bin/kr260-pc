@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,31 @@ bool power_off_button()
 	return confirmed;
 }
 
+// The lines a command prints, each split at tabs
+static std::vector<std::vector<std::string>> command_lines(const char *cmd)
+{
+	std::vector<std::vector<std::string>> lines;
+	FILE *p = popen(cmd, "r");
+	if (!p)
+		return lines;
+	char line[1024];
+	while (std::fgets(line, sizeof(line), p)) {
+		std::string l(line);
+		while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
+			l.pop_back();
+		std::vector<std::string> f;
+		size_t a = 0, b;
+		while ((b = l.find('\t', a)) != std::string::npos) {
+			f.push_back(l.substr(a, b - a));
+			a = b + 1;
+		}
+		f.push_back(l.substr(a));
+		lines.push_back(f);
+	}
+	pclose(p);
+	return lines;
+}
+
 // The machines (pc-machine, /usr/share/pc/machine.sh): which one runs, and
 // switching to another, which reloads the PL with its bitstream and
 // restarts the PC
@@ -153,21 +179,7 @@ struct Machines {
 	{
 		loaded_ms = now_ms;
 		list.clear();
-		FILE *p = popen("pc-machine 2>/dev/null", "r");
-		if (!p)
-			return;
-		char line[1024];
-		while (std::fgets(line, sizeof(line), p)) {
-			std::string l(line);
-			while (!l.empty() && (l.back() == '\n' || l.back() == '\r'))
-				l.pop_back();
-			std::vector<std::string> f;
-			size_t a = 0, b;
-			while ((b = l.find('\t', a)) != std::string::npos) {
-				f.push_back(l.substr(a, b - a));
-				a = b + 1;
-			}
-			f.push_back(l.substr(a));
+		for (const std::vector<std::string> &f : command_lines("pc-machine 2>/dev/null")) {
 			if (f.size() < 3 || f[1].find('\'') != std::string::npos)
 				continue;
 			Entry e;
@@ -178,7 +190,14 @@ struct Machines {
 				e.missing = f[3].substr(8);
 			list.push_back(e);
 		}
-		pclose(p);
+	}
+
+	const Entry *current() const
+	{
+		for (const Entry &e : list)
+			if (e.selected)
+				return &e;
+		return nullptr;
 	}
 
 	void draw(float label_w)
@@ -229,12 +248,161 @@ struct Machines {
 	}
 };
 
+// Disk images (pc-disk): the selected machine's hard disk, and sharing
+// images over SMB (only while the PC does not use them)
+struct Disks {
+	struct Image {
+		std::string name, uses;
+		long kb = 0;
+		bool floppy = false, open = false, shared = false;
+	};
+	std::vector<Image> list;
+	std::string hd;                 // the machine's hard disk (a path; empty: none)
+	std::string pending;            // the image to switch to ("none": no disk)
+	bool ask = false;
+	std::string status;
+
+	static bool has_word(const std::string &s, const char *w)
+	{
+		size_t n = std::strlen(w);
+		for (size_t a = 0; a < s.size();) {
+			size_t b = s.find(' ', a);
+			if (b == std::string::npos)
+				b = s.size();
+			if (s.compare(a, b - a, w) == 0 && b - a == n)
+				return true;
+			a = b + 1;
+		}
+		return false;
+	}
+
+	// pc-disk's list: name, KB, floppy/disk, uses ("open", "shared", "hd:IDs")
+	void load()
+	{
+		list.clear();
+		for (const std::vector<std::string> &f : command_lines("pc-disk 2>/dev/null")) {
+			if (f.size() < 3 || f[0].find('\'') != std::string::npos)
+				continue;
+			Image i;
+			i.name = f[0];
+			i.kb = std::atol(f[1].c_str());
+			i.floppy = f[2] == "floppy";
+			if (f.size() > 3)
+				i.uses = f[3];
+			i.open = has_word(i.uses, "open");
+			i.shared = has_word(i.uses, "shared");
+			list.push_back(i);
+		}
+		hd.clear();
+		for (const std::vector<std::string> &f : command_lines("pc-disk hd 2>/dev/null"))
+			if (!f.empty())
+				hd = f[0];
+	}
+
+	bool is_shared(const std::string &name) const
+	{
+		for (const Image &i : list)
+			if (i.name == name)
+				return i.shared;
+		return false;
+	}
+
+	// The command's first line of output, or its error
+	static std::string run(const std::string &cmd)
+	{
+		std::vector<std::vector<std::string>> out = command_lines((cmd + " 2>&1").c_str());
+		return out.empty() || out[0].empty() ? std::string() : out[0][0];
+	}
+
+	void draw(float label_w, const std::string &machine)
+	{
+		ImGui::Text("Hard disk");
+		ImGui::SameLine(label_w);
+		std::string shown = hd.empty() ? "(none)" : hd.substr(hd.rfind('/') + 1);
+		ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+		if (ImGui::BeginCombo("##hd", shown.c_str())) {
+			if (ImGui::Selectable("(none)", hd.empty()) && !hd.empty()) {
+				pending = "none";
+				ask = true;
+			}
+			for (const Image &i : list) {
+				if (i.floppy)
+					continue;
+				bool cur = !hd.empty() && hd.substr(hd.rfind('/') + 1) == i.name;
+				ImGui::BeginDisabled(i.shared);
+				char label[300];
+				std::snprintf(label, sizeof(label), "%s (%ld MB)%s", i.name.c_str(),
+					      i.kb / 1024, i.shared ? " shared" : "");
+				if (ImGui::Selectable(label, cur) && !cur) {
+					pending = i.name;
+					ask = true;
+				}
+				ImGui::EndDisabled();
+			}
+			ImGui::EndCombo();
+		}
+		if (ask) {
+			ImGui::OpenPopup("Change hard disk?");
+			ask = false;
+		}
+		if (ImGui::BeginPopupModal("Change hard disk?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::Text("Give %s the hard disk %s?", machine.c_str(),
+				    pending == "none" ? "(none)" : pending.c_str());
+			ImGui::Text("The PC restarts; unsaved work in it is lost.");
+			if (ImGui::Button("Change")) {
+				// In the background: it restarts pc-run (this menu goes)
+				std::string cmd = "pc-disk use '" + pending +
+						  "' </dev/null >/var/log/pc-disk.log 2>&1 &";
+				status = std::system(cmd.c_str()) == 0 ? "Changing the hard disk..."
+								       : "pc-disk failed";
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel"))
+				ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+
+		if (ImGui::CollapsingHeader("Share disk images (SMB)")) {
+			ImGui::TextDisabled("Copy files onto an image from another computer: smb://%s/NAME",
+					    "kr260");
+			ImGui::TextDisabled("Only images the PC is not using; unshare before it uses one.");
+			for (const Image &i : list) {
+				ImGui::PushID(i.name.c_str());
+				ImGui::TextUnformatted(i.name.c_str());
+				ImGui::SameLine(ImGui::GetFontSize() * 14);
+				if (i.shared) {
+					if (ImGui::Button("Unshare")) {
+						std::string r = run("pc-disk unshare '" + i.name + "'");
+						status = r.empty() ? i.name + " unshared" : r;
+						load();
+					}
+				} else {
+					ImGui::BeginDisabled(i.open);
+					if (ImGui::Button("Share")) {
+						std::string r = run("pc-disk share '" + i.name + "'");
+						status = r.rfind("pc-disk:", 0) == 0 ? r : "shared as " + r;
+						load();
+					}
+					ImGui::EndDisabled();
+					if (i.open)
+						ImGui::SameLine(), ImGui::TextDisabled("in use by the PC");
+				}
+				ImGui::PopID();
+			}
+		}
+		if (!status.empty())
+			ImGui::TextDisabled("%s", status.c_str());
+	}
+};
+
 // The emulated PC's menu, through pc-run's control socket
 struct PcMenu {
 	static constexpr const char *IMAGE_DIR = "/data/pc/images";
 
 	PcLink link{"/run/pc-run.sock"};
 	Machines machines;
+	Disks disks;
 	std::vector<std::string> floppy_images;     // paths in IMAGE_DIR
 	bool was_open = false;
 
@@ -257,8 +425,9 @@ struct PcMenu {
 			struct stat st;
 			if (e->d_name[0] == '.' || stat(path.c_str(), &st) || !S_ISREG(st.st_mode))
 				continue;
+			// (not the shared ones: Linux writes to those)
 			if (std::find(std::begin(kb), std::end(kb), st.st_size / 1024) != std::end(kb) &&
-			    st.st_size % 1024 == 0)
+			    st.st_size % 1024 == 0 && !disks.is_shared(e->d_name))
 				floppy_images.push_back(path);
 		}
 		closedir(d);
@@ -271,8 +440,10 @@ struct PcMenu {
 		bool opening = !was_open;
 		was_open = true;
 		if (opening) {
-			scan();
 			machines.load(SDL_GetTicks());
+			disks.load();
+			disks.status.clear();
+			scan();
 			machines.status.clear();
 			link.clear_error();
 			ImGui::SetNextWindowFocus();
@@ -307,7 +478,8 @@ struct PcMenu {
 			ImGui::EndDisabled();
 			ImGui::PopID();
 		}
-		for (int d = 2; d < PcLink::DRIVES; d++) {
+		// Hard disk 0 is the machine's (Disks); any others as pc-run has them
+		for (int d = 3; d < PcLink::DRIVES; d++) {
 			if (link.image(d).empty())
 				continue;
 			ImGui::Text("Hard disk %d", d - 2);
@@ -315,6 +487,8 @@ struct PcMenu {
 			ImGui::TextUnformatted(base_name(link.image(d)).c_str());
 		}
 		machines.draw(label_w);
+		const Machines::Entry *m = machines.current();
+		disks.draw(label_w, m ? m->name : std::string("the machine"));
 		ImGui::Text("Monitor");
 		ImGui::SameLine(label_w);
 		int monitor = link.composite() ? 1 : 0;

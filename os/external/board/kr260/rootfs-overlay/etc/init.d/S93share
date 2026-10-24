@@ -1,0 +1,54 @@
+#!/bin/sh
+#
+# The SMB server (ksmbd: the kernel's, with ksmbd.mountd) for the disk
+# images pc-disk shares: its configuration is /run/pc-share/ksmbd.conf,
+# written by pc-disk. Nothing is shared at boot. stop unshares them all.
+#
+
+SHARE_DIR=/run/pc-share
+CONF=$SHARE_DIR/ksmbd.conf
+USERS=$SHARE_DIR/ksmbdpwd.db
+LOCK=/run/ksmbd.lock
+
+start() {
+	[ -x /usr/sbin/ksmbd.mountd ] || return 0
+	printf 'Starting ksmbd: '
+	mkdir -p "$SHARE_DIR"
+	[ -f "$CONF" ] ||
+		printf '[global]\n\tnetbios name = KR260\n\tmap to guest = bad user\n' > "$CONF"
+	: >> "$USERS"
+	modprobe ksmbd 2>/dev/null
+	ksmbd.mountd -C "$CONF" -P "$USERS" && echo OK || echo FAIL
+}
+
+stop() {
+	printf 'Stopping ksmbd: '
+	for f in "$SHARE_DIR"/*.img; do
+		[ -f "$f" ] && pc-disk unshare "$(cat "$f")"
+	done
+	ksmbd.control -s >/dev/null 2>&1
+	echo OK
+}
+
+reload() {
+	# ksmbd.mountd rereads its configuration on SIGHUP
+	if [ -f "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
+		kill -HUP "$(cat "$LOCK")"
+	else
+		start
+	fi
+}
+
+case "$1" in
+start|stop|reload)
+	"$1"
+	;;
+restart)
+	stop
+	start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|reload}"
+	exit 1
+	;;
+esac

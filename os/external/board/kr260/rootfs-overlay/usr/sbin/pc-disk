@@ -1,0 +1,234 @@
+#!/bin/sh
+#
+# Disk images of the emulated PC (/data/pc/images):
+#
+# pc-disk                  lists them, one per line, tab-separated: name,
+#                          size in KB, "floppy" or "disk", then what uses it:
+#                          "open" (the running PC has it), "shared",
+#                          "hd:ID,..." (the hard disk of those machines)
+# pc-disk hd [ID]          prints machine ID's hard disk (default: the
+#                          selected machine)
+# pc-disk use IMAGE [ID]   makes IMAGE (a name in /data/pc/images, a path, or
+#                          "none") machine ID's hard disk; restarts the PC
+#                          when ID is the running machine
+# pc-disk share IMAGE      mounts IMAGE's FAT filesystem (the first
+#                          partition, or the whole image for a floppy) and
+#                          exports it over SMB (\\kr260\NAME, read-write,
+#                          guest): to copy software onto it from another
+#                          computer
+# pc-disk unshare IMAGE    ends that: unexports, unmounts, flushes
+# pc-disk new NAME MB      makes a hard disk image: an MBR, one FAT16
+#                          partition (up to 2047 MB), empty (not bootable:
+#                          SYS C: from a boot floppy makes it so)
+#
+# A shared image is not the PC's while it is shared, and the other way
+# round: share refuses an image the running PC has open, use refuses a
+# shared one, and S92pc starts the PC without a shared hard disk. Two
+# writers (the PC's DOS and Linux) of one FAT filesystem would corrupt it.
+
+. /usr/share/pc/machine.sh
+# pc.conf's PC_HD0: the hard disk of machines without their own
+[ -f /data/pc/pc.conf ] && . /data/pc/pc.conf
+
+IMAGES=/data/pc/images
+SHARE_DIR=/run/pc-share
+KSMBD_CONF=$SHARE_DIR/ksmbd.conf
+PIDFILE=/var/run/pc-run.pid
+
+die() {
+	echo "pc-disk: $*" >&2
+	exit 1
+}
+
+# The path of image $1 (a name in IMAGES, or a path)
+image_path() {
+	case "$1" in
+	*/*) echo "$1" ;;
+	*) echo "$IMAGES/$1" ;;
+	esac
+}
+
+# The share name of image path $1: its file name without the extension,
+# letters, digits, - and _ only
+share_name() {
+	b=${1##*/}
+	b=${b%.*}
+	echo "$b" | tr -c 'A-Za-z0-9_\n-' _
+}
+
+# Whether the running PC has image path $1 open
+pc_has_open() {
+	pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+	[ -d "/proc/$pid/fd" ] || return 1
+	real=$(readlink -f "$1")
+	for fd in /proc/"$pid"/fd/*; do
+		[ "$(readlink -f "$fd" 2>/dev/null)" = "$real" ] && return 0
+	done
+	return 1
+}
+
+# Whether image path $1 is shared
+is_shared() {
+	[ -f "$SHARE_DIR/$(share_name "$1").img" ]
+}
+
+# A free loop device on image $1, its partitions scanned (busybox's losetup
+# has no --show)
+loop_attach() {
+	l=$(losetup -f) || return 1
+	losetup -P "$l" "$1" || return 1
+	echo "$l"
+}
+
+# The size of file $1 in bytes (busybox has no stat)
+size_of() {
+	ls -ln "$1" | awk '{ print $5 }'
+}
+
+is_floppy() {
+	case $(($(size_of "$1") / 1024)) in
+	160|180|320|360|720|1200|1440|2880) return 0 ;;
+	esac
+	return 1
+}
+
+# ksmbd's configuration: the shared images
+write_ksmbd_conf() {
+	mkdir -p "$SHARE_DIR"
+	{
+		printf '[global]\n'
+		printf '\tserver string = KR260 PC disk images\n'
+		printf '\tnetbios name = KR260\n'
+		printf '\tmap to guest = bad user\n'
+		printf '\tguest account = nobody\n'
+		for f in "$SHARE_DIR"/*.img; do
+			[ -f "$f" ] || continue
+			n=$(basename "$f" .img)
+			printf '\n[%s]\n' "$n"
+			printf '\tcomment = %s\n' "$(cat "$f")"
+			printf '\tpath = %s/mnt/%s\n' "$SHARE_DIR" "$n"
+			printf '\tread only = no\n'
+			printf '\tguest ok = yes\n'
+			printf '\tforce user = root\n'
+			printf '\tforce group = root\n'
+		done
+	} > "$KSMBD_CONF.new"
+	mv "$KSMBD_CONF.new" "$KSMBD_CONF"
+}
+
+ksmbd_reload() {
+	write_ksmbd_conf
+	/etc/init.d/S93share reload >/dev/null 2>&1
+}
+
+cmd_list() {
+	sel_hd=
+	for img in "$IMAGES"/*; do
+		[ -f "$img" ] || continue
+		kb=$(($(size_of "$img") / 1024))
+		kind=disk
+		is_floppy "$img" && kind=floppy
+		uses=
+		pc_has_open "$img" && uses="open"
+		is_shared "$img" && uses="${uses:+$uses }shared"
+		hd=
+		for id in $(machine_ids); do
+			[ "$(machine_hd0 "$id")" = "$img" ] && hd="${hd:+$hd,}$id"
+		done
+		[ -n "$hd" ] && uses="${uses:+$uses }hd:$hd"
+		printf '%s\t%s\t%s\t%s\n' "${img##*/}" "$kb" "$kind" "$uses"
+	done
+}
+
+cmd_hd() {
+	id=${1:-$(machine_selected)}
+	machine_hd0 "$id"
+}
+
+cmd_use() {
+	[ -n "$1" ] || die "use IMAGE|none [ID]"
+	id=${2:-$(machine_selected)}
+	machine_conf "$id" >/dev/null || die "no machine $id"
+	if [ "$1" = none ]; then
+		path=none
+	else
+		path=$(image_path "$1")
+		[ -f "$path" ] || die "no image $path"
+		is_shared "$path" && die "${path##*/} is shared (pc-disk unshare first)"
+	fi
+	mkdir -p "$DISKS_DIR"
+	echo "$path" > "$DISKS_DIR/$id"
+	sync
+	if [ "$id" = "$(machine_selected)" ] && [ -f "$PIDFILE" ]; then
+		/etc/init.d/S92pc restart
+	fi
+}
+
+cmd_share() {
+	[ -n "$1" ] || die "share IMAGE"
+	path=$(image_path "$1")
+	[ -f "$path" ] || die "no image $path"
+	n=$(share_name "$path")
+	is_shared "$path" && return 0
+	pc_has_open "$path" && die "the PC has ${path##*/} open (eject it, or give its machine another disk)"
+	mkdir -p "$SHARE_DIR/mnt/$n"
+	loop=$(loop_attach "$path") || die "losetup failed"
+	dev=$loop
+	# A partitioned image: its first partition (a floppy has none)
+	usleep 200000
+	[ -b "${loop}p1" ] && dev=${loop}p1
+	if ! mount -t vfat -o flush,shortname=mixed,uid=0,gid=0,umask=0 "$dev" "$SHARE_DIR/mnt/$n"; then
+		losetup -d "$loop"
+		rmdir "$SHARE_DIR/mnt/$n"
+		die "${path##*/}: no FAT filesystem"
+	fi
+	echo "$loop" > "$SHARE_DIR/$n.loop"
+	echo "$path" > "$SHARE_DIR/$n.img"
+	ksmbd_reload
+	echo "\\\\$(hostname)\\$n"
+}
+
+cmd_unshare() {
+	[ -n "$1" ] || die "unshare IMAGE"
+	path=$(image_path "$1")
+	n=$(share_name "$path")
+	[ -f "$SHARE_DIR/$n.img" ] || return 0
+	rm -f "$SHARE_DIR/$n.img"
+	ksmbd_reload
+	sync
+	umount "$SHARE_DIR/mnt/$n" 2>/dev/null || { sleep 1; umount "$SHARE_DIR/mnt/$n"; } ||
+		die "$SHARE_DIR/mnt/$n busy"
+	losetup -d "$(cat "$SHARE_DIR/$n.loop")"
+	rm -f "$SHARE_DIR/$n.loop"
+	rmdir "$SHARE_DIR/mnt/$n"
+	sync
+}
+
+cmd_new() {
+	[ -n "$2" ] || die "new NAME MB"
+	path=$(image_path "$1")
+	mb=$2
+	[ -e "$path" ] && die "$path exists"
+	[ "$mb" -ge 4 ] && [ "$mb" -le 2047 ] || die "size: 4 to 2047 MB"
+	truncate -s "${mb}M" "$path" || die "cannot create $path"
+	# One FAT16 partition (type 06) from sector 63, as DOS's FDISK puts it
+	echo '63,,6,*' | sfdisk -q --label dos "$path" >/dev/null || die "sfdisk failed"
+	loop=$(loop_attach "$path") || die "losetup failed"
+	usleep 200000
+	mkfs.vfat -F 16 -h 63 -n "$(share_name "$path" | cut -c1-11 | tr a-z A-Z)" "${loop}p1" >/dev/null
+	ok=$?
+	losetup -d "$loop"
+	[ $ok -eq 0 ] || { rm -f "$path"; die "mkfs.vfat failed"; }
+	sync
+	echo "$path"
+}
+
+case "$1" in
+"") cmd_list ;;
+hd) shift; cmd_hd "$@" ;;
+use) shift; cmd_use "$@" ;;
+share) shift; cmd_share "$@" ;;
+unshare) shift; cmd_unshare "$@" ;;
+new) shift; cmd_new "$@" ;;
+*) die "unknown command $1 (see the top of $0)" ;;
+esac

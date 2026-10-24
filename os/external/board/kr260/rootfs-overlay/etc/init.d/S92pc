@@ -33,7 +33,8 @@ PC_FLOPPIES=2
 PC_MONITOR=rgb
 
 # Disk images (empty: none). Floppies can also be changed from the menu
-# (Menu key).
+# (Menu key); each machine's hard disk is chosen there or with pc-disk use
+# (PC_HD0 is the default).
 PC_FD0=
 PC_FD1=
 PC_HD0=/data/pc/images/freedos.img
@@ -65,11 +66,17 @@ start() {
 	[ -n "$PC_MDAFONT" ] && set -- "$@" --mdafont "$PC_MDAFONT"
 	[ -n "$PC_FD0" ] && set -- "$@" --fd0 "$PC_FD0"
 	[ -n "$PC_FD1" ] && set -- "$@" --fd1 "$PC_FD1"
-	if [ -n "$PC_HD0" ]; then
-		if [ -f "$PC_HD0" ]; then
-			set -- "$@" --hd0 "$PC_HD0"
+	# The machine's hard disk (pc-disk use), unless it is shared
+	hd0=$(machine_hd0 "$id")
+	if [ -n "$hd0" ]; then
+		n=${hd0##*/}
+		n=$(echo "${n%.*}" | tr -c 'A-Za-z0-9_\n-' _)
+		if [ ! -f "$hd0" ]; then
+			echo "pc-run: $hd0 missing, starting without a hard disk"
+		elif [ -f "/run/pc-share/$n.img" ]; then
+			echo "pc-run: $hd0 is shared (pc-disk unshare), starting without a hard disk"
 		else
-			echo "pc-run: $PC_HD0 missing, starting without a hard disk"
+			set -- "$@" --hd0 "$hd0"
 		fi
 	fi
 	# shellcheck disable=SC2086

@@ -8,7 +8,9 @@
 #   PC_ROMS          ROM images, FILE@ADDRESS ($R is /usr/share/pc)
 #   PC_MACHINE_OPTS  pc-run options of the machine, e.g. its switches
 # The selected machine's ID is in /data/pc/machine (default: xt-cga).
-# Disks, floppies and the monitor stay in /data/pc/pc.conf.
+# Each machine's hard disk is in /data/pc/disks/ID (an image path, or
+# "none"; pc-disk use), else pc.conf's PC_HD0. Floppies and the monitor
+# stay in /data/pc/pc.conf.
 
 MACHINE_SEL=/data/pc/machine
 MACHINE_DEFAULT=xt-cga
@@ -65,5 +67,17 @@ machine_selected() {
 		echo "$id"
 	else
 		echo "$MACHINE_DEFAULT"
+	fi
+}
+
+DISKS_DIR=/data/pc/disks
+
+# The hard disk image of machine $1 (empty: none); PC_HD0 is pc.conf's
+machine_hd0() {
+	if [ -f "$DISKS_DIR/$1" ]; then
+		d=$(cat "$DISKS_DIR/$1")
+		[ "$d" = none ] || echo "$d"
+	else
+		echo "$PC_HD0"
 	fi
 }
