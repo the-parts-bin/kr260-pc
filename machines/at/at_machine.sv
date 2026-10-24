@@ -27,7 +27,9 @@
 // VGA BIOS at C0000, the XTIDE BIOS at C8000), F0000-FFFFF the system BIOS
 // (64K), also at FF0000-FFFFFF where the 286 starts (CS base FF0000, IP
 // FFF0). The host loads the ROMs through the load port (ld_*, a physical
-// address) while the machine is in reset.
+// address) while the machine is in reset; with ld_font it writes the CMOS
+// RAM (3000-303F), which it reads back through peek_* (00-3F; the
+// battery: pc-run keeps it in a file).
 //
 // Bus: SPK286's normalised 80286 bus; a cycle stays valid until READY.
 // Memory on the board is 16 bits wide. The 8-bit devices sit behind the AT's
@@ -66,8 +68,13 @@ module at_machine #(
 
     // Host load port (the BIOS ROM)
     input  wire         ld_we,
+    input  wire         ld_font,        // the other space: 3000-303F the CMOS RAM
+                                        // (the XT's fonts are at 0000-1FFF)
     input  wire  [23:0] ld_addr,
     input  wire   [7:0] ld_data,
+    // The host reads machine state: 00-3F the CMOS RAM (a clock later)
+    input  wire  [15:0] peek_addr,
+    output logic  [7:0] peek_data,
 
     // The XT's configuration switches, for an XT BIOS on this machine (see
     // port 62h below)
@@ -486,8 +493,8 @@ module at_machine #(
         .clk(clk), .addr(ram_w), .we(ram_we),
         .wdata(ram_dma_we ? {2{dma_wbyte}} : data_out), .rdata(ram_q)
     );
-    wire       ld_rom = ld_we && ld_addr[23:16] == 8'h0f;
-    wire       ld_opt = ld_we && ld_addr[23:17] == 7'b0000110;
+    wire       ld_rom = ld_we && !ld_font && ld_addr[23:16] == 8'h0f;
+    wire       ld_opt = ld_we && !ld_font && ld_addr[23:17] == 7'b0000110;
     wire [1:0] ld_be  = {ld_addr[0], !ld_addr[0]};
     word_ram #(.WORDS(32768)) rom (
         .clk(clk), .addr(ld_rom ? ld_addr[15:1] : maddr[15:1]), .we(ld_rom ? ld_be : 2'b00),
@@ -600,12 +607,14 @@ module at_machine #(
     end
 
     // MC146818
-    logic [7:0] rtc_q;
+    logic [7:0] rtc_q, rtc_peek;
+    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : 8'hff;
     rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_KB + DDR_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
         .wdata(wr_byte), .rdata(rtc_q),
-        .ld_we(1'b0), .ld_addr(6'd0), .ld_data(8'd0),
+        .ld_we(ld_we && ld_font && ld_addr[23:6] == 18'(24'h3000 >> 6)), .ld_addr(ld_addr[5:0]),
+        .ld_data(ld_data), .h_addr(peek_addr[5:0]), .h_data(rtc_peek),
         .irq(rtc_irq)
     );
 

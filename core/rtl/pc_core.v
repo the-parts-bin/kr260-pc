@@ -152,6 +152,8 @@ module pc_core (
     wire        m_aud_valid;
     wire [15:0] m_aud_l, m_aud_r;
     wire        m_ddr_req, m_ddr_we, m_ddr_done;
+    wire [15:0] m_peek_addr;
+    wire  [7:0] m_peek_data;
     wire [25:4] m_ddr_line;
     wire [15:0] m_ddr_wbe;
     wire [127:0] m_ddr_wdata, m_ddr_rdata;
@@ -229,6 +231,7 @@ module pc_core (
         .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_cfg2(m_cfg2), .m_cfg3(m_cfg3),
         .m_post(m_post),
         .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
+        .m_peek_addr(m_peek_addr), .m_peek_data(m_peek_data),
         .m_ddr_req(m_ddr_req), .m_ddr_we(m_ddr_we), .m_ddr_line(m_ddr_line),
         .m_ddr_wbe(m_ddr_wbe), .m_ddr_wdata(m_ddr_wdata), .m_ddr_done(m_ddr_done),
         .m_ddr_rdata(m_ddr_rdata),
@@ -292,7 +295,8 @@ module pc_core (
     at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
-        .ld_we(m_ld_we && !m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
+        .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
+        .peek_addr(m_peek_addr), .peek_data(m_peek_data),
         .sw1(m_cfg0[7:0]),
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
@@ -309,7 +313,8 @@ module pc_core (
         .dbg_cyc(), .dbg_status(), .dbg_addr(), .dbg_data(), .dbg_bhe_n()
     );
 `else
-    // (no memory in DDR)
+    // (no memory in DDR, nothing to peek)
+    assign m_peek_data = 8'hff;
     assign m_ddr_req = 0;
     assign m_ddr_we = 0;
     assign m_ddr_line = 0;

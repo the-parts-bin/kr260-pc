@@ -1,0 +1,99 @@
+#include "cmos.h"
+
+#include <cstdio>
+
+namespace pc {
+
+std::vector<uint8_t> cmos_read(Regs &regs)
+{
+	std::vector<uint8_t> cmos(CMOS_BYTES);
+	for (unsigned i = 0; i < CMOS_BYTES; i++) {
+		regs.write(reg::MACH_PEEK_ADDR, i);
+		// The address crosses into the machine's clock and the byte back:
+		// a few clocks, less than one register read takes
+		regs.read(reg::MACH_PEEK_DATA);
+		cmos[i] = uint8_t(regs.read(reg::MACH_PEEK_DATA));
+	}
+	return cmos;
+}
+
+void cmos_write(Regs &regs, const std::vector<uint8_t> &cmos)
+{
+	regs.write(reg::LD_ADDR, CMOS_LOAD | 0x80000000u);
+	for (size_t i = 0; i < cmos.size() && i < CMOS_BYTES; i++) {
+		while (regs.read(reg::LD_STATUS) & 1) {
+		}
+		regs.write(reg::LD_DATA, cmos[i]);
+	}
+}
+
+void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t)
+{
+	const bool binary = cmos[0x0b] & 0x04;
+	const bool h24 = cmos[0x0b] & 0x02;
+	auto enc = [binary](int v) { return uint8_t(binary ? v : (v / 10) << 4 | v % 10); };
+	cmos[0x00] = enc(t.tm_sec > 59 ? 59 : t.tm_sec);
+	cmos[0x02] = enc(t.tm_min);
+	if (h24)
+		cmos[0x04] = enc(t.tm_hour);
+	else
+		cmos[0x04] = uint8_t(enc(t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12) |
+				     (t.tm_hour >= 12 ? 0x80 : 0));
+	cmos[0x06] = enc(t.tm_wday + 1);
+	cmos[0x07] = enc(t.tm_mday);
+	cmos[0x08] = enc(t.tm_mon + 1);
+	cmos[0x09] = enc((t.tm_year + 1900) % 100);
+	cmos[0x32] = enc((t.tm_year + 1900) / 100);
+}
+
+bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+{
+	if (a.size() != b.size())
+		return true;
+	for (size_t i = 0x0e; i < a.size(); i++)
+		if (a[i] != b[i])
+			return true;
+	return a[0x0b] != b[0x0b] || (a[0x0a] & 0x7f) != (b[0x0a] & 0x7f);
+}
+
+void CmosKeeper::start(Regs &regs)
+{
+	std::vector<uint8_t> cmos;
+	if (FILE *f = fopen(path_.c_str(), "rb")) {
+		cmos.resize(CMOS_BYTES);
+		if (fread(cmos.data(), 1, CMOS_BYTES, f) != CMOS_BYTES)
+			cmos.clear();
+		fclose(f);
+	}
+	if (cmos.empty())
+		cmos = cmos_read(regs);         // the machine's defaults
+	else
+		printf("cmos: %s\n", path_.c_str());
+	std::time_t now = std::time(nullptr);
+	std::tm t;
+	localtime_r(&now, &t);
+	cmos_set_time(cmos, t);
+	cmos_write(regs, cmos);
+	saved_ = cmos;
+}
+
+void CmosKeeper::poll(Regs &regs)
+{
+	std::vector<uint8_t> cmos = cmos_read(regs);
+	if (!saved_.empty() && !cmos_settings_differ(cmos, saved_))
+		return;
+	std::string tmp = path_ + ".new";
+	FILE *f = fopen(tmp.c_str(), "wb");
+	if (!f) {
+		perror(tmp.c_str());
+		return;
+	}
+	bool ok = fwrite(cmos.data(), 1, cmos.size(), f) == cmos.size();
+	ok = fclose(f) == 0 && ok;
+	if (ok && rename(tmp.c_str(), path_.c_str()) == 0)
+		saved_ = cmos;
+	else
+		perror(path_.c_str());
+}
+
+}  // namespace pc

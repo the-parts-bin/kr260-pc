@@ -7,6 +7,8 @@
 #   PC_BITSTREAM     the PL bitstream (empty: the image's own)
 #   PC_ROMS          ROM images, FILE@ADDRESS ($R is /usr/share/pc)
 #   PC_MACHINE_OPTS  pc-run options of the machine, e.g. its switches
+#   PC_CMOS          yes: the machine has CMOS RAM (an AT), kept in
+#                    /data/pc/cmos/ID.bin (pc-run --cmos)
 # The selected machine's ID is in /data/pc/machine (default: xt-cga).
 # Each machine's hard disk is in /data/pc/disks/ID (an image path, or
 # "none"; pc-disk use), else pc.conf's PC_HD0. Floppies and the monitor
@@ -41,6 +43,7 @@ machine_load() {
 	PC_BITSTREAM=
 	PC_ROMS=
 	PC_MACHINE_OPTS=
+	PC_CMOS=
 	. "$(machine_conf "$1")"
 }
 

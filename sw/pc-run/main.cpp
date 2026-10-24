@@ -7,7 +7,7 @@
 //          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
-//          [--control SOCKET]
+//          [--control SOCKET] [--cmos FILE]
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
 // --floppies sets the number of drives the machine has (default: as many as
@@ -16,7 +16,9 @@
 // exit the machine is held in reset and the display returns to the test
 // card. --monitor picks the CGA picture: an RGBI monitor or a colour TV on
 // the composite output, whose saturation (default 100) and hue (default 0)
-// can be turned like a TV's.
+// can be turned like a TV's. --cmos FILE keeps an AT's CMOS RAM in FILE as
+// its battery would (cmos.h): loaded at start, with the time from Linux,
+// saved when its settings change and on exit.
 //
 // Control socket (default /run/pc-run.sock), one command per line:
 //   state                      send all state lines again
@@ -50,6 +52,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -57,6 +60,7 @@
 #include "control.h"
 #include "disk.h"
 #include "input.h"
+#include "cmos.h"
 #include "picture.h"
 #include "shell.h"
 
@@ -124,7 +128,7 @@ void usage()
 		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
-		"              [--control SOCKET]\n");
+		"              [--control SOCKET] [--cmos FILE]\n");
 }
 
 bool read_file(const std::string &path, std::vector<uint8_t> &data)
@@ -223,7 +227,7 @@ int main(int argc, char **argv)
 	const char *images[DiskService::DEVICES] = {};
 	bool read_only = false, grab = false, use_mouse = true;
 	std::vector<std::pair<std::string, uint32_t>> roms;
-	std::string font, mdafont, control_path = "/run/pc-run.sock";
+	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path;
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
 	bool composite = false;
@@ -280,6 +284,8 @@ int main(int argc, char **argv)
 			hue = atoi(argv[++i]);
 		} else if (a == "--control" && has_arg) {
 			control_path = argv[++i];
+		} else if (a == "--cmos" && has_arg) {
+			cmos_path = argv[++i];
 		} else {
 			usage();
 			return 2;
@@ -287,6 +293,10 @@ int main(int argc, char **argv)
 	}
 	if (floppies < 0)
 		floppies = images[1] ? 2 : 1;
+
+	std::unique_ptr<CmosKeeper> cmos;
+	if (!cmos_path.empty())
+		cmos = std::make_unique<CmosKeeper>(cmos_path);
 
 	UioShell shell;
 	std::string err;
@@ -343,6 +353,8 @@ int main(int argc, char **argv)
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
+		if (cmos)
+			cmos->start(shell);
 		shell.write(reg::CTRL, 0);
 		shell.write(reg::FB_LO, uint32_t(shell.buffer_phys()));
 		shell.write(reg::FB_HI, uint32_t(shell.buffer_phys() >> 32));
@@ -498,6 +510,9 @@ int main(int argc, char **argv)
 		if (time(nullptr) != last_scan) {
 			last_scan = time(nullptr);
 			open_inputs(inputs, grab && !menu);
+			// The CMOS settings, if they changed (every 5 s)
+			if (cmos && last_scan % 5 == 0)
+				cmos->poll(shell);
 		}
 		for (size_t i = 0; i < inputs.size(); i++) {
 			const InputDev &d = inputs[i];
@@ -572,6 +587,8 @@ int main(int argc, char **argv)
 	}
 
 	if (!roms.empty()) {
+		if (cmos)
+			cmos->stop(shell);
 		shell.write(reg::MACH_CTRL, 0);
 		shell.write(reg::CTRL, 7);      // back to the test card
 	}

@@ -79,6 +79,11 @@ start() {
 			set -- "$@" --hd0 "$hd0"
 		fi
 	fi
+	# An AT's CMOS RAM, kept as its battery would
+	if [ "$PC_CMOS" = yes ]; then
+		mkdir -p "$DIR/cmos"
+		set -- "$@" --cmos "$DIR/cmos/$id.bin"
+	fi
 	# shellcheck disable=SC2086
 	set -- "$@" $PC_MACHINE_OPTS $PC_OPTS
 

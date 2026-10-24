@@ -116,6 +116,9 @@ module pc_shell (
     output wire         m_ld_font,
     output wire  [19:0] m_ld_addr,
     output wire   [7:0] m_ld_data,
+    // Machine state the host reads (MACH_PEEK_*)
+    output wire  [15:0] m_peek_addr,
+    input  wire   [7:0] m_peek_data,
 
     // Guest RAM in DDR (m_clk domain): the machine's 16-byte lines (see
     // rtl/mem/ddr_port.sv) and their AXI master (to a PS HP port, in m_clk),
@@ -225,6 +228,8 @@ module pc_shell (
     wire        mach_run, ld_push, ld_full;
     wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3;
     wire [39:0] mem_base;
+    wire [15:0] mach_peek_addr;
+    wire  [7:0] mach_peek_data;
     wire [20:0] ld_word;
     wire  [7:0] ld_byte, mach_post;
 
@@ -246,6 +251,7 @@ module pc_shell (
         .s_axi_rvalid(s_axi_rvalid), .s_axi_rready(s_axi_rready),
         .cap_en(cap_en), .scan_en(scan_en), .tc_en(tc_en), .fb_base(fb_base),
         .mem_base(mem_base),
+        .mach_peek_addr(mach_peek_addr), .mach_peek_data(mach_peek_data),
         .out_x0(out_x0), .out_w(out_w), .out_y0(out_y0), .out_h(out_h),
         .tc_dot(tc_dot),
         .tc_h_total(tc_h_total), .tc_h_active(tc_h_active),
@@ -280,6 +286,9 @@ module pc_shell (
     cdc_sync #(.W(128)) cfg_sync (.clk(m_clk), .d({mach_cfg3, mach_cfg2, mach_cfg1, mach_cfg0}),
                                   .q({m_cfg3, m_cfg2, m_cfg1, m_cfg0}));
     cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
+    // (quasi-static both ways: software waits before reading the byte)
+    cdc_sync #(.W(16)) peek_a_sync (.clk(m_clk), .d(mach_peek_addr), .q(m_peek_addr));
+    cdc_sync #(.W(8)) peek_d_sync (.clk(clk), .d(m_peek_data), .q(mach_peek_data));
 
     // Guest RAM in DDR. The port is reset with the shell, not the machine
     // (an AXI transaction is never cut short); the machine's reset only

@@ -13,9 +13,10 @@
 // AT BIOS uses 1024 Hz) from the 32.768 kHz tick khz32. IRQ8 is the
 // interrupt output (IRQF), level until register C is read.
 //
-// The host can write the CMOS RAM through the load port (ld_*: the board's
-// battery, pc-run keeps it in a file); after reset the RAM holds the AT
-// BIOS's defaults for this machine (DEFAULT_*), with a valid checksum.
+// The host can write the CMOS RAM through the load port (ld_*) and read it
+// (h_addr, h_data a clock later): the board's battery, pc-run keeps it in a
+// file. After configuration the RAM holds the AT BIOS's defaults for this
+// machine (the parameters), with a valid checksum; no reset clears it.
 
 module rtc146818 #(
     parameter logic [7:0] FLOPPY_TYPES = 8'h10,     // 10h: A 360K, B none
@@ -37,6 +38,8 @@ module rtc146818 #(
     input  wire        ld_we,           // CMOS RAM from the host
     input  wire  [5:0] ld_addr,
     input  wire  [7:0] ld_data,
+    input  wire  [5:0] h_addr,
+    output logic [7:0] h_data,
 
     output logic       irq
 );
@@ -106,6 +109,7 @@ module rtc146818 #(
 
     always_ff @(posedge clk) begin
         rd_d <= rd;
+        h_data <= ram[h_addr];          // also in reset (pc-run saves then)
         if (rst) begin
             index <= 0;
             pf <= 0;

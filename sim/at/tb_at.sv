@@ -77,7 +77,8 @@ module tb_at #(
     at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
                  .DDR_KB(DDR_KB)) m (
         .clk(clk), .rst(rst),
-        .ld_we(ld_we && !ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
+        .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
+        .peek_addr(16'd0), .peek_data(),
         .sw1(sw1), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .vid_ce(vid_ce), .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
         .hd_sectors(hd_sectors), .fd_media0(fd_media0), .fd_media1(fd_media1),
