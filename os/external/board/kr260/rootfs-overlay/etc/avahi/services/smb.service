@@ -1,0 +1,12 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- The SMB server of shared disk images (pc-disk share): announced over
+     mDNS, so file managers list the board under their network locations
+     and smb://kr260.local/ reaches it -->
+<service-group>
+  <name replace-wildcards="yes">%h PC disk images</name>
+  <service>
+    <type>_smb._tcp</type>
+    <port>445</port>
+  </service>
+</service-group>

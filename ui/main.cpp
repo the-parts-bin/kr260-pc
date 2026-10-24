@@ -365,7 +365,7 @@ struct Disks {
 
 		if (ImGui::CollapsingHeader("Share disk images (SMB)")) {
 			ImGui::TextDisabled("Copy files onto an image from another computer: smb://%s/NAME",
-					    "kr260");
+					    "kr260.local");
 			ImGui::TextDisabled("Only images the PC is not using; unshare before it uses one.");
 			for (const Image &i : list) {
 				ImGui::PushID(i.name.c_str());
