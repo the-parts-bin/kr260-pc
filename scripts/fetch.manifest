@@ -40,6 +40,10 @@ xtceblue git   https://github.com/dbalsom/XTCE-Blue.git  0532ded7783fab4fe367a93
 # monitors; it carries the Bochs VGABIOS (LGPL-2.1), which runs on an 8088
 martypc git   https://github.com/dbalsom/martypc.git  05c0d088e84ad6bbfac9b3f0d051e7eadefd9f44
 
+# SPK286 (MIT, Aitor Gomez Garcia): 80286 core, real and protected mode, its
+# own microcode, checked against SingleStepTests 80286 - the AT's CPU (M4)
+spk286 git   https://github.com/spark2k06/SPK286.git  28101066959228ccbd0a1a755e376bf6168c4506
+
 # GLaBIOS (GPL-3.0), open PC/XT BIOS: 8088, IBM 5160 build, and its listing
 bios/GLABIOS_0.4.2_8X.ROM file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.ROM c2bc9ec1893c0ea4098433c862b97e546c4877c6a21c5bc23792ea2b6639c7d4
 bios/GLABIOS_0.4.2_8X.lst file  https://github.com/640-KB/GLaBIOS/releases/download/v0.4.2/GLABIOS_0.4.2_8X.lst ec5daf0342ddec661ed91c69461d061682830617e8ec49851e0431dd157e2f8b
