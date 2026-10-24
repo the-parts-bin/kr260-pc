@@ -96,6 +96,7 @@ module rtc146818 #(
     logic        uip;
     logic [14:0] div;                   // the periodic interrupt's divider
     logic        pf, af, uf;
+    logic  [3:0] c_read;                // a read of C under way, and the flags it saw
 
     // The periodic interrupt: every 2^(rate - 1) ticks of 32 kHz (rate 6:
     // 1024 Hz); rates 1 and 2 act as 8 and 9
@@ -112,6 +113,7 @@ module rtc146818 #(
             uf <= 0;
             uip <= 0;
             uip_cnt <= 0;
+            c_read <= 0;
         end else begin
             if (ld_we)
                 ram[ld_addr] <= ld_data;
@@ -125,10 +127,15 @@ module rtc146818 #(
                 else
                     ram[index] <= wdata;
             end
-            if (rd && !rd_d && a0 && index == 6'h0c) begin
-                pf <= 0;
-                af <= 0;
-                uf <= 0;
+            // Reading C clears the flags it returned, when the read ends
+            // (the bus takes the byte at the end of the strobe)
+            if (rd && !rd_d && a0 && index == 6'h0c)
+                c_read <= {1'b1, pf, af, uf};
+            if (!rd && rd_d && c_read[3]) begin
+                if (c_read[2]) pf <= 0;
+                if (c_read[1]) af <= 0;
+                if (c_read[0]) uf <= 0;
+                c_read <= 0;
             end
 
             if (khz32) begin
