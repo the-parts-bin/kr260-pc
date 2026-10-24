@@ -1,0 +1,120 @@
+// Simulation top for the AT machine with tb_xt.cpp (built with -DTB_AT):
+// the XT top's ports (tb_xt.sv), the disk mailbox's host side, the AT
+// machine behind them. The load port's 20-bit address reaches the ROMs
+// below 1M; the debug bus cycle is mapped to the XT's types.
+`default_nettype none
+
+module tb_at #(
+    parameter int RAM_BYTES = 655360
+) (
+    input  wire         clk,
+    input  wire         rst,
+    input  wire         ld_we,
+    input  wire         ld_font,
+    input  wire  [19:0] ld_addr,
+    input  wire   [7:0] ld_data,
+    input  wire   [7:0] sw1,
+    input  wire         composite,
+    input  wire         kbd_valid,
+    input  wire   [7:0] kbd_data,
+    output wire         kbd_ready,
+    input  wire  [27:0] hd_sectors,
+    input  wire  [31:0] fd_media0,
+    input  wire  [31:0] fd_media1,
+    output wire         vid_ce,
+    output wire         vid_hs,
+    output wire         vid_vs,
+    output wire         vid_blank,
+    output wire  [23:0] vid_rgb,
+    output wire         speaker,
+    output wire         aud_valid,
+    output wire  [15:0] aud_l,
+    output wire  [15:0] aud_r,
+    output wire   [7:0] post_code,
+    output wire         dbg_cyc,
+    output logic  [2:0] dbg_type,
+    output wire  [19:0] dbg_addr,
+    output wire   [7:0] dbg_data,
+    output wire   [7:0] dbg_dma,
+    output wire         dbg_cpu_ce,
+    output wire  [55:0] dbg_cpu,
+    output wire  [10:0] dbg_fdc,
+    output wire  [63:0] dbg_cga,
+    output wire  [63:0] dbg_cga2,
+    output wire [143:0] dbg_crtc,
+
+    output wire         blk_pending,
+    output wire         blk_write,
+    output wire   [1:0] blk_dev,
+    output wire   [3:0] blk_count,
+    output wire  [31:0] blk_lba,
+    input  wire         blk_ack,
+    input  wire         blk_err,
+    input  wire   [9:0] blk_addr,
+    input  wire         blk_we,
+    input  wire  [31:0] blk_wdata,
+    output wire  [31:0] blk_rdata
+);
+    wire        m_blk_req, m_blk_write, m_blk_done, m_blk_err, m_blk_idle, m_blk_we;
+    wire  [1:0] m_blk_dev;
+    wire  [3:0] m_blk_count;
+    wire [31:0] m_blk_lba;
+    wire [11:0] m_blk_addr;
+    wire  [7:0] m_blk_wdata, m_blk_rdata;
+    wire  [3:0] status;
+    wire [23:0] addr24;
+    wire [15:0] data16;
+    wire        bhe_n, halted;
+
+    at_machine #(.RAM_BYTES(RAM_BYTES)) m (
+        .clk(clk), .rst(rst),
+        .ld_we(ld_we && !ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
+        .sw1(sw1), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
+        .vid_ce(vid_ce), .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
+        .hd_sectors(hd_sectors), .fd_media0(fd_media0), .fd_media1(fd_media1),
+        .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
+        .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
+        .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .speaker(speaker), .post_code(post_code), .halted(halted),
+        .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
+        .dbg_bhe_n(bhe_n)
+    );
+    assign dbg_addr = addr24[19:0];
+    assign dbg_data = addr24[0] ? data16[15:8] : data16[7:0];
+    always_comb
+        case (status)
+        4'h0: dbg_type = 3'd0;          // INTA
+        4'h9: dbg_type = 3'd1;          // IOR
+        4'ha: dbg_type = 3'd2;          // IOW
+        4'h4: dbg_type = 3'd3;          // HALT
+        4'hd: dbg_type = 3'd4;          // CODE
+        4'h5: dbg_type = 3'd5;          // MEMR
+        4'h6: dbg_type = 3'd6;          // MEMW
+        default: dbg_type = 3'd7;
+        endcase
+    assign aud_valid = 0;
+    assign aud_l = 0;
+    assign aud_r = 0;
+    assign dbg_dma = 0;
+    assign dbg_cpu_ce = 0;
+    assign dbg_cpu = 0;
+    assign dbg_fdc = 0;
+    assign dbg_cga = 0;
+    assign dbg_cga2 = 0;
+    assign dbg_crtc = 0;
+
+    blk_mailbox mb (
+        .clk(clk), .rst(rst),
+        .pending(blk_pending), .req_write(blk_write), .req_dev(blk_dev),
+        .req_count(blk_count), .req_lba(blk_lba), .ack(blk_ack), .ack_err(blk_err),
+        .h_addr(blk_addr), .h_we(blk_we), .h_wdata(blk_wdata), .h_rdata(blk_rdata),
+        .m_clk(clk), .m_rst(rst),
+        .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
+        .m_count(m_blk_count), .m_lba(m_blk_lba),
+        .m_done(m_blk_done), .m_err(m_blk_err), .m_idle(m_blk_idle),
+        .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
+    );
+endmodule
+
+`default_nettype wire

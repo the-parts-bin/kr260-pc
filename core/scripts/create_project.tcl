@@ -93,6 +93,24 @@ if {[info exists ::env(PC_EXACT_CPU)] && $::env(PC_EXACT_CPU) == 1} {
     add_files -norecurse $top/rtl/cpu/cpu8088/cpu8088.sv
     lappend defines PC_EXACT_CPU
 }
+# The AT (PC_AT=1 from make MACHINE=at, docs/M4.md): SPK286 (its generated
+# microcode and the profiled variant) and the AT system board
+if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
+    set spk $cache/spk286
+    if {![file exists $spk/rtl/spk286.sv]} {
+        error "$spk missing: run scripts/fetch.sh spk286"
+    }
+    add_files -norecurse [concat [list \
+        $spk/microcode/generated/spk286_microcode_pkg.sv \
+        $spk/microcode/generated/spk286_microcode_rom.sv \
+        $spk/microcode/generated/spk286_microcode_sync_rom.sv \
+        $top/rtl/common/word_ram.sv \
+        $top/rtl/chipset/at/rtc146818.sv \
+        $top/rtl/chipset/at/kbc8042.sv \
+        $top/machines/at/at_machine.sv \
+    ] [glob $spk/rtl/*.sv $spk/rtl/timing/*.sv $spk/rtl/timed/*.sv]]
+    lappend defines PC_AT
+}
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
     lappend defines PC_EGA
@@ -104,7 +122,7 @@ if {[info exists ::env(PC_VGA)] && $::env(PC_VGA) == 1} {
 if {[llength $defines]} {
     set_property verilog_define $defines [current_fileset]
 }
-set_property include_dirs [list $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+set_property include_dirs [list $cache/spk286/rtl $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
 set_property file_type SystemVerilog [get_files [list $pcxt/common/floppy.v \

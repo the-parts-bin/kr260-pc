@@ -33,6 +33,14 @@
 #   make at-test     the AT machine (machines/at, SPK286) runs a test ROM
 #                    (at/attest.asm): RAM, byte lanes, stack and interrupts,
 #                    286 instructions, protected mode; POST 55 when all pass
+#   make at-dos [AT_MS=20000]
+#                    the AT with GLaBIOS (an XT BIOS, until an AT one), the
+#                    Bochs VGABIOS, the XTIDE BIOS, FreeDOS on the disk
+#                    (out/atd; tb_xt.cpp with the AT behind tb_at.sv)
+#   make sst286-timing [SST286_N=200]
+#                    SPK286's profiled variant (Intel's instruction clocks)
+#                    on SingleStepTests 80286: its clocks per instruction
+#                    against the hardware's, per opcode (out/sst286_timing.txt)
 #   make xt-vga [VGA_MS=12000]
 #                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
 #                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
@@ -81,7 +89,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: at-test i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: at-test at-dos sst286-timing i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -401,10 +409,16 @@ SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
 	$(SPK286)/microcode/generated/spk286_microcode_rom.sv \
 	$(SPK286)/microcode/generated/spk286_microcode_sync_rom.sv \
 	$(SPK286)/rtl/spk286_protected_pkg.sv $(SPK286)/rtl/spk286_tss_pkg.sv \
-	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv))
+	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv)) \
+	$(wildcard $(SPK286)/rtl/timing/*.sv) $(wildcard $(SPK286)/rtl/timed/*.sv)
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
+	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/common/word_ram.sv \
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
-	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) $(ROOT)/machines/at/at_machine.sv
+	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
+	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
+	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(PCXT)/common/floppy.v \
+	$(PCXT)/common/simple_fifo.v $(ROOT)/machines/at/at_machine.sv
 
 $(SPK286)/rtl/spk286.sv:
 	$(ROOT)/scripts/fetch.sh spk286
@@ -418,6 +432,41 @@ obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(AT_RTL) at/tb_at.cpp
 out/attest.bin: at/attest.asm
 	mkdir -p out
 	nasm -f bin -o $@ $<
+
+AT_MS ?= 20000
+obj/atd/Vtb_at: $(SPK286)/rtl/spk286.sv $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp
+	mkdir -p obj/atd
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -I$(SPK286)/rtl $(XT_INC) \
+		-CFLAGS "-std=c++23 -DTB_AT" --top-module tb_at -Mdir obj/atd \
+		$(filter-out %.svh,$(AT_RTL) $(XT_RTL)) at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+
+at-dos: obj/atd/Vtb_at $(BIOS) $(FONT) $(XUB) $(VGABIOS) $(ROOT)/tools/dosimg/out/freedos.img
+	mkdir -p out/atd
+	cd obj/atd && ./Vtb_at --rom $(BIOS)@fe000 --rom $(XUB)@c8000 --rom $(VGABIOS)@c0000 \
+		--font $(FONT) --sw1 0d --hd $(abspath $(ROOT)/tools/dosimg/out/freedos.img) --ms $(AT_MS) \
+		--frames ../../out/atd --every 50
+
+# SPK286's SingleStepTests runner, built on the profiled top with its
+# instruction schedule on (one 286 clock per clock); it prints each case's
+# clocks to retirement for at/sst286_timing.py
+SST286_SRC := $(SPK286)/sim/verilator
+SST286_N ?= 200
+obj/sst286t/Vspk286_profiled: $(SPK286)/rtl/spk286.sv $(SPK286_RTL)
+	mkdir -p obj/sst286t/src
+	cp $(SST286_SRC)/*.h $(SST286_SRC)/*.cpp obj/sst286t/src/
+	sed -i -e 's/Vspk286\b/Vspk286_profiled/g' obj/sst286t/src/*.h obj/sst286t/src/*.cpp
+	sed -i -e 's|^    initialize_case(dut, test);|    dut.historical_enable = 1;\n    dut.cpu_boundary = 1;\n&|' \
+		-e 's|^    if (trace != nullptr) {|    std::cout << "TIMING " << test.hash << " " << cycles << " " << !failed << "\\n";\n&|' \
+		obj/sst286t/src/singlestep.cpp
+	$(VERILATOR) --cc --exe --build -j 0 -O3 --trace -Wno-fatal -Wno-lint -Wno-style -Wno-MULTITOP \
+		-I$(SPK286)/rtl -CFLAGS "-std=c++17" --top-module spk286_profiled -Mdir obj/sst286t \
+		$(SPK286_RTL) $(abspath obj/sst286t/src/reset_smoke.cpp obj/sst286t/src/state_vector.cpp \
+		obj/sst286t/src/singlestep.cpp) -o Vspk286_profiled
+
+sst286-timing: obj/sst286t/Vspk286_profiled
+	python3 -I at/sst286_timing.py --spk286 $(SPK286) --exe obj/sst286t/Vspk286_profiled \
+		--repo $(CACHE)/singlestep/80286 --work obj/sst286t/batches -n $(SST286_N) | tee out/sst286_timing.txt
 
 at-test: obj/at/Vat_machine out/attest.bin
 	obj/at/Vat_machine --rom out/attest.bin --ms 400

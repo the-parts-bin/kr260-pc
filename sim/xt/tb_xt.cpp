@@ -37,7 +37,13 @@
 #include <tuple>
 #include <vector>
 
+// Built with -DTB_AT: the AT machine behind the same ports (sim/at/tb_at.sv)
+#ifdef TB_AT
+#include "Vtb_at.h"
+using Vtb_xt = Vtb_at;
+#else
 #include "Vtb_xt.h"
+#endif
 #include "verilated.h"
 
 #ifdef XTCE_LOCKSTEP

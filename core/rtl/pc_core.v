@@ -199,6 +199,7 @@ module pc_core (
         .m_axis_aud_tvalid(m_axis_aud_tvalid), .m_axis_aud_tready(m_axis_aud_tready)
     );
 
+    // PC_AT (make MACHINE=at): the AT with SPK286 and the VGA (docs/M4.md)
     // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
     // microcode images added to the project by name
     // PC_EGA / PC_VGA (make EGA=1 / VGA=1): the EGA or the VGA in place of
@@ -213,6 +214,24 @@ module pc_core (
 `else
     localparam HAS_VGA = 0;
 `endif
+`ifdef PC_AT
+    at_machine #(.OSC_DIV(4)) machine (
+        .clk(m_clk), .rst(m_rst),
+        .ld_we(m_ld_we && !m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
+        .sw1(m_cfg0[7:0]),
+        .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
+        .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
+        .vid_rgb(m_vid_rgb),
+        .hd_sectors(m_cfg1[27:0]), .fd_media0(m_cfg2), .fd_media1(m_cfg3),
+        .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
+        .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
+        .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
+        .post_code(m_post), .halted(),
+        .dbg_cyc(), .dbg_status(), .dbg_addr(), .dbg_data(), .dbg_bhe_n()
+    );
+`else
 `ifdef PC_EXACT_CPU
     xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR(""), .HAS_EGA(HAS_EGA),
                  .HAS_VGA(HAS_VGA)) machine (
@@ -234,4 +253,5 @@ module pc_core (
         .post_code(m_post),
         .dbg_cyc(), .dbg_type(), .dbg_addr(), .dbg_data(), .dbg_dma(), .dbg_cpu_ce(), .dbg_cpu(), .dbg_fdc(), .dbg_cga(), .dbg_cga2(), .dbg_crtc()
     );
+`endif
 endmodule
