@@ -24,9 +24,10 @@ x() {
 	unzip -qoj "$zip" "$@" -d "$out/$dir"
 }
 
-# Boot files
+# Boot files (small BUFFERS and environment: Area 5150 needs nearly all of
+# 640K free, and FreeDOS's kernel is larger than MS-DOS's on an 8088)
 cp "$fdboot/KERNEL.SYS" "$fdboot/COMMAND.COM" "$out/"
-printf 'FILES=30\r\nBUFFERS=20\r\nSHELL=C:\\COMMAND.COM C:\\ /P /E:1024\r\n' > "$out/CONFIG.SYS"
+printf 'FILES=20\r\nBUFFERS=8\r\nSHELL=C:\\COMMAND.COM C:\\ /P /E:512\r\n' > "$out/CONFIG.SYS"
 printf '%s\r\n' '@ECHO OFF' 'PROMPT $P$G' 'PATH C:\DOS;C:\TC\BIN' \
 	'ECHO XT development disk: C:\TC (Turbo C++ 1.01), C:\TC2 (Turbo C 2.01),' \
 	'ECHO C:\TEST (test programs), C:\DOS (tools). See C:\README.TXT' \
