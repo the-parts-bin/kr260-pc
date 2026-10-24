@@ -15,6 +15,16 @@
 # ucode/PLA hex files are not covered by that licence.
 z386   git   https://github.com/nand2mario/z386.git   b8cd03f807af34d27841386ac7c4f092e742c9a1
 
+# Verilator (LGPL-3.0/Artistic-2.0), a newer release than the distribution's
+# 5.032, which fails on z386 (an internal error in V3Delayed); built into
+# cache/verilator/install by sim/Makefile (VERILATOR_NEW)
+verilator git https://github.com/verilator/verilator.git 24b2ac24c721fdad89bba75a492e02c6aa63f32e
+
+# SingleStepTests 80386 (MIT): real-mode captures from a 386EX, and
+# nand2mario's protected-mode set; z386's runners read them (docs/M5.md)
+singlestep/80386 git https://github.com/SingleStepTests/80386.git 459d49fbe6280e9ed46fee887b58dacd9cb880ab
+singlestep/80386_protected git https://github.com/nand2mario/SingleStepTests_80386_protected.git a29bc96a35af205ca148027f280d0789dee34b6e
+
 # 80486 core with x87 (successor of z386). Same licence split.
 z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd2c29ea0759ef83
 

@@ -41,6 +41,15 @@
 #                    SPK286's profiled variant (Intel's instruction clocks)
 #                    on SingleStepTests 80286: its clocks per instruction
 #                    against the hardware's, per opcode (out/sst286_timing.txt)
+#   make z386-l1diff [L1DIFF_CYCLES=2000000]
+#                    our z386 L1 caches (rtl/cpu/z386, RAM arrays Vivado
+#                    infers) against upstream's on the same random traffic,
+#                    every output compared on every clock (z386/tb_l1_diff.sv)
+#   make z386-netlist
+#                    z386's microcode ROM and decoder as Vivado synthesises
+#                    them for the K26 against their RTL (needs Vivado): every
+#                    microcode address; a random instruction stream through
+#                    the decoder (z386/tb_ucode_diff.sv, tb_decoder_diff.sv)
 #   make xt-vga [VGA_MS=12000]
 #                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
 #                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
@@ -89,7 +98,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: at-test at-dos sst286-timing i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: at-test at-dos sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -467,6 +476,61 @@ obj/sst286t/Vspk286_profiled: $(SPK286)/rtl/spk286.sv $(SPK286_RTL)
 sst286-timing: obj/sst286t/Vspk286_profiled
 	python3 -I at/sst286_timing.py --spk286 $(SPK286) --exe obj/sst286t/Vspk286_profiled \
 		--repo $(CACHE)/singlestep/80286 --work obj/sst286t/batches -n $(SST286_N) | tee out/sst286_timing.txt
+
+# z386 (docs/M5.md) needs a newer Verilator than the distribution's 5.032
+# (scripts/fetch.sh verilator; built into cache/verilator/install)
+Z386     := $(CACHE)/z386
+VERILATOR_NEW := $(CACHE)/verilator/install/bin/verilator
+$(VERILATOR_NEW):
+	$(ROOT)/scripts/fetch.sh verilator
+	cd $(CACHE)/verilator && autoconf && ./configure --prefix=$(CACHE)/verilator/install && \
+		$(MAKE) && $(MAKE) install
+
+L1DIFF_CYCLES ?= 2000000
+obj/l1diff/Vtb_l1_diff: z386/tb_l1_diff.sv $(ROOT)/rtl/cpu/z386/l1_cache.sv \
+		$(ROOT)/rtl/cpu/z386/l1_icache.sv $(Z386)/l1_cache.sv $(Z386)/l1_icache.sv | $(VERILATOR_NEW)
+	mkdir -p obj/l1diff
+	sed 's/^module l1_cache\b/module l1_cache_ref/' $(Z386)/l1_cache.sv > obj/l1diff/l1_cache_ref.sv
+	sed 's/^module l1_icache\b/module l1_icache_ref/' $(Z386)/l1_icache.sv > obj/l1diff/l1_icache_ref.sv
+	$(VERILATOR_NEW) --binary --timing -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style --top-module tb_l1_diff \
+		-Mdir obj/l1diff z386/tb_l1_diff.sv obj/l1diff/l1_cache_ref.sv obj/l1diff/l1_icache_ref.sv \
+		$(ROOT)/rtl/cpu/z386/l1_cache.sv $(ROOT)/rtl/cpu/z386/l1_icache.sv -o Vtb_l1_diff
+
+z386-l1diff: obj/l1diff/Vtb_l1_diff
+	obj/l1diff/Vtb_l1_diff +cycles=$(L1DIFF_CYCLES)
+
+# z386's microcode ROM and decoder synthesised out of context (as in the
+# whole core, the ROM is block RAM, the decoder's PLA logic), each against
+# its RTL (renamed *_ref)
+ZROM := obj/z386rom
+$(ZROM)/ucode_rom_net.v $(ZROM)/decoder_net.v &: netlist/synth_z386_roms.tcl $(Z386)/ucode_rom.sv $(Z386)/decoder.sv
+	mkdir -p $(ZROM)
+	cp $(Z386)/*.hex $(ZROM)/
+	cd $(ZROM) && $(XILINX)/Vivado/bin/vivado -mode batch -nojournal -log vivado.log \
+		-source $(abspath netlist/synth_z386_roms.tcl) -tclargs $(Z386) $(abspath $(ZROM))
+
+$(ZROM)/RAMB36E2.v: netlist/unisim.py
+	mkdir -p $(ZROM)
+	python3 -I netlist/unisim.py $(XILINX)/Vivado RAMB36E2 $@
+
+ZNET_VFLAGS = --binary --timing -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN \
+	-Wno-UNOPTFLAT -Wno-MULTITOP -I$(Z386)
+$(ZROM)/u/Vtb_ucode_diff: z386/tb_ucode_diff.sv $(ZROM)/ucode_rom_net.v $(ZROM)/RAMB36E2.v | $(VERILATOR_NEW)
+	sed 's/^module ucode_rom\b/module ucode_rom_ref/' $(Z386)/ucode_rom.sv > $(ZROM)/ucode_rom_ref.sv
+	$(VERILATOR_NEW) $(ZNET_VFLAGS) --top-module tb_ucode_diff -Mdir $(ZROM)/u $(Z386)/z386_pkg.sv $< \
+		$(ZROM)/ucode_rom_ref.sv $(ZROM)/ucode_rom_net.v $(ZROM)/RAMB36E2.v $(wildcard netlist/prims/*.v)
+
+$(ZROM)/d/Vtb_decoder_diff: z386/tb_decoder_diff.sv $(ZROM)/decoder_net.v netlist/mkwrap.py | $(VERILATOR_NEW)
+	sed 's/^module decoder\b/module decoder_ref/' $(Z386)/decoder.sv > $(ZROM)/decoder_ref.sv
+	python3 -I netlist/mkwrap.py decoder $(Z386)/decoder.sv $(ZROM)/decoder_net.v \
+		$(ZROM)/decoder_net_r.v $(ZROM)/decoder_wrap.sv
+	$(VERILATOR_NEW) $(ZNET_VFLAGS) --top-module tb_decoder_diff -Mdir $(ZROM)/d $(Z386)/z386_pkg.sv $< \
+		$(ZROM)/decoder_ref.sv $(ZROM)/decoder_wrap.sv $(ZROM)/decoder_net_r.v $(wildcard netlist/prims/*.v)
+
+DECDIFF_CYCLES ?= 2000000
+z386-netlist: $(ZROM)/u/Vtb_ucode_diff $(ZROM)/d/Vtb_decoder_diff
+	cd $(ZROM) && ./u/Vtb_ucode_diff
+	cd $(ZROM) && ./d/Vtb_decoder_diff +cycles=$(DECDIFF_CYCLES)
 
 at-test: obj/at/Vat_machine out/attest.bin
 	obj/at/Vat_machine --rom out/attest.bin --ms 400
