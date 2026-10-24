@@ -4,6 +4,8 @@
 #                    out/freedos360.img: the same on a 360K floppy
 #   make mph         out/8088mph.img: 360K FreeDOS floppy that starts 8088 MPH
 #                    (the kernel runs it as its shell: no COMMAND.COM needed)
+#   make a5150       out/area5150.img: 720K FreeDOS floppy that starts Area 5150
+#                    (its files do not fit on 360K)
 #   make xtdev       out/xtdev.img: 32 MiB XT development disk: FreeDOS,
 #                    Turbo C++ 1.01, Turbo C 2.01, test programs (see
 #                    stage-xtdev.sh)
@@ -13,7 +15,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 clean
 
 freedos: $(OUT)/freedos.img
 
@@ -67,6 +69,15 @@ $(OUT)/8088mph.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS $(CACHE)/s
 	printf 'SHELL=\\8088MPH.EXE\r\n' > $(OUT)/mph/CONFIG.SYS
 	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/mph/CONFIG.SYS $(OUT)/mph/8088MPH.*
+
+a5150: $(OUT)/area5150.img
+
+$(OUT)/area5150.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS $(CACHE)/sources/area5150.zip
+	rm -rf $(OUT)/a5150 && mkdir -p $(OUT)/a5150
+	unzip -qjo $(CACHE)/sources/area5150.zip -x '*.nfo' -d $(OUT)/a5150
+	printf 'SHELL=\\AREA5150.COM\r\n' > $(OUT)/a5150/CONFIG.SYS
+	python3 -I mkdosimg.py $@ --floppy 720 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/a5150/CONFIG.SYS $$(ls $(OUT)/a5150/* | grep -v CONFIG.SYS)
 
 clean:
 	rm -rf $(OUT)
