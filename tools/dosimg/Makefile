@@ -6,6 +6,9 @@
 #                    (the kernel runs it as its shell: no COMMAND.COM needed)
 #   make a5150       out/area5150.img: 720K FreeDOS floppy that starts Area 5150
 #                    (its files do not fit on 360K)
+#   make vgatest     out/vgatest/*.COM: VGA test programs (vgatest/*.asm, nasm),
+#                    and out/vt-NAME.img: a 360K FreeDOS floppy that runs one
+#                    of them as its shell (for the simulation)
 #   make xtdev       out/xtdev.img: 32 MiB XT development disk: FreeDOS,
 #                    Turbo C++ 1.01, Turbo C 2.01, test programs (see
 #                    stage-xtdev.sh)
@@ -15,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest clean
 
 freedos: $(OUT)/freedos.img
 
@@ -54,9 +57,26 @@ xtdev: $(OUT)/xtdev.img
 $(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)):
 	$(ROOT)/scripts/fetch.sh sources/$(notdir $@)
 
+# (DOS names: mkdosimg.py makes them upper case)
+VGATEST := $(patsubst vgatest/%.asm,$(OUT)/vgatest/%.com,$(wildcard vgatest/*.asm))
+
+$(OUT)/vgatest/%.com: vgatest/%.asm vgatest/vga.inc
+	mkdir -p $(OUT)/vgatest
+	cd vgatest && nasm -f bin -o $(abspath $@) $*.asm
+
+vgatest: $(VGATEST) $(patsubst $(OUT)/vgatest/%.com,$(OUT)/vt-%.img,$(VGATEST))
+
+$(OUT)/vt-%.img: $(OUT)/vgatest/%.com mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/vt-$* && mkdir -p $(OUT)/vt-$*
+	printf 'SHELL=\\%s.COM\r\n' $$(echo $* | tr a-z A-Z) > $(OUT)/vt-$*/CONFIG.SYS
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/vt-$*/CONFIG.SYS $<
+
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
-		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES))
+		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST)
 	./stage-xtdev.sh $(CACHE) $(OUT)/fd $(OUT)/xtdev
+	mkdir -p $(OUT)/xtdev/TEST/VGA
+	cp $(VGATEST) $(OUT)/xtdev/TEST/VGA/
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
 		DOS TC TC2 TEST)

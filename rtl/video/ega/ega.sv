@@ -450,6 +450,7 @@ module ega #(
     logic [15:0] ma_row;                // memory address of the row
     logic [15:0] sa_latch;              // start address, latched at vertical retrace
     logic        hblank, hsync, vblank, vsync, vint;
+    logic        split;                 // past the line compare this frame
     logic [4:0]  frame;                 // blink counter
 
     // Cursor rows. EGA (MartyPC's update_cursor_data): end is one past the
@@ -511,6 +512,7 @@ module ega #(
             vblank <= 0;
             vsync <= 0;
             vint <= 0;
+            split <= 0;
             frame <= 0;
         end else begin
             if (!crtc[17][4])            // 11h bit 4 clear: cleared
@@ -538,6 +540,7 @@ module ega #(
                         nrs = crtc[8][4:0];
                         nhalf = 0;
                         nrow = sa_latch;
+                        split <= 0;
                         frame <= frame + 1'b1;
                     end else begin
                         nvc = vc + 1'b1;
@@ -556,6 +559,7 @@ module ega #(
                         nrow = 0;
                         nrs = 0;
                         nhalf = 0;
+                        split <= 1;
                     end
                     if (nvc == svb)
                         nvb = 1;
@@ -726,9 +730,13 @@ module ega #(
     // Output: the dot (pel panning across into the next character), the
     // border, blanking, the monitor's colours
 
+    // (VGA: attribute mode bit 5, pel panning compatibility, leaves the
+    // lines after the line compare unpanned)
     logic [3:0] pan;
     always_comb
-        if (dots8)
+        if (VGA && ac_mode[5] && split)
+            pan = 0;
+        else if (dots8)
             pan = {1'b0, ac_pan[2:0]};
         else
             pan = ac_pan[3:0] >= 8 ? 4'd0 : ac_pan[3:0] + 1'b1;
