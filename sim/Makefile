@@ -402,23 +402,25 @@ SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
 	$(SPK286)/microcode/generated/spk286_microcode_sync_rom.sv \
 	$(SPK286)/rtl/spk286_protected_pkg.sv $(SPK286)/rtl/spk286_tss_pkg.sv \
 	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv))
-AT_RTL = $(SPK286_RTL) $(ROOT)/machines/at/at_machine.sv
+AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
+	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
+	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) $(ROOT)/machines/at/at_machine.sv
 
 $(SPK286)/rtl/spk286.sv:
 	$(ROOT)/scripts/fetch.sh spk286
 
-obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(ROOT)/machines/at/at_machine.sv at/tb_at.cpp
+obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(AT_RTL) at/tb_at.cpp
 	mkdir -p obj/at
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
-		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -I$(SPK286)/rtl --top-module at_machine \
-		-Mdir obj/at $(AT_RTL) at/tb_at.cpp -o Vat_machine
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -I$(SPK286)/rtl $(XT_INC) \
+		--top-module at_machine -Mdir obj/at $(filter-out %.svh,$(AT_RTL)) at/tb_at.cpp -o Vat_machine
 
 out/attest.bin: at/attest.asm
 	mkdir -p out
 	nasm -f bin -o $@ $<
 
 at-test: obj/at/Vat_machine out/attest.bin
-	obj/at/Vat_machine --rom out/attest.bin --ms 50
+	obj/at/Vat_machine --rom out/attest.bin --ms 400
 
 # The XT with the VGA
 VGABIOS := $(CACHE)/martypc/install/media/roms/VGA/BOCHS-VGABIOS.bin
