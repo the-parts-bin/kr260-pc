@@ -46,6 +46,8 @@
 //   0x0BC MACH_STATUS   [7:0] last POST code (port 80h)
 //   0x0D0 MACH_CFG2     machine configuration word 2 (XT: floppy 0 media)
 //   0x0D4 MACH_CFG3     machine configuration word 3 (XT: floppy 1 media)
+//   0x0D8 MEM_BASE_LO   guest RAM in DDR (physical, 16-byte aligned; the
+//   0x0DC MEM_BASE_HI   window of rtl/mem/ddr_port.sv)
 //   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
 //   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
 //   0x0C8 LD_STATUS     [0] load FIFO full
@@ -84,6 +86,7 @@ module shell_regs #(
     output logic        scan_en,
     output logic        tc_en,
     output logic [39:0] fb_base,
+    output logic [39:0] mem_base,
     output logic [11:0] out_x0, out_w,
     output logic [10:0] out_y0, out_h,
     output logic [31:0] tc_dot,
@@ -178,6 +181,8 @@ module shell_regs #(
             10'h02e: mach_cfg1 <= s_axi_wdata;
             10'h034: mach_cfg2 <= s_axi_wdata;
             10'h035: mach_cfg3 <= s_axi_wdata;
+            10'h036: mem_base[31:0] <= s_axi_wdata & ~32'hf;
+            10'h037: mem_base[39:32] <= s_axi_wdata[7:0];
             10'h030: {ld_font, ld_addr} <= {s_axi_wdata[31], s_axi_wdata[19:0]};
             10'h031: begin
                 ld_push <= 1;
@@ -224,6 +229,7 @@ module shell_regs #(
             scan_en <= 0;
             tc_en <= 0;
             fb_base <= 0;
+            mem_base <= 0;
             scratch <= 0;
             // 4:3 window centred in 1920x1080
             out_x0 <= 240;
@@ -305,6 +311,8 @@ module shell_regs #(
             10'h02e: s_axi_rdata <= mach_cfg1;
             10'h034: s_axi_rdata <= mach_cfg2;
             10'h035: s_axi_rdata <= mach_cfg3;
+            10'h036: s_axi_rdata <= mem_base[31:0];
+            10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h02f: s_axi_rdata <= {24'd0, mach_post};
             10'h030: s_axi_rdata <= {ld_font, 11'd0, ld_addr};
             10'h032: s_axi_rdata <= {31'd0, ld_full};

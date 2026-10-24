@@ -117,6 +117,46 @@ module pc_shell (
     output wire  [19:0] m_ld_addr,
     output wire   [7:0] m_ld_data,
 
+    // Guest RAM in DDR (m_clk domain): the machine's 16-byte lines (see
+    // rtl/mem/ddr_port.sv) and their AXI master (to a PS HP port, in m_clk),
+    // in the window at MEM_BASE
+    input  wire         m_ddr_req,
+    input  wire         m_ddr_we,
+    input  wire  [25:4] m_ddr_line,
+    input  wire  [15:0] m_ddr_wbe,
+    input  wire [127:0] m_ddr_wdata,
+    output wire         m_ddr_done,
+    output wire [127:0] m_ddr_rdata,
+    output wire  [39:0] m_axi_mem_awaddr,
+    output wire   [7:0] m_axi_mem_awlen,
+    output wire   [2:0] m_axi_mem_awsize,
+    output wire   [1:0] m_axi_mem_awburst,
+    output wire   [3:0] m_axi_mem_awcache,
+    output wire   [2:0] m_axi_mem_awprot,
+    output wire         m_axi_mem_awvalid,
+    input  wire         m_axi_mem_awready,
+    output wire [127:0] m_axi_mem_wdata,
+    output wire  [15:0] m_axi_mem_wstrb,
+    output wire         m_axi_mem_wlast,
+    output wire         m_axi_mem_wvalid,
+    input  wire         m_axi_mem_wready,
+    input  wire   [1:0] m_axi_mem_bresp,
+    input  wire         m_axi_mem_bvalid,
+    output wire         m_axi_mem_bready,
+    output wire  [39:0] m_axi_mem_araddr,
+    output wire   [7:0] m_axi_mem_arlen,
+    output wire   [2:0] m_axi_mem_arsize,
+    output wire   [1:0] m_axi_mem_arburst,
+    output wire   [3:0] m_axi_mem_arcache,
+    output wire   [2:0] m_axi_mem_arprot,
+    output wire         m_axi_mem_arvalid,
+    input  wire         m_axi_mem_arready,
+    input  wire [127:0] m_axi_mem_rdata,
+    input  wire   [1:0] m_axi_mem_rresp,
+    input  wire         m_axi_mem_rlast,
+    input  wire         m_axi_mem_rvalid,
+    output wire         m_axi_mem_rready,
+
     // Machine audio (m_clk domain): one stereo sample per pulse, 48 kHz
     input  wire         m_aud_valid,
     input  wire  [15:0] m_aud_l,
@@ -184,6 +224,7 @@ module pc_shell (
 
     wire        mach_run, ld_push, ld_full;
     wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3;
+    wire [39:0] mem_base;
     wire [20:0] ld_word;
     wire  [7:0] ld_byte, mach_post;
 
@@ -204,6 +245,7 @@ module pc_shell (
         .s_axi_arready(s_axi_arready), .s_axi_rdata(s_axi_rdata), .s_axi_rresp(s_axi_rresp),
         .s_axi_rvalid(s_axi_rvalid), .s_axi_rready(s_axi_rready),
         .cap_en(cap_en), .scan_en(scan_en), .tc_en(tc_en), .fb_base(fb_base),
+        .mem_base(mem_base),
         .out_x0(out_x0), .out_w(out_w), .out_y0(out_y0), .out_h(out_h),
         .tc_dot(tc_dot),
         .tc_h_total(tc_h_total), .tc_h_active(tc_h_active),
@@ -238,6 +280,34 @@ module pc_shell (
     cdc_sync #(.W(128)) cfg_sync (.clk(m_clk), .d({mach_cfg3, mach_cfg2, mach_cfg1, mach_cfg0}),
                                   .q({m_cfg3, m_cfg2, m_cfg1, m_cfg0}));
     cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
+
+    // Guest RAM in DDR. The port is reset with the shell, not the machine
+    // (an AXI transaction is never cut short); the machine's reset only
+    // makes it forget the line it keeps.
+    wire        m_srst;
+    wire [39:0] m_mem_base;
+    cdc_sync srst_sync (.clk(m_clk), .d(rst), .q(m_srst));
+    cdc_sync #(.W(40)) mem_sync (.clk(m_clk), .d(mem_base), .q(m_mem_base));
+    ddr_port ddr (
+        .clk(m_clk), .rst(m_srst), .base(m_mem_base), .flush(m_rst_o),
+        .req(m_ddr_req), .we(m_ddr_we), .line(m_ddr_line), .wbe(m_ddr_wbe),
+        .wdata(m_ddr_wdata), .done(m_ddr_done), .rdata(m_ddr_rdata),
+        .m_axi_awaddr(m_axi_mem_awaddr), .m_axi_awlen(m_axi_mem_awlen),
+        .m_axi_awsize(m_axi_mem_awsize), .m_axi_awburst(m_axi_mem_awburst),
+        .m_axi_awcache(m_axi_mem_awcache), .m_axi_awprot(m_axi_mem_awprot),
+        .m_axi_awvalid(m_axi_mem_awvalid), .m_axi_awready(m_axi_mem_awready),
+        .m_axi_wdata(m_axi_mem_wdata), .m_axi_wstrb(m_axi_mem_wstrb),
+        .m_axi_wlast(m_axi_mem_wlast), .m_axi_wvalid(m_axi_mem_wvalid),
+        .m_axi_wready(m_axi_mem_wready), .m_axi_bresp(m_axi_mem_bresp),
+        .m_axi_bvalid(m_axi_mem_bvalid), .m_axi_bready(m_axi_mem_bready),
+        .m_axi_araddr(m_axi_mem_araddr), .m_axi_arlen(m_axi_mem_arlen),
+        .m_axi_arsize(m_axi_mem_arsize), .m_axi_arburst(m_axi_mem_arburst),
+        .m_axi_arcache(m_axi_mem_arcache), .m_axi_arprot(m_axi_mem_arprot),
+        .m_axi_arvalid(m_axi_mem_arvalid), .m_axi_arready(m_axi_mem_arready),
+        .m_axi_rdata(m_axi_mem_rdata), .m_axi_rresp(m_axi_mem_rresp),
+        .m_axi_rlast(m_axi_mem_rlast), .m_axi_rvalid(m_axi_mem_rvalid),
+        .m_axi_rready(m_axi_mem_rready)
+    );
 
     wire        ld_empty;
     wire [28:0] ld_q;

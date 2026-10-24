@@ -6,7 +6,39 @@
 // are pc_shell's, minus those between the shell and the machine.
 module pc_core (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem" *)
     input  wire         m_clk,
+
+    // Guest RAM in DDR (to S_AXI_HP0_FPD), in the m_clk domain
+    output wire  [39:0] m_axi_mem_awaddr,
+    output wire   [7:0] m_axi_mem_awlen,
+    output wire   [2:0] m_axi_mem_awsize,
+    output wire   [1:0] m_axi_mem_awburst,
+    output wire   [3:0] m_axi_mem_awcache,
+    output wire   [2:0] m_axi_mem_awprot,
+    output wire         m_axi_mem_awvalid,
+    input  wire         m_axi_mem_awready,
+    output wire [127:0] m_axi_mem_wdata,
+    output wire  [15:0] m_axi_mem_wstrb,
+    output wire         m_axi_mem_wlast,
+    output wire         m_axi_mem_wvalid,
+    input  wire         m_axi_mem_wready,
+    input  wire   [1:0] m_axi_mem_bresp,
+    input  wire         m_axi_mem_bvalid,
+    output wire         m_axi_mem_bready,
+    output wire  [39:0] m_axi_mem_araddr,
+    output wire   [7:0] m_axi_mem_arlen,
+    output wire   [2:0] m_axi_mem_arsize,
+    output wire   [1:0] m_axi_mem_arburst,
+    output wire   [3:0] m_axi_mem_arcache,
+    output wire   [2:0] m_axi_mem_arprot,
+    output wire         m_axi_mem_arvalid,
+    input  wire         m_axi_mem_arready,
+    input  wire [127:0] m_axi_mem_rdata,
+    input  wire   [1:0] m_axi_mem_rresp,
+    input  wire         m_axi_mem_rlast,
+    input  wire         m_axi_mem_rvalid,
+    output wire         m_axi_mem_rready,
 
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_vid, ASSOCIATED_RESET resetn" *)
     input  wire         clk,
@@ -119,6 +151,10 @@ module pc_core (
     wire  [7:0] m_blk_wdata, m_blk_rdata;
     wire        m_aud_valid;
     wire [15:0] m_aud_l, m_aud_r;
+    wire        m_ddr_req, m_ddr_we, m_ddr_done;
+    wire [25:4] m_ddr_line;
+    wire [15:0] m_ddr_wbe;
+    wire [127:0] m_ddr_wdata, m_ddr_rdata;
 
     pc_shell shell (
         .clk(clk),
@@ -193,6 +229,38 @@ module pc_core (
         .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_cfg2(m_cfg2), .m_cfg3(m_cfg3),
         .m_post(m_post),
         .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
+        .m_ddr_req(m_ddr_req), .m_ddr_we(m_ddr_we), .m_ddr_line(m_ddr_line),
+        .m_ddr_wbe(m_ddr_wbe), .m_ddr_wdata(m_ddr_wdata), .m_ddr_done(m_ddr_done),
+        .m_ddr_rdata(m_ddr_rdata),
+        .m_axi_mem_awaddr(m_axi_mem_awaddr),
+        .m_axi_mem_awlen(m_axi_mem_awlen),
+        .m_axi_mem_awsize(m_axi_mem_awsize),
+        .m_axi_mem_awburst(m_axi_mem_awburst),
+        .m_axi_mem_awcache(m_axi_mem_awcache),
+        .m_axi_mem_awprot(m_axi_mem_awprot),
+        .m_axi_mem_awvalid(m_axi_mem_awvalid),
+        .m_axi_mem_awready(m_axi_mem_awready),
+        .m_axi_mem_wdata(m_axi_mem_wdata),
+        .m_axi_mem_wstrb(m_axi_mem_wstrb),
+        .m_axi_mem_wlast(m_axi_mem_wlast),
+        .m_axi_mem_wvalid(m_axi_mem_wvalid),
+        .m_axi_mem_wready(m_axi_mem_wready),
+        .m_axi_mem_bresp(m_axi_mem_bresp),
+        .m_axi_mem_bvalid(m_axi_mem_bvalid),
+        .m_axi_mem_bready(m_axi_mem_bready),
+        .m_axi_mem_araddr(m_axi_mem_araddr),
+        .m_axi_mem_arlen(m_axi_mem_arlen),
+        .m_axi_mem_arsize(m_axi_mem_arsize),
+        .m_axi_mem_arburst(m_axi_mem_arburst),
+        .m_axi_mem_arcache(m_axi_mem_arcache),
+        .m_axi_mem_arprot(m_axi_mem_arprot),
+        .m_axi_mem_arvalid(m_axi_mem_arvalid),
+        .m_axi_mem_arready(m_axi_mem_arready),
+        .m_axi_mem_rdata(m_axi_mem_rdata),
+        .m_axi_mem_rresp(m_axi_mem_rresp),
+        .m_axi_mem_rlast(m_axi_mem_rlast),
+        .m_axi_mem_rvalid(m_axi_mem_rvalid),
+        .m_axi_mem_rready(m_axi_mem_rready),
         .m_aud_valid(m_aud_valid), .m_aud_l(m_aud_l), .m_aud_r(m_aud_r),
         .aud_clk(aud_clk),
         .m_axis_aud_tdata(m_axis_aud_tdata), .m_axis_aud_tid(m_axis_aud_tid),
@@ -217,9 +285,11 @@ module pc_core (
 `endif
 `ifdef PC_AT
 `ifdef PC_386
-    at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0)) machine (
+    // 640K, 1 MB extended in UltraRAM, more in DDR to FE0000 (BIOSes leave
+    // the top 128K to the ROM)
+    at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `else
-    at_machine #(.OSC_DIV(4)) machine (
+    at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we && !m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
@@ -232,11 +302,19 @@ module pc_core (
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
+        .ddr_wdata(m_ddr_wdata), .ddr_done(m_ddr_done), .ddr_rdata(m_ddr_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
         .post_code(m_post), .halted(),
         .dbg_cyc(), .dbg_status(), .dbg_addr(), .dbg_data(), .dbg_bhe_n()
     );
 `else
+    // (no memory in DDR)
+    assign m_ddr_req = 0;
+    assign m_ddr_we = 0;
+    assign m_ddr_line = 0;
+    assign m_ddr_wbe = 0;
+    assign m_ddr_wdata = 0;
 `ifdef PC_EXACT_CPU
     xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR(""), .HAS_EGA(HAS_EGA),
                  .HAS_VGA(HAS_VGA)) machine (

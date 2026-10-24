@@ -93,7 +93,7 @@ SHELL_RTL := $(ROOT)/rtl/common/cdc.sv \
              $(ROOT)/rtl/audio/dp_audio_out.sv \
              $(ROOT)/rtl/video/testcard/testcard.sv \
              $(ROOT)/core/rtl/shell_regs.sv \
-             $(ROOT)/core/rtl/pc_shell.v \
+             $(ROOT)/core/rtl/pc_shell.v $(ROOT)/rtl/mem/ddr_port.sv \
              $(ROOT)/core/rtl/video_pattern.v \
              shell/sim_prims.v shell/blk_tester.sv shell/tb_shell.sv
 
@@ -426,6 +426,7 @@ SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
 	$(wildcard $(SPK286)/rtl/timing/*.sv) $(wildcard $(SPK286)/rtl/timed/*.sv)
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
 	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/common/word_ram.sv \
+	$(ROOT)/rtl/mem/ddr_port.sv $(ROOT)/sim/at/axi_mem.sv \
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \

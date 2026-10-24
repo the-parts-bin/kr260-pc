@@ -8,7 +8,8 @@ module tb_at #(
     parameter int CPU = 286,            // 286: SPK286; 386: z386
     parameter real CPU_MHZ = 8.0,
     parameter int RAM_BYTES = 655360,
-    parameter int EXT_KB = 1024
+    parameter int EXT_KB = 1024,
+    parameter int DDR_KB = 14208        // to FE0000 (BIOSes leave the top 128K to the ROM), in a model of the DDR (axi_mem)
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -68,8 +69,13 @@ module tb_at #(
     wire [23:0] addr24;
     wire [15:0] data16;
     wire        bhe_n, halted;
+    wire        ddr_req, ddr_we, ddr_done;
+    wire [25:4] ddr_line;
+    wire [15:0] ddr_wbe;
+    wire [127:0] ddr_wdata, ddr_rdata;
 
-    at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB)) m (
+    at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
+                 .DDR_KB(DDR_KB)) m (
         .clk(clk), .rst(rst),
         .ld_we(ld_we && !ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .sw1(sw1), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
@@ -79,6 +85,8 @@ module tb_at #(
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
+        .ddr_req(ddr_req), .ddr_we(ddr_we), .ddr_line(ddr_line), .ddr_wbe(ddr_wbe),
+        .ddr_wdata(ddr_wdata), .ddr_done(ddr_done), .ddr_rdata(ddr_rdata),
         .speaker(speaker), .post_code(post_code), .halted(halted),
         .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
         .dbg_bhe_n(bhe_n)
@@ -106,6 +114,34 @@ module tb_at #(
     assign dbg_cga = 0;
     assign dbg_cga2 = 0;
     assign dbg_crtc = 0;
+
+    // The DDR: the shell's port (rtl/mem/ddr_port.sv) on a memory model,
+    // the window at 32 MiB as pc-run puts it
+    wire [39:0] awaddr, araddr;
+    wire [127:0] wdata, rdata;
+    wire [15:0] wstrb;
+    wire awvalid, awready, wvalid, wready, bvalid, bready, arvalid, arready, rvalid, rready;
+    ddr_port ddr (
+        .clk(clk), .rst(rst), .base(40'h0002000000), .flush(rst),
+        .req(ddr_req), .we(ddr_we), .line(ddr_line), .wbe(ddr_wbe), .wdata(ddr_wdata),
+        .done(ddr_done), .rdata(ddr_rdata),
+        .m_axi_awaddr(awaddr), .m_axi_awlen(), .m_axi_awsize(), .m_axi_awburst(), .m_axi_awcache(),
+        .m_axi_awprot(), .m_axi_awvalid(awvalid), .m_axi_awready(awready),
+        .m_axi_wdata(wdata), .m_axi_wstrb(wstrb), .m_axi_wlast(), .m_axi_wvalid(wvalid),
+        .m_axi_wready(wready), .m_axi_bresp(2'b00), .m_axi_bvalid(bvalid), .m_axi_bready(bready),
+        .m_axi_araddr(araddr), .m_axi_arlen(), .m_axi_arsize(), .m_axi_arburst(), .m_axi_arcache(),
+        .m_axi_arprot(), .m_axi_arvalid(arvalid), .m_axi_arready(arready),
+        .m_axi_rdata(rdata), .m_axi_rresp(2'b00), .m_axi_rlast(1'b1), .m_axi_rvalid(rvalid),
+        .m_axi_rready(rready)
+    );
+    axi_mem #(.BYTES(DDR_KB * 1024)) ddr_mem (
+        .clk(clk), .rst(rst),
+        .awaddr(awaddr - 40'h0002000000), .awvalid(awvalid), .awready(awready),
+        .wdata(wdata), .wstrb(wstrb), .wvalid(wvalid), .wready(wready),
+        .bvalid(bvalid), .bready(bready),
+        .araddr(araddr - 40'h0002000000), .arvalid(arvalid), .arready(arready),
+        .rdata(rdata), .rvalid(rvalid), .rready(rready)
+    );
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

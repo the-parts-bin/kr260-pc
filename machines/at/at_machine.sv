@@ -21,7 +21,9 @@
 //
 // Memory map (24-bit physical addresses, A20 gated by the 8042): 00000-9FFFF
 // RAM (RAM_BYTES), from 100000 extended memory (EXT_KB; in the same
-// UltraRAM, after the base memory; the CMOS RAM reports it), A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
+// UltraRAM, after the base memory), then DDR_KB more in DDR (ddr_*: 16-byte
+// lines through rtl/mem/ddr_port.sv; the bus waits for it; not for DMA yet);
+// the CMOS RAM reports both, A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
 // VGA BIOS at C0000, the XTIDE BIOS at C8000), F0000-FFFFF the system BIOS
 // (64K), also at FF0000-FFFFFF where the 286 starts (CS base FF0000, IP
 // FFF0). The host loads the ROMs through the load port (ld_*, a physical
@@ -52,7 +54,8 @@ module at_machine #(
     parameter real CPU_MHZ = 8.0,       // the CPU's bus clock (the 5170: 6 or 8)
     parameter real BUS_MHZ = 8.0,       // the ISA bus clock (I/O, the cards)
     parameter int RAM_BYTES = 655360,
-    parameter int EXT_KB = 1024,        // extended memory from 1M
+    parameter int EXT_KB = 1024,        // extended memory from 1M (UltraRAM)
+    parameter int DDR_KB = 0,           // then extended memory in DDR
     // CMOS 10h, the floppy drives: the controller model behaves as an 80-track
     // drive, which PhoenixBIOS detects (a 1.44M drive, 40h); the IBM 5170 BIOS
     // (1985) knows no 3.5" drives (360K, 10h)
@@ -98,6 +101,15 @@ module at_machine #(
     output logic        m_blk_we,
     output logic  [7:0] m_blk_wdata,
     input  wire   [7:0] m_blk_rdata,
+
+    // Extended memory in DDR (DDR_KB), 16-byte lines (rtl/mem/ddr_port.sv)
+    output logic        ddr_req,
+    output logic        ddr_we,
+    output logic [25:4] ddr_line,
+    output logic [15:0] ddr_wbe,
+    output logic [127:0] ddr_wdata,
+    input  wire         ddr_done,
+    input  wire [127:0] ddr_rdata,
 
     output logic        speaker,
     output logic        aud_valid,      // 48 kHz stereo samples
@@ -287,6 +299,17 @@ module at_machine #(
     wire sel_vga = is_mem && vga_mem_sel && maddr[23:20] == 4'h0;   // an 8-bit card
     wire lo_en = !address[0];           // D7-0: an even address
     wire hi_en = !bus_bhe_n;            // D15-8
+    // DDR after the UltraRAM's extended memory
+    localparam logic [23:0] DDR_START = 24'(32'h100000 + EXT_BYTES);
+    localparam logic [24:0] DDR_END = 25'(32'h100000 + EXT_BYTES + DDR_KB * 1024);
+    // (the ROM's copy at FF0000 comes first: a 16 MB machine's last 64K)
+    wire        sel_ddr = is_mem && DDR_KB != 0 && maddr >= DDR_START && {1'b0, maddr} < DDR_END &&
+                          !sel_rom;
+    wire [23:0] ddr_off = maddr - DDR_START;
+    assign ddr_we = bus_write;
+    assign ddr_line = 22'(ddr_off[23:4]);
+    assign ddr_wbe = 16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
+    assign ddr_wdata = {8{data_out}};
 
     // =====================================================================
     // Memory: 16-bit words in UltraRAM (word_ram)
@@ -305,7 +328,7 @@ module at_machine #(
     // The bus: 16-bit memory cycles, or byte sub-cycles to the 8-bit
     // devices (and the 8259s for INTA)
 
-    typedef enum logic [2:0] { B_IDLE, B_MEM, B_SUB, B_TIME, B_DONE } bstate_t;
+    typedef enum logic [2:0] { B_IDLE, B_MEM, B_DDR, B_SUB, B_TIME, B_DONE } bstate_t;
     bstate_t     bs;
     logic  [4:0] cnt;
     logic  [4:0] bus_ticks, stall_ticks; // the cycle's clocks left; of them, CPU stalls
@@ -360,6 +383,7 @@ module at_machine #(
             inta_n <= 1;
             m8_rd <= 0;
             m8_wr <= 0;
+            ddr_req <= 0;
         end else
             case (bs)
             B_IDLE:
@@ -379,11 +403,20 @@ module at_machine #(
                         io_wr <= bus_status == ST_IOW;
                         io_we_n <= bus_status != ST_IOW;
                         inta_n <= !is_inta;
+                    end else if (sel_ddr) begin
+                        bs <= B_DDR;
+                        ddr_req <= 1;
                     end else begin
                         bs <= B_MEM;
                         cnt <= 5'd2;
                         wr_now <= bus_write;
                     end
+                end
+            B_DDR:                      // until the line is read or written
+                if (ddr_done) begin
+                    ddr_req <= 0;
+                    rd_word <= ddr_rdata[16 * ddr_off[3:1] +: 16];
+                    bs <= B_TIME;
                 end
             B_MEM:
                 if (cnt != 0)
@@ -467,7 +500,7 @@ module at_machine #(
 
     always_comb begin
         din = 16'hffff;
-        if (bs == B_SUB || (bs == B_TIME || bs == B_DONE) && (is_io || is_inta || mem8))
+        if (bs == B_SUB || (bs == B_TIME || bs == B_DONE) && (is_io || is_inta || mem8 || sel_ddr))
             din = rd_word;
         else if (sel_ram)
             din = ram_q;
@@ -568,7 +601,7 @@ module at_machine #(
 
     // MC146818
     logic [7:0] rtc_q;
-    rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_KB)) rtc (
+    rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_KB + DDR_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
         .wdata(wr_byte), .rdata(rtc_q),

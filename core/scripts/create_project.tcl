@@ -36,6 +36,7 @@ add_files -norecurse [concat [list \
     $top/rtl/common/cdc.sv \
     $top/rtl/common/async_fifo.sv \
     $top/rtl/common/byte_ram.sv \
+    $top/rtl/mem/ddr_port.sv \
     $top/rtl/io/host_chan.sv \
     $top/rtl/io/blk_mailbox.sv \
     $top/rtl/video/monitor/raster_cdc.sv \
@@ -153,14 +154,16 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e zynq_ps
 apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
     -config {apply_board_preset 1} [get_bd_cells zynq_ps]
 # Only the LPD master (M_AXI_HPM0_LPD), which the R5s reach with the lowest
-# latency, and one 128-bit HP slave (S_AXI_HP1_FPD = GP3) for the frame
-# buffers
+# latency, and two 128-bit HP slaves: S_AXI_HP1_FPD (GP3) for the frame
+# buffers, S_AXI_HP0_FPD (GP2) for guest RAM
 set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP0 0 \
     CONFIG.PSU__USE__M_AXI_GP1 0 \
     CONFIG.PSU__USE__M_AXI_GP2 1 \
     CONFIG.PSU__USE__S_AXI_GP3 1 \
     CONFIG.PSU__SAXIGP3__DATA_WIDTH 128 \
+    CONFIG.PSU__USE__S_AXI_GP2 1 \
+    CONFIG.PSU__SAXIGP2__DATA_WIDTH 128 \
     CONFIG.PSU__USE__VIDEO 1 \
     CONFIG.PSU__USE__AUDIO 1 \
     CONFIG.PSU__CRF_APB__DP_VIDEO_REF_CTRL__FREQMHZ 148.5 \
@@ -229,7 +232,7 @@ set_property -dict [list \
     CONFIG.USE_RESET false \
 ] [get_bd_cells mclk]
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins mclk/clk_in1]
-connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins shell/m_clk]
+connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins shell/m_clk] [get_bd_pins zynq_ps/saxihp0_fpd_aclk]
 connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins shell/resetn]
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Master /zynq_ps/M_AXI_HPM0_LPD Slave /shell/s_axi \
@@ -238,12 +241,15 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
 set_property offset 0x80020000 [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 set_property range 8K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
+# Guest RAM through S_AXI_HP0_FPD, in the machine's clock
+connect_bd_intf_net [get_bd_intf_pins shell/m_axi_mem] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
 # Machine audio to the DP live audio input (paced by its TREADY)
 connect_bd_intf_net [get_bd_intf_pins shell/m_axis_aud] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
 # (the stream clock is also the DP audio clock: 512 x 48 kHz = 24.576 MHz,
 # the wizard's second output; the PS takes at most 25 MHz there)
 connect_bd_net [get_bd_pins mclk/clk_out2] [get_bd_pins zynq_ps/dp_s_axis_audio_clk] [get_bd_pins shell/aud_clk]
 assign_bd_address -target_address_space /shell/m_axi_vid [get_bd_addr_segs zynq_ps/SAXIGP3/*]
+assign_bd_address -target_address_space /shell/m_axi_mem [get_bd_addr_segs zynq_ps/SAXIGP2/*]
 # Video control/status at 0x8001_0000 (owned by R5 core 1):
 #   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio vpg_ctl

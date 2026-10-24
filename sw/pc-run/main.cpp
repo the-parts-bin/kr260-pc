@@ -346,6 +346,11 @@ int main(int argc, char **argv)
 		shell.write(reg::CTRL, 0);
 		shell.write(reg::FB_LO, uint32_t(shell.buffer_phys()));
 		shell.write(reg::FB_HI, uint32_t(shell.buffer_phys() >> 32));
+		// Guest RAM in DDR (the AT's memory above what UltraRAM holds): the
+		// buffer from 32 MiB, after the frame buffers (3 x 8 MiB)
+		const uint64_t mem = shell.buffer_phys() + (32u << 20);
+		shell.write(reg::MEM_LO, uint32_t(mem));
+		shell.write(reg::MEM_HI, uint32_t(mem >> 32));
 		shell.write(reg::CTRL, 3);      // capture + scanout, raster from the machine
 		shell.write(reg::MACH_CTRL, 1);
 		printf("machine running\n");
