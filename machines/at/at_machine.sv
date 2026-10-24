@@ -1,5 +1,7 @@
 // IBM PC/AT (5170) class machine (docs/M4.md): the SPK286 80286 core
-// (cache/spk286, MIT) on a 16-bit system bus.
+// (cache/spk286, MIT) on a 16-bit system bus; or (CPU=386, docs/M5.md) z386
+// (cache/z386, rtl/cpu/z386; Apache-2.0) on the same board, as a 386SX:
+// its doublewords as 16-bit cycles through machines/at/z386_atbus.sv.
 //
 // The CPU, RAM, the ROMs, and the AT system board's chips: two 8259s in
 // cascade (KF8259; master 20h, slave A0h on its IRQ2), the 8254 timer
@@ -32,9 +34,12 @@
 // 286's two INTA cycles to both 8259s; the slave answers the second when
 // the master names it on the cascade lines.
 //
-// Timing: a bus cycle lasts at least what it does on the 5170, counted in
-// the 286's clocks (cpu_tick): 2, plus 1 wait state for memory, 4 for each
-// byte on the 8-bit bus. The core's instruction budgets (Intel's counts)
+// Timing: a bus cycle lasts at least what it does on the 5170: 2 clocks,
+// plus 1 wait state for memory, 4 for each byte on the 8-bit bus; memory
+// cycles in the CPU's clocks (cpu_tick at CPU_MHZ), the slots' and I/O
+// cycles in the ISA bus's (isa_tick at BUS_MHZ: the 5170's bus runs with
+// its 286; a 386 board's stays near 8 MHz, and the IBM BIOS's loops that
+// wait on the refresh toggle need it). The core's instruction budgets (Intel's counts)
 // assume zero wait states and a full queue, so the clocks the CPU really
 // stalls are charged to it (timing_read_wait_event): a read's wait states,
 // and all of a code fetch made with the queue empty (after a jump).
@@ -42,7 +47,9 @@
 
 module at_machine #(
     parameter int OSC_DIV = 4,          // clk = OSC_DIV x 14.31818 MHz
-    parameter real CPU_MHZ = 8.0,       // the 286's clock (the 5170: 6 or 8)
+    parameter int CPU = 286,            // 286: SPK286; 386: z386
+    parameter real CPU_MHZ = 8.0,       // the CPU's bus clock (the 5170: 6 or 8)
+    parameter real BUS_MHZ = 8.0,       // the ISA bus clock (I/O, the cards)
     parameter int RAM_BYTES = 655360
 ) (
     input  wire         clk,
@@ -150,12 +157,22 @@ module at_machine #(
     // documented clock count, counted in the 286's clocks (cpu_tick at
     // CPU_MHZ); the AT BIOS measures the CPU against the refresh toggle and
     // stops (POST 11h) on a machine outside 6-8 MHz.
+    //
+    // z386 runs on the machine clock, from its caches; its bus cycles take
+    // the board's time (cpu_tick at CPU_MHZ). DMA writes to memory are
+    // snooped into its caches.
 
     localparam logic [31:0] CPU_INC = 32'(longint'(CPU_MHZ * 1e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
     logic [31:0] cpu_phase;
     logic        cpu_tick;
     always_ff @(posedge clk)
         {cpu_tick, cpu_phase} <= {1'b0, cpu_phase} + {1'b0, CPU_INC};
+
+    localparam logic [31:0] BUS_INC = 32'(longint'(BUS_MHZ * 1e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] isa_phase;
+    logic        isa_tick;
+    always_ff @(posedge clk)
+        {isa_tick, isa_phase} <= {1'b0, isa_phase} + {1'b0, BUS_INC};
 
     logic [23:0] address;
     logic [15:0] data_out, din;
@@ -166,6 +183,8 @@ module at_machine #(
     logic        stall_tick;
     logic        kbc_reset, a20;
     logic        dma_hrq, dma_hlda;
+    logic [23:0] dma_waddr;
+    logic        dma_mem_we;
     logic  [4:0] cpu_rst_cnt;
     wire         cpu_rst = rst || cpu_rst_cnt != 0;
 
@@ -177,33 +196,65 @@ module at_machine #(
         else if (cpu_rst_cnt != 0)
             cpu_rst_cnt <= cpu_rst_cnt - 1'b1;
 
-    spk286_profiled cpu (
-        .clk(clk), .reset(cpu_rst), .ready(ready), .data_in(din),
-        .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
-        .execute_enable(1'b1), .timing_policy_request(2'd0),
-        .intr(intr), .nmi(1'b0), .hold_request(dma_hrq),
-        .halted(halted), .shutdown(), .event_completed(),
-        .debug_event_vector(), .debug_event_kind(), .debug_event_error_valid(),
-        .debug_event_error_code(), .debug_fault_vector(), .debug_fault_error_code(),
-        .debug_instruction_ip(), .debug_nmi_pending(), .debug_nmi_blocked(), .debug_sti_shadow(),
-        .gpr_read_a_index(3'd0), .gpr_read_b_index(3'd0), .gpr_read_a_byte(1'b0),
-        .gpr_read_b_byte(1'b0), .gpr_read_a_data(), .gpr_read_b_data(),
-        .gpr_write_en(1'b0), .gpr_write_byte(1'b0), .gpr_write_index(3'd0), .gpr_write_data(16'd0),
-        .ip_write_en(1'b0), .ip_write_data(16'd0),
-        .flags_write_en(1'b0), .flags_write_data(16'd0), .flags_write_mask(16'd0),
-        .segment_load_en(1'b0), .segment_load_index(2'd0), .segment_load_selector(16'd0),
-        .segment_read_index(2'd0), .segment_offset(16'd0),
-        .segment_selector(), .segment_base(), .segment_limit(), .segment_access(),
-        .segment_address(), .redirect(1'b0), .control_error(), .unsupported_opcode(),
-        .debug_prefetch_count(queue_count),
-        .debug_opcode(), .instruction_retired(), .microcode_fault(), .operand_blocked(),
-        .debug_modrm(), .debug_displacement(), .debug_effective_offset(), .debug_operand_segment(),
-        .fetch_request(1'b0), .fetch_request_ready(), .fetch_ready(1'b0), .fetch_valid(),
-        .fetch_data(), .fetch_ip(), .fetch_blocked(),
-        .address(address), .data_out(data_out), .data_oe(data_oe), .bus_valid(bus_valid),
-        .bus_write(bus_write), .bus_bhe_n(bus_bhe_n), .bus_status(bus_status),
-        .bus_lock(bus_lock), .hlda(dma_hlda)
-    );
+    generate
+    if (CPU == 386) begin : g_386
+        wire [31:2] z_addr;
+        wire  [3:0] z_be;
+        wire  [7:0] z_burst;
+        wire [31:0] z_dout, z_din;
+        wire        z_valid, z_ready, z_write, z_io, z_inta, z_resp;
+        z386 #(.PROTECT_UMA_ROM(1)) cpu (
+            .clk(clk), .reset_n(!cpu_rst),
+            .addr(z_addr), .be(z_be), .burstcount(z_burst), .din(z_din), .dout(z_dout),
+            .valid(z_valid), .ready(z_ready), .write(z_write), .io(z_io), .resp_valid(z_resp),
+            .intr(intr), .nmi(1'b0), .inta(z_inta),
+            .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
+            .single_step(1'b0),
+            .dbg_CS(), .dbg_EIP(), .dbg_CS_base(), .dbg_pe(), .dbg_vm()
+        );
+        z386_atbus bridge (
+            .clk(clk), .rst(cpu_rst),
+            .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
+            .z_valid(z_valid), .z_write(z_write), .z_io(z_io), .z_inta(z_inta),
+            .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
+            .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
+            .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
+            .hold_request(dma_hrq), .hlda(dma_hlda)
+        );
+        assign halted = 0;
+        assign queue_count = 4'd1;      // no stalls to charge
+        assign data_oe = bus_write;
+        assign bus_lock = 0;
+    end else begin : g_286
+        spk286_profiled cpu (
+            .clk(clk), .reset(cpu_rst), .ready(ready), .data_in(din),
+            .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
+            .execute_enable(1'b1), .timing_policy_request(2'd0),
+            .intr(intr), .nmi(1'b0), .hold_request(dma_hrq),
+            .halted(halted), .shutdown(), .event_completed(),
+            .debug_event_vector(), .debug_event_kind(), .debug_event_error_valid(),
+            .debug_event_error_code(), .debug_fault_vector(), .debug_fault_error_code(),
+            .debug_instruction_ip(), .debug_nmi_pending(), .debug_nmi_blocked(), .debug_sti_shadow(),
+            .gpr_read_a_index(3'd0), .gpr_read_b_index(3'd0), .gpr_read_a_byte(1'b0),
+            .gpr_read_b_byte(1'b0), .gpr_read_a_data(), .gpr_read_b_data(),
+            .gpr_write_en(1'b0), .gpr_write_byte(1'b0), .gpr_write_index(3'd0), .gpr_write_data(16'd0),
+            .ip_write_en(1'b0), .ip_write_data(16'd0),
+            .flags_write_en(1'b0), .flags_write_data(16'd0), .flags_write_mask(16'd0),
+            .segment_load_en(1'b0), .segment_load_index(2'd0), .segment_load_selector(16'd0),
+            .segment_read_index(2'd0), .segment_offset(16'd0),
+            .segment_selector(), .segment_base(), .segment_limit(), .segment_access(),
+            .segment_address(), .redirect(1'b0), .control_error(), .unsupported_opcode(),
+            .debug_prefetch_count(queue_count),
+            .debug_opcode(), .instruction_retired(), .microcode_fault(), .operand_blocked(),
+            .debug_modrm(), .debug_displacement(), .debug_effective_offset(), .debug_operand_segment(),
+            .fetch_request(1'b0), .fetch_request_ready(), .fetch_ready(1'b0), .fetch_valid(),
+            .fetch_data(), .fetch_ip(), .fetch_blocked(),
+            .address(address), .data_out(data_out), .data_oe(data_oe), .bus_valid(bus_valid),
+            .bus_write(bus_write), .bus_bhe_n(bus_bhe_n), .bus_status(bus_status),
+            .bus_lock(bus_lock), .hlda(dma_hlda)
+        );
+    end
+    endgenerate
 
     localparam logic [3:0] ST_INTA = 4'h0, ST_HALT = 4'h4, ST_MEMR = 4'h5, ST_MEMW = 4'h6,
                            ST_IOR = 4'h9, ST_IOW = 4'ha, ST_CODE = 4'hd;
@@ -230,8 +281,7 @@ module at_machine #(
     logic [15:0] ram_q, rom_q, opt_q;
     // The RAM's address: the CPU's, the DMA's while it has the bus, the DMA
     // write's (latched) when it happens
-    logic [23:0] dma_addr, dma_waddr;
-    logic        dma_mem_we;
+    logic [23:0] dma_addr;
     logic  [7:0] dma_wbyte, dma_rbyte;
     wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : maddr;
     wire  [$clog2(WORDS)-1:0] ram_w = ram_a[$clog2(WORDS):1];
@@ -243,7 +293,8 @@ module at_machine #(
     typedef enum logic [2:0] { B_IDLE, B_MEM, B_SUB, B_TIME, B_DONE } bstate_t;
     bstate_t     bs;
     logic  [4:0] cnt;
-    logic  [4:0] bus_ticks, stall_ticks; // the cycle's 286 clocks left; of them stalls
+    logic  [4:0] bus_ticks, stall_ticks; // the cycle's clocks left; of them, CPU stalls
+    logic        bus8_r;                // the cycle is on the ISA bus (counts isa_tick)
     logic        second;                // the word's second (odd) byte
     logic        two;                   // a word: two sub-cycles
     logic [15:0] rd_word;
@@ -263,19 +314,22 @@ module at_machine #(
     wire       bus8   = is_io || is_inta || sel_vga;
     wire [4:0] ws     = bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
     wire       a_read = bus_status == ST_MEMR || bus_status == ST_IOR || is_inta;
+    wire       bus_tick = bus8_r ? isa_tick : cpu_tick;
     assign stall_tick = cpu_tick && stall_ticks != 0;
     always_ff @(posedge clk)
         if (cpu_rst) begin
             bus_ticks <= 0;
             stall_ticks <= 0;
+            bus8_r <= 0;
         end else if (start) begin
             bus_ticks <= ws + 5'd2;
+            bus8_r <= bus8;
             stall_ticks <= bus_status == ST_CODE ? (queue_count == 0 ? ws + 5'd2 : 5'd0) :
                            a_read ? ws : 5'd0;
-        end else if (cpu_tick) begin
-            if (bus_ticks != 0)
+        end else begin
+            if (bus_tick && bus_ticks != 0)
                 bus_ticks <= bus_ticks - 1'b1;
-            if (stall_ticks != 0)
+            if (cpu_tick && stall_ticks != 0)
                 stall_ticks <= stall_ticks - 1'b1;
         end
 
@@ -355,8 +409,8 @@ module at_machine #(
                         bs <= B_TIME;
                 end
             end
-            B_TIME:                     // the rest of the cycle's 286 clocks
-                if (bus_ticks == 0 || (bus_ticks == 1 && cpu_tick)) begin
+            B_TIME:                     // the rest of the cycle's clocks
+                if (bus_ticks == 0 || (bus_ticks == 1 && bus_tick)) begin
                     bs <= B_DONE;
                     ready <= 1;
                 end
@@ -374,7 +428,9 @@ module at_machine #(
     end
 
     // RAM and ROM: reads 2 clocks from the cycle's address (the cycle waits
-    // longer), writes once; the ROMs are written by the loader
+    // longer), writes once; the ROMs are written by the loader (empty ROM
+    // space reads 00: UltraRAM takes no initial contents, and the option ROM
+    // scan only looks for 55AA)
     wire       ram_dma_we = dma_mem_we && dma_waddr < 24'(RAM_BYTES);
     wire [1:0] ram_we = ram_dma_we ? {dma_waddr[0], !dma_waddr[0]} :
                         wr_now && sel_ram ? {hi_en, lo_en} : 2'b00;
@@ -385,11 +441,11 @@ module at_machine #(
     wire       ld_rom = ld_we && ld_addr[23:16] == 8'h0f;
     wire       ld_opt = ld_we && ld_addr[23:17] == 7'b0000110;
     wire [1:0] ld_be  = {ld_addr[0], !ld_addr[0]};
-    word_ram #(.WORDS(32768), .INIT(16'hffff)) rom (
+    word_ram #(.WORDS(32768)) rom (
         .clk(clk), .addr(ld_rom ? ld_addr[15:1] : maddr[15:1]), .we(ld_rom ? ld_be : 2'b00),
         .wdata({2{ld_data}}), .rdata(rom_q)
     );
-    word_ram #(.WORDS(65536), .INIT(16'hffff)) opt (
+    word_ram #(.WORDS(65536)) opt (
         .clk(clk), .addr(ld_opt ? ld_addr[16:1] : maddr[16:1]), .we(ld_opt ? ld_be : 2'b00),
         .wdata({2{ld_data}}), .rdata(opt_q)
     );

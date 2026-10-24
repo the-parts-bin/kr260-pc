@@ -5,9 +5,9 @@
 # Run from OUT_DIR: z386 loads its ROM images by relative path.
 lassign $argv z386 out
 set part xck26-sfvc784-2LV-c
-# Our L1 caches (rtl/cpu/z386: RAM arrays Vivado infers), upstream's rest
+# Our z386.sv and L1 caches (rtl/cpu/z386), upstream's rest
 set ours [file normalize [file dirname [info script]]/../../rtl/cpu/z386]
-read_verilog -sv [list $z386/z386_pkg.sv $z386/z386.sv $z386/decoder.sv $z386/alu.sv \
+read_verilog -sv [list $z386/z386_pkg.sv $ours/z386.sv $z386/decoder.sv $z386/alu.sv \
     $z386/biu.sv $z386/prefetch.sv $z386/paging_unit.sv $z386/paging_tlb.sv \
     $z386/paging_walker.sv $ours/l1_cache.sv $ours/l1_icache.sv $z386/dsp_mul.sv \
     $z386/protection.sv $z386/segmentation_unit.sv $z386/ucode_rom.sv]

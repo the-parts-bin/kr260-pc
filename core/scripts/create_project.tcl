@@ -111,6 +111,22 @@ if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
     ] [glob $spk/rtl/*.sv $spk/rtl/timing/*.sv $spk/rtl/timed/*.sv]]
     lappend defines PC_AT
 }
+# The 386 on the AT board (PC_386=1 from make MACHINE=386, docs/M5.md): z386,
+# our z386.sv and caches (rtl/cpu/z386) with upstream's other files, its
+# microcode image (loaded by name with $readmemh; Intel's, so not in the
+# repository)
+if {[info exists ::env(PC_386)] && $::env(PC_386) == 1} {
+    set z386 $cache/z386
+    if {![file exists $z386/ucode.hex]} {
+        error "$z386 missing: run scripts/fetch.sh z386"
+    }
+    add_files -norecurse [concat [list $z386/z386_pkg.sv $top/rtl/cpu/z386/z386.sv $z386/decoder.sv \
+        $z386/alu.sv $z386/biu.sv $z386/prefetch.sv $z386/paging_unit.sv $z386/paging_tlb.sv \
+        $z386/paging_walker.sv $top/rtl/cpu/z386/l1_cache.sv $top/rtl/cpu/z386/l1_icache.sv \
+        $z386/dsp_mul.sv $z386/protection.sv $z386/segmentation_unit.sv $z386/ucode_rom.sv \
+        $top/machines/at/z386_atbus.sv $z386/ucode.hex] [glob $z386/*.svh]]
+    lappend defines PC_386
+}
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
     lappend defines PC_EGA
@@ -122,7 +138,7 @@ if {[info exists ::env(PC_VGA)] && $::env(PC_VGA) == 1} {
 if {[llength $defines]} {
     set_property verilog_define $defines [current_fileset]
 }
-set_property include_dirs [list $cache/spk286/rtl $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+set_property include_dirs [list $cache/spk286/rtl $cache/z386 $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
 set_property file_type SystemVerilog [get_files [list $pcxt/common/floppy.v \

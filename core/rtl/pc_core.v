@@ -200,6 +200,7 @@ module pc_core (
     );
 
     // PC_AT (make MACHINE=at): the AT with SPK286 and the VGA (docs/M4.md)
+    // PC_386 (make MACHINE=386): the same board with z386 (docs/M5.md)
     // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
     // microcode images added to the project by name
     // PC_EGA / PC_VGA (make EGA=1 / VGA=1): the EGA or the VGA in place of
@@ -215,7 +216,11 @@ module pc_core (
     localparam HAS_VGA = 0;
 `endif
 `ifdef PC_AT
+`ifdef PC_386
+    at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0)) machine (
+`else
     at_machine #(.OSC_DIV(4)) machine (
+`endif
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we && !m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
         .sw1(m_cfg0[7:0]),

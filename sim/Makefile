@@ -50,6 +50,10 @@
 #                    them for the K26 against their RTL (needs Vivado): every
 #                    microcode address; a random instruction stream through
 #                    the decoder (z386/tb_ucode_diff.sv, tb_decoder_diff.sv)
+#   make at386 [AT386_MS=20000] [AT_BIOS=...]
+#                    the AT board with z386 (CPU=386, docs/M5.md): the IBM
+#                    5170 BIOS (roms/pc, user-supplied), the Bochs VGABIOS
+#                    (out/at386)
 #   make xt-vga [VGA_MS=12000]
 #                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
 #                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
@@ -98,7 +102,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: at-test at-dos sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -526,6 +530,29 @@ $(ZROM)/d/Vtb_decoder_diff: z386/tb_decoder_diff.sv $(ZROM)/decoder_net.v netlis
 		$(ZROM)/decoder_net_r.v $(ZROM)/decoder_wrap.sv
 	$(VERILATOR_NEW) $(ZNET_VFLAGS) --top-module tb_decoder_diff -Mdir $(ZROM)/d $(Z386)/z386_pkg.sv $< \
 		$(ZROM)/decoder_ref.sv $(ZROM)/decoder_wrap.sv $(ZROM)/decoder_net_r.v $(wildcard netlist/prims/*.v)
+
+# The AT board with z386 (built with the newer Verilator, as z386 needs)
+Z386_RTL = $(Z386)/z386_pkg.sv $(ROOT)/rtl/cpu/z386/z386.sv $(Z386)/decoder.sv $(Z386)/alu.sv $(Z386)/biu.sv \
+	$(Z386)/prefetch.sv $(Z386)/paging_unit.sv $(Z386)/paging_tlb.sv $(Z386)/paging_walker.sv \
+	$(ROOT)/rtl/cpu/z386/l1_cache.sv $(ROOT)/rtl/cpu/z386/l1_icache.sv $(Z386)/dsp_mul.sv \
+	$(Z386)/protection.sv $(Z386)/segmentation_unit.sv $(Z386)/ucode_rom.sv \
+	$(ROOT)/machines/at/z386_atbus.sv
+AT_BIOS ?= $(ROOT)/roms/pc/at-ibm5170-15nov85.rom
+AT386_MS ?= 20000
+obj/at386/Vtb_at: $(Z386_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(VERILATOR_NEW)
+	mkdir -p obj/at386
+	cp $(Z386)/ucode.hex obj/at386/
+	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
+		-I$(SPK286)/rtl -I$(Z386) $(XT_INC) -GCPU=386 -GCPU_MHZ=16.0 \
+		-CFLAGS "-std=c++23 -DTB_AT" --top-module tb_at -Mdir obj/at386 \
+		$(Z386)/z386_pkg.sv $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %z386_pkg.sv,$(Z386_RTL)) \
+		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+
+at386: obj/at386/Vtb_at $(FONT) $(VGABIOS)
+	mkdir -p out/at386
+	cd obj/at386 && ./Vtb_at --rom $(AT_BIOS)@f0000 --rom $(VGABIOS)@c0000 \
+		--font $(FONT) --ms $(AT386_MS) --frames ../../out/at386 --every 50
 
 DECDIFF_CYCLES ?= 2000000
 z386-netlist: $(ZROM)/u/Vtb_ucode_diff $(ZROM)/d/Vtb_decoder_diff
