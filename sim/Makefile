@@ -30,6 +30,9 @@
 #   make xt-ega      the XT machine with the EGA (HAS_EGA): GLaBIOS runs a test
 #                    ROM at C0000 (ega/egatest.asm) that draws through the
 #                    EGA's write and read modes (out/xte)
+#   make at-test     the AT machine (machines/at, SPK286) runs a test ROM
+#                    (at/attest.asm): RAM, byte lanes, stack and interrupts,
+#                    286 instructions, protected mode; POST 55 when all pass
 #   make xt-vga [VGA_MS=12000]
 #                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
 #                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
@@ -78,7 +81,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: at-test i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -390,6 +393,32 @@ xt-ega: obj/xte/Vtb_xt obj/xtxe/Vtb_xt $(BIOS) $(FONT) out/egatest.rom
 		--sw1 0c --warm --ms 1500 --frames ../../out/xte --every 10
 	cd obj/xtxe && ./Vtb_xt --rom $(BIOS)@fe000 --rom ../../out/egatest.rom@c0000 --font $(FONT) \
 		--sw1 0c --warm --ms 1500 --frames ../../out/xtxe --every 10
+
+# The AT (docs/M4.md) with SPK286 (cache/spk286, MIT): its sources in its
+# own order (scripts/rtl_sources.sh)
+SPK286 := $(CACHE)/spk286
+SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
+	$(SPK286)/microcode/generated/spk286_microcode_rom.sv \
+	$(SPK286)/microcode/generated/spk286_microcode_sync_rom.sv \
+	$(SPK286)/rtl/spk286_protected_pkg.sv $(SPK286)/rtl/spk286_tss_pkg.sv \
+	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv))
+AT_RTL = $(SPK286_RTL) $(ROOT)/machines/at/at_machine.sv
+
+$(SPK286)/rtl/spk286.sv:
+	$(ROOT)/scripts/fetch.sh spk286
+
+obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(ROOT)/machines/at/at_machine.sv at/tb_at.cpp
+	mkdir -p obj/at
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -I$(SPK286)/rtl --top-module at_machine \
+		-Mdir obj/at $(AT_RTL) at/tb_at.cpp -o Vat_machine
+
+out/attest.bin: at/attest.asm
+	mkdir -p out
+	nasm -f bin -o $@ $<
+
+at-test: obj/at/Vat_machine out/attest.bin
+	obj/at/Vat_machine --rom out/attest.bin --ms 50
 
 # The XT with the VGA
 VGABIOS := $(CACHE)/martypc/install/media/roms/VGA/BOCHS-VGABIOS.bin
