@@ -7,7 +7,8 @@
 module tb_at #(
     parameter int CPU = 286,            // 286: SPK286; 386: z386
     parameter real CPU_MHZ = 8.0,
-    parameter int RAM_BYTES = 655360
+    parameter int RAM_BYTES = 655360,
+    parameter int EXT_KB = 1024
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -68,7 +69,7 @@ module tb_at #(
     wire [15:0] data16;
     wire        bhe_n, halted;
 
-    at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES)) m (
+    at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB)) m (
         .clk(clk), .rst(rst),
         .ld_we(ld_we && !ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .sw1(sw1), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),

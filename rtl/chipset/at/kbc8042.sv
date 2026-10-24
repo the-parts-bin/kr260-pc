@@ -12,14 +12,20 @@
 // C0h input port, D0h/D1h read/write the output port (bit 0 0: CPU reset,
 // bit 1 A20), DDh/DFh A20 off/on, E0h test inputs, F0h-FFh pulse output
 // port bits (FEh: the CPU reset the AT BIOS uses to leave protected mode).
-// Keyboard commands (data written to 60h): FFh reset (FAh, AAh), F2h
+// The keyboard sends AAh (its power-on self test passed) when first enabled
+// (AEh). Keyboard commands (data written to 60h): FFh reset (FAh, AAh), F2h
 // identify (FAh, ABh, 41h translated), EDh/F3h with a parameter (FAh each),
 // EEh echo, F4h/F5h and the rest (FAh).
 //
 // Bytes for the CPU queue in a FIFO; the next one is loaded into the output
-// buffer some time after 60h is read.
+// buffer some time after 60h is read. The keyboard's answers come KBD_CLKS
+// after its command and after each other (about 1 ms: the keyboard's serial
+// line); the AT BIOS reads and drops what is in the output buffer while it
+// sends a command, so an answer there at once would be lost.
 
-module kbc8042 (
+module kbc8042 #(
+    parameter int KBD_CLKS = 57272      // 1 ms at 57.27 MHz
+) (
     input  wire        clk,
     input  wire        rst,
 
@@ -46,8 +52,11 @@ module kbc8042 (
     logic       rd_d;
     logic [9:0] gap;                    // between bytes into the output buffer
 
-    // The queue to the CPU
+    // The queue to the CPU: bytes, and whether each is the keyboard's
     logic [7:0] q [0:7];
+    logic       qk [0:7];
+    logic [16:0] kd;                    // the keyboard's next byte waits
+    logic        por_aa;                // the keyboard's power-on AA, sent once enabled
     logic [2:0] qh, qt;
     wire        qempty = qh == qt;
 
@@ -67,7 +76,11 @@ module kbc8042 (
             qt <= 0;
             a20 <= 1;                   // the output port powers up high
             gap <= 0;
+            kd <= 0;
+            por_aa <= 1;
         end else begin
+            if (kd != 0)
+                kd <= kd - 1'b1;
             // Reads of 60h empty the output buffer
             if (rd && !rd_d && !a2) begin
                 obf <= 0;
@@ -76,10 +89,12 @@ module kbc8042 (
                 gap <= gap - 1'b1;
             // The next queued byte, or a host scancode
             if (!obf && gap == 0 && !(rd && !a2)) begin
-                if (!qempty) begin
+                if (!qempty && (!qk[qh] || kd == 0)) begin
                     obuf <= q[qh];
                     qh <= qh + 1'b1;
                     obf <= 1;
+                    if (qk[qh])
+                        kd <= 17'(KBD_CLKS);
                 end else if (kbd_ready) begin
                     obuf <= kbd_data;
                     obf <= 1;
@@ -91,18 +106,29 @@ module kbc8042 (
                 if (a2) begin
                     pending <= 0;
                     case (wdata)
-                    8'h20: begin q[qt] <= cmd; qt <= qt + 1'b1; end
+                    8'h20: begin qk[qt] <= 0; q[qt] <= cmd; qt <= qt + 1'b1; end
                     8'h60, 8'hd1: pending <= wdata;
                     8'haa: begin
+                        qk[qt] <= 0;
                         q[qt] <= 8'h55;
                         qt <= qt + 1'b1;
                         sys <= 1;
                     end
-                    8'hab, 8'he0: begin q[qt] <= 8'h00; qt <= qt + 1'b1; end
+                    8'hab, 8'he0: begin qk[qt] <= 0; q[qt] <= 8'h00; qt <= qt + 1'b1; end
                     8'had: cmd[4] <= 1;
-                    8'hae: cmd[4] <= 0;
-                    8'hc0: begin q[qt] <= 8'hb0; qt <= qt + 1'b1; end
+                    8'hae: begin
+                        cmd[4] <= 0;
+                        if (por_aa) begin
+                            por_aa <= 0;
+                            kd <= 17'(KBD_CLKS);
+                            qk[qt] <= 1;
+                            q[qt] <= 8'haa;
+                            qt <= qt + 1'b1;
+                        end
+                    end
+                    8'hc0: begin qk[qt] <= 0; q[qt] <= 8'hb0; qt <= qt + 1'b1; end
                     8'hd0: begin
+                        qk[qt] <= 0;
                         q[qt] <= {2'b11, 1'b0, obf && cmd[0], 2'b00, a20, 1'b1};
                         qt <= qt + 1'b1;
                     end
@@ -122,11 +148,17 @@ module kbc8042 (
                         cpu_reset <= 1;
                     pending <= 0;
                 end else if (pend_kbd) begin
+                    kd <= 17'(KBD_CLKS);
+                    qk[qt] <= 1;
                     q[qt] <= 8'hfa;             // the parameter's ACK
                     qt <= qt + 1'b1;
                     pend_kbd <= 0;
                 end else begin
                     // A command to the keyboard
+                    kd <= 17'(KBD_CLKS);
+                    por_aa <= 0;
+                    for (int i = 0; i < 3; i++)
+                        qk[qt + 3'(i)] <= 1;
                     case (wdata)
                     8'hff: begin
                         q[qt] <= 8'hfa;

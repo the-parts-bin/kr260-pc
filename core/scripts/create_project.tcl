@@ -62,7 +62,7 @@ add_files -norecurse [concat [list \
     $top/rtl/storage/xtide.sv \
     $top/rtl/storage/fdc_bridge.sv \
     $top/rtl/io/blk_arb.sv \
-    $pcxt/common/floppy.v \
+    $top/rtl/storage/floppy.v \
     $pcxt/common/simple_fifo.v \
     $top/machines/xt/xt_machine.sv \
     $pcxt/8088/mcl86_adder.sv \
@@ -141,7 +141,7 @@ if {[llength $defines]} {
 set_property include_dirs [list $cache/spk286/rtl $cache/z386 $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
-set_property file_type SystemVerilog [get_files [list $pcxt/common/floppy.v \
+set_property file_type SystemVerilog [get_files [list $top/rtl/storage/floppy.v \
     $pcxt/common/simple_fifo.v]]
 
 add_files -fileset constrs_1 -norecurse [list $root/constraints/kr260.xdc $root/constraints/timing_impl.xdc]

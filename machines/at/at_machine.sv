@@ -20,7 +20,8 @@
 // channels, the AT's IDE port, sound.
 //
 // Memory map (24-bit physical addresses, A20 gated by the 8042): 00000-9FFFF
-// RAM (RAM_BYTES), A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
+// RAM (RAM_BYTES), from 100000 extended memory (EXT_KB; in the same
+// UltraRAM, after the base memory; the CMOS RAM reports it), A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
 // VGA BIOS at C0000, the XTIDE BIOS at C8000), F0000-FFFFF the system BIOS
 // (64K), also at FF0000-FFFFFF where the 286 starts (CS base FF0000, IP
 // FFF0). The host loads the ROMs through the load port (ld_*, a physical
@@ -50,7 +51,12 @@ module at_machine #(
     parameter int CPU = 286,            // 286: SPK286; 386: z386
     parameter real CPU_MHZ = 8.0,       // the CPU's bus clock (the 5170: 6 or 8)
     parameter real BUS_MHZ = 8.0,       // the ISA bus clock (I/O, the cards)
-    parameter int RAM_BYTES = 655360
+    parameter int RAM_BYTES = 655360,
+    parameter int EXT_KB = 1024,        // extended memory from 1M
+    // CMOS 10h, the floppy drives: the controller model behaves as an 80-track
+    // drive, which PhoenixBIOS detects (a 1.44M drive, 40h); the IBM 5170 BIOS
+    // (1985) knows no 3.5" drives (360K, 10h)
+    parameter logic [7:0] FLOPPY_TYPES = CPU == 386 ? 8'h40 : 8'h10
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -267,7 +273,15 @@ module at_machine #(
     wire is_mem  = bus_status == ST_MEMR || bus_status == ST_MEMW || bus_status == ST_CODE;
     wire is_inta = bus_status == ST_INTA;
     logic vga_mem_sel;
-    wire sel_ram = is_mem && maddr < 24'(RAM_BYTES);
+    localparam int EXT_BYTES = EXT_KB * 1024;
+    // RAM at a physical address: the base memory, then extended memory
+    function automatic logic in_ram(logic [23:0] a);
+        return a < 24'(RAM_BYTES) || (a >= 24'h100000 && a < 24'(32'h100000 + EXT_BYTES));
+    endfunction
+    function automatic logic [23:0] ram_offset(logic [23:0] a);
+        return a < 24'h100000 ? a : a - 24'h100000 + 24'(RAM_BYTES);
+    endfunction
+    wire sel_ram = is_mem && in_ram(maddr);
     wire sel_rom = is_mem && (maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
     wire sel_opt = is_mem && maddr[23:17] == 7'b0000110;        // C0000-DFFFF
     wire sel_vga = is_mem && vga_mem_sel && maddr[23:20] == 4'h0;   // an 8-bit card
@@ -277,14 +291,15 @@ module at_machine #(
     // =====================================================================
     // Memory: 16-bit words in UltraRAM (word_ram)
 
-    localparam int WORDS = RAM_BYTES / 2;
+    localparam int WORDS = (RAM_BYTES + EXT_BYTES) / 2;
     logic [15:0] ram_q, rom_q, opt_q;
     // The RAM's address: the CPU's, the DMA's while it has the bus, the DMA
     // write's (latched) when it happens
     logic [23:0] dma_addr;
     logic  [7:0] dma_wbyte, dma_rbyte;
     wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : maddr;
-    wire  [$clog2(WORDS)-1:0] ram_w = ram_a[$clog2(WORDS):1];
+    wire  [23:0] ram_o = ram_offset(ram_a);
+    wire  [$clog2(WORDS)-1:0] ram_w = ram_o[$clog2(WORDS):1];
 
     // =====================================================================
     // The bus: 16-bit memory cycles, or byte sub-cycles to the 8-bit
@@ -431,7 +446,7 @@ module at_machine #(
     // longer), writes once; the ROMs are written by the loader (empty ROM
     // space reads 00: UltraRAM takes no initial contents, and the option ROM
     // scan only looks for 55AA)
-    wire       ram_dma_we = dma_mem_we && dma_waddr < 24'(RAM_BYTES);
+    wire       ram_dma_we = dma_mem_we && in_ram(dma_waddr);
     wire [1:0] ram_we = ram_dma_we ? {dma_waddr[0], !dma_waddr[0]} :
                         wr_now && sel_ram ? {hi_en, lo_en} : 2'b00;
     word_ram #(.WORDS(WORDS)) ram (
@@ -553,7 +568,7 @@ module at_machine #(
 
     // MC146818
     logic [7:0] rtc_q;
-    rtc146818 rtc (
+    rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
         .wdata(wr_byte), .rdata(rtc_q),
@@ -563,7 +578,7 @@ module at_machine #(
 
     // 8042
     logic [7:0] kbc_q;
-    kbc8042 kbc (
+    kbc8042 #(.KBD_CLKS(int'(14318.18 * OSC_DIV))) kbc (      // 1 ms
         .clk(clk), .rst(rst),
         .wr(io_wr && !io_wr_d && sel_kbc), .rd(io_rd && sel_kbc), .a2(port[2]),
         .wdata(wr_byte), .rdata(kbc_q),

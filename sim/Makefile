@@ -321,7 +321,7 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/chipset/xt/pic8259x.sv $(ROOT)/rtl/chipset/xt/xt_kbdx.sv \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
             $(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv \
-            $(PCXT)/common/floppy.v $(PCXT)/common/simple_fifo.v \
+            $(ROOT)/rtl/storage/floppy.v $(PCXT)/common/simple_fifo.v \
             $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
             $(ROOT)/rtl/audio/pcm_sampler.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
             $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
@@ -430,7 +430,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
 	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
-	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(PCXT)/common/floppy.v \
+	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/machines/at/at_machine.sv
 
 $(SPK286)/rtl/spk286.sv:
