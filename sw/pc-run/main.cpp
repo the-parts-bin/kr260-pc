@@ -424,6 +424,7 @@ int main(int argc, char **argv)
 	std::deque<uint8_t> to_kbd, to_mouse;
 	MouseState ms;
 	bool mouse_moved = false;
+	bool mouse_report = false;      // a complete report (EV_SYN) not sent yet
 	std::set<unsigned> keys_down;   // as the machine sees them
 	bool menu = false;              // the on-screen menu has the input
 
@@ -593,12 +594,8 @@ int main(int argc, char **argv)
 				} else if (ev.type == EV_REL && ev.code == REL_Y) {
 					ms.dy += ev.value;
 					mouse_moved = true;
-				} else if (ev.type == EV_SYN && mouse_moved && use_mouse) {
-					// Don't queue up more than a few packets of motion
-					if (to_mouse.size() < 12)
-						for (uint8_t b : mouse_packet(mouse, ms))
-							to_mouse.push_back(b);
-					mouse_moved = ms.dx || ms.dy;
+				} else if (ev.type == EV_SYN && mouse_moved) {
+					mouse_report = true;
 				}
 			}
 			if (n < 0 && errno == ENODEV) {
@@ -612,10 +609,24 @@ int main(int argc, char **argv)
 			for (uint8_t b : mouse_packet(mouse, ms))
 				to_mouse.push_back(b);
 			mouse_moved = false;
+			mouse_report = false;
+		}
+
+		uint32_t st = shell.read(reg::CHAN_STATUS);
+
+		// The mouse: a packet when the line has at most one other to send.
+		// A serial mouse's 1200 baud carries 40 a second, Linux reports up to
+		// 1000 (often one axis each); the motion adds up in ms meanwhile, so
+		// a packet carries all of it, with no backlog behind it.
+		constexpr unsigned CHAN_BYTES = 16;     // the channel's FIFO (pc_shell.v)
+		if (mouse_report && use_mouse && to_mouse.empty() && (st >> 8 & 0xff) >= CHAN_BYTES - 3) {
+			for (uint8_t b : mouse_packet(mouse, ms))
+				to_mouse.push_back(b);
+			mouse_moved = ms.dx || ms.dy;
+			mouse_report = mouse_moved;
 		}
 
 		// Into the machine, as far as the channels have room
-		uint32_t st = shell.read(reg::CHAN_STATUS);
 		for (unsigned room = st & 0xff; room && !to_kbd.empty(); room--) {
 			shell.write(reg::IN0, to_kbd.front());
 			to_kbd.pop_front();

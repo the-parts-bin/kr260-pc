@@ -4,7 +4,8 @@
 // mode, as the AT BIOSes do through the 8042, came back in protected mode);
 // a shutdown output (faults that nest in fault delivery: the triple fault
 // some BIOSes use to return to real mode); an A20 mask input (the 486's
-// A20M#), applied to physical addresses ahead of the caches.
+// A20M#), applied to physical addresses ahead of the caches; I/O held until
+// the data cache's queued writes are out.
 //
 //
 // z386 - An 80386 core driven by the original 386 microcode
@@ -360,7 +361,8 @@ wire dcache_read_accept = dcache_cpu_req && !dcache_req_write && dcache_cpu_read
 wire icache_read_accept = icache_req_valid && icache_cpu_ready;
 wire dcache_read_done = dcache_cpu_resp_valid && (dcache_cpu_rd_pending || dcache_read_accept);
 wire icache_read_done = icache_cpu_resp_valid && (icache_cpu_rd_pending || icache_read_accept);
-wire ext_direct_req = dcache_direct_req && !direct_rd_pending &&
+wire dcache_writes_pending;         // I/O waits for them (the 386 orders it after writes)
+wire ext_direct_req = dcache_direct_req && !direct_rd_pending && !dcache_writes_pending &&
                       !dcache_read_pending && !icache_read_pending;
 wire ext_dcache_req = dcache_mem_valid && !ext_direct_req &&
                       !direct_rd_pending && !icache_read_pending;
@@ -543,6 +545,7 @@ l1_cache #(
     .mem_write(dcache_mem_write),
     .mem_ready(dcache_mem_ready),
     .mem_resp_valid(dcache_mem_resp_valid),
+    .writes_pending(dcache_writes_pending),
 
     .snoop_addr(snoop_addr),
     .snoop_valid(snoop_valid),

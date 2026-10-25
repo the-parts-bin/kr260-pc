@@ -2,7 +2,10 @@
 // 2026 nand2mario, Apache License 2.0 (LICENSE). Modified for this project:
 // the tag and data arrays are written from their own blocks one clock after
 // the controller asks, with the reads forwarding a write in flight, so that
-// Vivado infers RAM for them (it builds them from registers otherwise).
+// Vivado infers RAM for them (it builds them from registers otherwise);
+// an uncached read waits for the store queue to drain, and writes_pending
+// tells the core to hold I/O until it has (as the 386 and 486 complete
+// buffered writes first: the VGA's latches and registers depend on it).
 //
 // Physically indexed, physically tagged L1 cache for z386 0.3.
 //
@@ -47,6 +50,7 @@ module l1_cache #(
     output        mem_write,
     input         mem_ready,
     input         mem_resp_valid,
+    output        writes_pending,  // a write not yet on the bus
 
     // Physical-address snoop.  The first implementation invalidates a whole
     // set; this is conservative and keeps snoop matching off the read hit path.
@@ -150,6 +154,8 @@ reg  [3:0] mem_be_r;
 reg  [7:0] mem_burstcount_r;
 
 assign mem_valid = mem_valid_r;
+assign writes_pending = !storeq_empty || (mem_valid_r && mem_write_r) ||
+                        (state == S_LOOKUP && req_write_r);
 assign mem_write = mem_write_r;
 assign mem_addr = mem_addr_r;
 assign mem_din = mem_din_r;
@@ -299,7 +305,7 @@ assign cpu_resp_valid = lookup_read_hit_now || resp_valid_r;
 wire drain_block_state = (state == S_RESET_INIT) || (state == S_FILL) ||
                          (state == S_BYPASS_WAIT) ||
                          ((state == S_LOOKUP) && !req_protect_write_r && !req_write_r &&
-                          (req_uncacheable_r || !lookup_hit));
+                          !req_uncacheable_r && !lookup_hit);
 wire drain_issue_now = !storeq_empty && !storeq_draining && !mem_valid_r &&
                        !mem_busy && !drain_block_state;
 
@@ -612,7 +618,8 @@ always_ff @(posedge clk) begin
                     state <= S_IDLE;
                     ready_r <= (storeq_count_wr_next != STOREQ_DEPTH_VALUE);
                 end else if (req_uncacheable_r) begin
-                    if (!mem_valid_r && !mem_busy) begin
+                    // After the queued writes, not past them
+                    if (!mem_valid_r && !mem_busy && storeq_empty && !drain_issue_now) begin
                         mem_valid_r <= 1'b1;
                         mem_write_r <= 1'b0;
                         mem_addr_r <= req_addr_r;
