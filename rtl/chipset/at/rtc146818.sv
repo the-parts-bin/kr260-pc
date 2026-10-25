@@ -110,6 +110,8 @@ module rtc146818 #(
     always_ff @(posedge clk) begin
         rd_d <= rd;
         h_data <= ram[h_addr];          // also in reset (pc-run saves then)
+        if (ld_we)                      // in reset too: pc-run loads it then
+            ram[ld_addr] <= ld_data;
         if (rst) begin
             index <= 0;
             pf <= 0;
@@ -119,8 +121,6 @@ module rtc146818 #(
             uip_cnt <= 0;
             c_read <= 0;
         end else begin
-            if (ld_we)
-                ram[ld_addr] <= ld_data;
             if (wr) begin
                 if (!a0)
                     index <= wdata[5:0];

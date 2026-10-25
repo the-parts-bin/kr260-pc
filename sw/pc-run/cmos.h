@@ -29,19 +29,26 @@ void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t);
 // count sets) and the checksum over 10h-2Dh (2Eh-2Fh)
 void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb);
 
+// Sets the diskette drives (types 10h, equipment byte 14h) to their number
+// (0-2): a drive added gets drive A's type (360K if none), one removed type
+// 0. And the checksum. The IBM AT's POST reports 162 when the drives it
+// finds differ.
+void cmos_set_floppies(std::vector<uint8_t> &cmos, unsigned floppies);
+
 // Whether the settings differ (the clock and status registers 0-0Dh, which
 // change by themselves, are not settings)
 bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b);
 
 class CmosKeeper {
 public:
-	// ext_kb: the extended memory to set at each start (-1: as it is)
-	explicit CmosKeeper(std::string path, int ext_kb = -1)
-		: path_(std::move(path)), ext_kb_(ext_kb) {}
+	// ext_kb, floppies: the extended memory and the diskette drives to set
+	// at each start (-1: as they are)
+	explicit CmosKeeper(std::string path, int ext_kb = -1, int floppies = -1)
+		: path_(std::move(path)), ext_kb_(ext_kb), floppies_(floppies) {}
 
 	// At bring-up (machine in reset): the file's contents if there is one,
 	// else what the machine has (its defaults), with the time of day and
-	// the memory size
+	// the memory size and the diskette drives
 	void start(Regs &regs);
 	// Saves when the settings changed (call every few seconds)
 	void poll(Regs &regs);
@@ -51,6 +58,7 @@ public:
 private:
 	std::string path_;
 	int ext_kb_;
+	int floppies_;
 	std::vector<uint8_t> saved_;
 };
 

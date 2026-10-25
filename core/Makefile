@@ -6,6 +6,7 @@ XSDB   := $(XILINX)/Vivado/bin/xsdb
 
 all: bitstream
 
+# IMPL_STRATEGY=...: see scripts/build.tcl.
 # MACHINE=at: the AT with SPK286 and the VGA (docs/M4.md); MACHINE=386:
 # the same board with z386 (docs/M5.md); otherwise the
 # XT: EXACT=1, the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA or

@@ -11,6 +11,14 @@ if {[llength $refs]} {
     update_module_reference $refs
 }
 reset_run synth_1
+# IMPL_STRATEGY: another implementation strategy, for a build that misses
+# timing narrowly (e.g. Performance_ExplorePostRoutePhysOpt); set first, as
+# it resets the steps' options
+if {[info exists ::env(IMPL_STRATEGY)] && $::env(IMPL_STRATEGY) ne ""} {
+    set_property strategy $::env(IMPL_STRATEGY) [get_runs impl_1]
+} else {
+    set_property strategy {Vivado Implementation Defaults} [get_runs impl_1]
+}
 # Also write a .bin, the format the Linux FPGA manager loads
 set_property STEPS.WRITE_BITSTREAM.ARGS.BIN_FILE true [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs $jobs

@@ -46,15 +46,42 @@ void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t)
 	cmos[0x32] = enc((t.tm_year + 1900) / 100);
 }
 
-void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb)
+namespace {
+
+// The checksum over 10h-2Dh (2Eh high byte, 2Fh low byte)
+void set_checksum(std::vector<uint8_t> &cmos)
 {
-	cmos[0x17] = cmos[0x30] = uint8_t(ext_kb);
-	cmos[0x18] = cmos[0x31] = uint8_t(ext_kb >> 8);
 	unsigned sum = 0;
 	for (unsigned i = 0x10; i < 0x2e; i++)
 		sum += cmos[i];
 	cmos[0x2e] = uint8_t(sum >> 8);
 	cmos[0x2f] = uint8_t(sum);
+}
+
+}  // namespace
+
+void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb)
+{
+	cmos[0x17] = cmos[0x30] = uint8_t(ext_kb);
+	cmos[0x18] = cmos[0x31] = uint8_t(ext_kb >> 8);
+	set_checksum(cmos);
+}
+
+void cmos_set_floppies(std::vector<uint8_t> &cmos, unsigned floppies)
+{
+	unsigned a = cmos[0x10] >> 4, b = cmos[0x10] & 0x0f;
+	if (floppies == 0)
+		a = 0;
+	else if (a == 0)
+		a = 1;                          // 360K
+	if (floppies < 2)
+		b = 0;
+	else if (b == 0)
+		b = a;
+	cmos[0x10] = uint8_t(a << 4 | b);
+	// Equipment: [0] diskette drives, [7:6] their number - 1
+	cmos[0x14] = uint8_t((cmos[0x14] & 0x3e) | (floppies ? 0x01 | (floppies - 1) << 6 : 0));
+	set_checksum(cmos);
 }
 
 bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
@@ -86,6 +113,8 @@ void CmosKeeper::start(Regs &regs)
 	cmos_set_time(cmos, t);
 	if (ext_kb_ >= 0)
 		cmos_set_memory(cmos, unsigned(ext_kb_));
+	if (floppies_ >= 0)
+		cmos_set_floppies(cmos, unsigned(floppies_));
 	cmos_write(regs, cmos);
 	saved_ = cmos;
 }

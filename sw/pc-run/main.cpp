@@ -331,7 +331,7 @@ int main(int argc, char **argv)
 
 	std::unique_ptr<CmosKeeper> cmos;
 	if (!cmos_path.empty())
-		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb);
+		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies);
 	// MACH_CFG0: the XT's switches and monitor, the AT's extended memory
 	// (0: all the bitstream has)
 	auto cfg0 = [&] {
@@ -398,6 +398,7 @@ int main(int argc, char **argv)
 		} else if (ext_kb >= 0) {
 			std::vector<uint8_t> c = cmos_read(shell);
 			cmos_set_memory(c, ext_kb);
+			cmos_set_floppies(c, floppies);
 			cmos_write(shell, c);
 		}
 		shell.write(reg::CTRL, 0);

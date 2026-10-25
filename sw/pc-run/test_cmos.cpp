@@ -87,6 +87,18 @@ int main()
 	assert(m[0x17] == 0x80 && m[0x18] == 0x05 && m[0x30] == 0x80 && m[0x31] == 0x05);
 	assert(m[0x2e] == 0x01 && m[0x2f] == 0x47);     // 40 + 80 + 02 + 80 + 05
 
+	// Diskette drives: B takes A's type, the equipment byte the count
+	cmos_set_floppies(m, 2);
+	assert(m[0x10] == 0x44 && m[0x14] == 0x41);
+	assert(m[0x2e] == 0x01 && m[0x2f] == 0x8c);     // + 04 + 41
+	cmos_set_floppies(m, 1);
+	assert(m[0x10] == 0x40 && m[0x14] == 0x01);
+	m[0x14] |= 0x20;                                // the display bits stay
+	cmos_set_floppies(m, 0);
+	assert(m[0x10] == 0x00 && m[0x14] == 0x20);
+	cmos_set_floppies(m, 1);
+	assert(m[0x10] == 0x10 && m[0x14] == 0x21);
+
 	// The keeper: the machine's defaults when there is no file, saved when
 	// they change, loaded back (with the time) on the next start
 	char path[] = "/tmp/test_cmosXXXXXX";
