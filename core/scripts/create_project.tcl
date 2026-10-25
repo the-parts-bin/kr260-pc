@@ -46,6 +46,7 @@ add_files -norecurse [concat [list \
     $top/rtl/video/testcard/testcard.sv \
     $top/rtl/audio/dp_audio_out.sv \
     $top/rtl/audio/pcm_sampler.sv \
+    $top/rtl/audio/sb_pro.sv \
     $top/rtl/video/cga/crtc6845.sv \
     $top/rtl/video/cga/cga.sv \
     $top/rtl/video/cga/cga_composite.sv \

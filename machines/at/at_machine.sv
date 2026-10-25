@@ -5,7 +5,7 @@
 //
 // The CPU, RAM, the ROMs, and the AT system board's chips: two 8259s in
 // cascade (KF8259; master 20h, slave A0h on its IRQ2), the 8254 timer
-// (KF8253 at 40h; counter 0 IRQ0, 1 the refresh request, 2 the speaker),
+// (KF8253 at 40h, with the 8254's read-back; counter 0 IRQ0, 1 the refresh request, 2 the speaker),
 // port 61h (speaker, the refresh toggle the BIOS times with), the MC146818
 // RTC with CMOS RAM at 70h/71h (its periodic interrupt on IRQ8; 70h bit 7 is
 // the NMI mask), the 8042 keyboard controller at 60h/64h (IRQ1, the A20
@@ -18,9 +18,11 @@
 // DMA 2, IRQ6), the hard disk on the AT's IDE port (1F0h-1F7h and 3F6h,
 // IRQ14, 16-bit data transfers) and, the same disk, through an XT-IDE
 // adapter (300h, for the XTIDE Universal BIOS's XT build), the AdLib (OPL2 at 388h) and COM1
-// (3F8h, IRQ4, a Microsoft serial mouse on it) as on the XT, the disks' sectors
-// through the disk mailbox. Not yet: transfers on the 16-bit DMA
-// channels, the AT's IDE port, sound.
+// (3F8h, IRQ4, a Microsoft serial mouse on it) as on the XT, a Sound Blaster
+// Pro (rtl/audio/sb_pro.sv: 220h, IRQ5, DMA 1; its FM is the same OPL2, also
+// at 220h-223h and 228h-229h, without the Pro's second chip), the disks'
+// sectors through the disk mailbox. Not yet: transfers on the 16-bit DMA
+// channels, DMA to and from DDR.
 //
 // Memory map (24-bit physical addresses, A20 gated by the 8042): 00000-9FFFF
 // RAM (RAM_BYTES), from 100000 extended memory (EXT_KB; in the same
@@ -575,11 +577,15 @@ module at_machine #(
     wire sel_hd3  = port == 16'h03f6;           // 3F6 (3F7 is the floppy's)
     wire sel_fdc  = port[15:3] == 13'h007e && !sel_hd3;     // 3F0-3F7
     wire sel_com1 = port[15:3] == 13'h007f;     // 3F8-3FF
-    wire sel_opl  = port[15:1] == 15'h01c4;     // 388-389
+    wire sel_sb   = port[15:4] == 12'h022;      // 220-22F: the Sound Blaster
+    wire sb_fm    = port[3:2] == 2'b00 || port[3:1] == 3'b100;    // its FM: 2x0-3, 2x8-9
+    wire sel_sbd  = sel_sb && !sb_fm;           // its DSP and mixer
+    wire sel_opl  = port[15:1] == 15'h01c4 || sel_sb && sb_fm;    // 388-389, the SB's
+    wire opl_wr   = sel_opl && !(sel_sb && port[1]);  // (2x2-3: the Pro's right chip)
 
     // 8259s
     logic [7:0] pic1_q, pic2_q, irq1v, irq2v;
-    logic       com1_irq, hd_irq;
+    logic       com1_irq, hd_irq, sb_irq;
     logic [2:0] cas;
     logic       pic2_int, pic2_io, pit_irq, kbd_irq, rtc_irq;
     KF8259 pic1 (
@@ -603,14 +609,14 @@ module at_machine #(
         .interrupt_request(irq2v)
     );
     logic fdc_irq, vga_irq;
-    assign irq1v = {1'b0, fdc_irq, 1'b0, com1_irq, 1'b0, pic2_int, kbd_irq, pit_irq};
+    assign irq1v = {1'b0, fdc_irq, sb_irq, com1_irq, 1'b0, pic2_int, kbd_irq, pit_irq};
     assign irq2v = {1'b0, hd_irq, 4'd0, vga_irq, rtc_irq};
 
     // 8254
     logic [7:0] pit_q;
     logic [2:0] pit_out;
     logic [3:0] p61;                    // port 61h: gate 2, speaker data, parity enables
-    KF8253 pit (
+    KF8253 #(.READ_BACK(1)) pit (           // an 8254
         .clock(clk), .reset(rst),
         .chip_select_n(!(sel_pit && (io_rd || io_wr))), .read_enable_n(!io_rd),
         .write_enable_n(io_we_n), .address(port[1:0]),
@@ -670,16 +676,17 @@ module at_machine #(
     );
 
     // =====================================================================
-    // DMA: the first 8237 (8-bit channels; 2 the floppy). Its memory cycles
+    // DMA: the first 8237 (8-bit channels; 1 the Sound Blaster, 2 the
+    // floppy). Its memory cycles
     // take the bus through the 286's HOLD; a write at the end of its write
     // command, with the address and byte latched during it; a read's byte
     // for the device at the end of its read command.
 
-    logic  [7:0] dma_q, fdc_dma_out;
+    logic  [7:0] dma_q, fdc_dma_out, sb_dma_out;
     logic  [3:0] dma_ack, dma_ack_n;
     logic [15:0] dma_a16;
     logic        dma_mr_n, dma_mw_n, dma_eop_n, dma_mr_n_d, dma_mw_n_d;
-    logic        fdc_drq, fdc_dma_done, fdc_tc_done;
+    logic        fdc_drq, fdc_dma_done, fdc_tc_done, sb_drq;
     assign dma_ack = ~dma_ack_n;
     always_comb begin
         dma_addr = {8'd0, dma_a16};
@@ -694,7 +701,7 @@ module at_machine #(
         dma_mem_we <= dma_hlda && dma_mw_n && !dma_mw_n_d;
         if (!dma_mw_n) begin
             dma_waddr <= dma_addr;
-            dma_wbyte <= dma_ack[2] ? fdc_dma_out : 8'hff;
+            dma_wbyte <= dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
         end
         if (dma_mr_n && !dma_mr_n_d)
             dma_rbyte <= dma_addr[0] ? ram_q[15:8] : ram_q[7:0];
@@ -703,7 +710,7 @@ module at_machine #(
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(dma_ce_pos), .cpu_ce_negedge(dma_ce_neg), .reset(rst),
         .chip_select_n(!(sel_dma && (io_rd || io_wr))), .ready(1'b1), .hold_acknowledge(dma_hlda),
-        .dma_request({1'b0, fdc_drq, 2'b00}), .data_bus_in(wr_byte), .data_bus_out(dma_q),
+        .dma_request({1'b0, fdc_drq, sb_drq, 1'b0}), .data_bus_in(wr_byte), .data_bus_out(dma_q),
         .io_read_n_in(!io_rd), .io_read_n_out(), .io_read_n_io(),
         .io_write_n_in(io_we_n), .io_write_n_out(), .io_write_n_io(),
         .end_of_process_n_in(1'b1), .end_of_process_n_out(dma_eop_n),
@@ -904,6 +911,7 @@ module at_machine #(
         else if (sel_fdc)  io_q = fdc_rq;
         else if (sel_com1) io_q = com1_q;
         else if (sel_opl)  io_q = opl_q;
+        else if (sel_sbd)  io_q = sb_q;
     end
     // Port E9h: to the host
     always_ff @(posedge clk) begin
@@ -932,7 +940,7 @@ module at_machine #(
     );
 
     // =====================================================================
-    // Audio: the speaker as 48 kHz samples
+    // Audio: the speaker and the cards as 48 kHz samples
 
     // AdLib: OPL2 at 3.58 MHz (osc / 4)
     logic [$clog2(4 * OSC_DIV)-1:0] opl_div;
@@ -946,12 +954,30 @@ module at_machine #(
     jtopl2 opl (
         .rst(rst), .clk(clk), .cen(opl_cen),
         .din(wr_byte), .addr(port[0]),
-        .cs_n(!((io_rd || io_wr) && sel_opl)), .wr_n(!(io_wr && !io_wr_d && sel_opl)),
+        .cs_n(!((io_rd || io_wr) && sel_opl)), .wr_n(!(io_wr && !io_wr_d && opl_wr)),
         .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
     );
 
+    // The Sound Blaster Pro: its DMA transfers end a clock after dack falls
+    // (the byte a read took is latched as it ends); the FM through its mixer
+    logic [7:0] sb_q;
+    logic       dack1_d, dack1_dd;
+    logic signed [15:0] sb_l, sb_r;
+    always_ff @(posedge clk) begin
+        dack1_d <= dma_ack[1];
+        dack1_dd <= dack1_d;
+    end
+    sb_pro #(.CLK_HZ(14318180.0 * OSC_DIV)) sb (
+        .clk(clk), .rst(rst), .a(port[3:0]),
+        .rd(io_rd && sel_sbd), .wr(io_wr && !io_wr_d && sel_sbd),
+        .wdata(wr_byte), .rdata(sb_q), .irq(sb_irq),
+        .drq(sb_drq), .dack(dma_ack[1]), .dma_done(dack1_dd && !dack1_d),
+        .dma_rdata(dma_rbyte), .dma_wdata(sb_dma_out),
+        .fm(opl_snd), .out_l(sb_l), .out_r(sb_r)
+    );
+
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (
-        .clk(clk), .rst(rst), .speaker(speaker), .fm(opl_snd >>> 1),
+        .clk(clk), .rst(rst), .speaker(speaker), .snd_l(sb_l), .snd_r(sb_r),
         .valid(aud_valid), .left(aud_l), .right(aud_r)
     );
 endmodule

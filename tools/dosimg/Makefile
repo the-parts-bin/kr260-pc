@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest windisk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -89,6 +89,25 @@ $(OUT)/mousetest.img: mousetest/mousepos.asm e9echo/e9echo.asm mkdosimg.py $(OUT
 		$(OUT)/fd/COMMAND.COM $(OUT)/mousetest/CONFIG.SYS $(OUT)/mousetest/AUTOEXEC.BAT \
 		$(OUT)/mousetest/CTMOUSE.EXE $(OUT)/mousetest/MOUSEPOS.COM $(OUT)/mousetest/E9ECHO.COM
 
+# The Sound Blaster test (sbtest/sbtest.asm), run from AUTOEXEC: on a 360K
+# floppy (pc-test) and on a hard disk (the 386 does not boot floppies yet)
+sbtest: $(OUT)/sbtest.img $(OUT)/sbtest-hd.img
+
+$(OUT)/sbtest/SBTEST.COM: sbtest/sbtest.asm e9echo/e9echo.asm $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/sbtest && mkdir -p $(OUT)/sbtest
+	nasm -f bin -o $@ $<
+	nasm -f bin -o $(OUT)/sbtest/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/sbtest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nSBTEST\r\n' > $(OUT)/sbtest/AUTOEXEC.BAT
+
+$(OUT)/sbtest.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/sbtest/SBTEST.COM
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/sbtest/,CONFIG.SYS AUTOEXEC.BAT SBTEST.COM E9ECHO.COM)
+
+$(OUT)/sbtest-hd.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/sbtest/SBTEST.COM
+	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/sbtest/,CONFIG.SYS AUTOEXEC.BAT SBTEST.COM E9ECHO.COM)
+
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \
 		mousetest/mousepos.asm
@@ -100,6 +119,35 @@ $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(O
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
 		DOS TC TC2 TEST)
+
+# Windows 3.11 and Windows for Workgroups 3.11 to install on MS-DOS 6.22,
+# from the MSDN 16-bit OS CD (user-supplied, like the ROMs; WINCD is where
+# it is mounted): the system and C:\DOS from the MS-DOS 6.22 upgrade
+# floppies, the setup sets in C:\WIN311 and C:\WFW311 (SETUP there)
+WINCD ?= /run/media/$(USER)/16-BIT
+WINDISK_MB ?= 256
+
+windisk: $(OUT)/windisk.img
+
+$(OUT)/windisk.img: mkdosimg.py $(OUT)/mbr.bin e9echo/e9echo.asm $(CACHE)/sources/ctmouse86.exe
+	test -d $(WINCD)/win311/usa || { echo "no Windows CD at WINCD=$(WINCD)"; exit 1; }
+	rm -rf $(OUT)/windisk && mkdir -p $(OUT)/windisk/DOS
+	# (the images leave out the unused sectors at the end: padded to 1.44M)
+	cd $(OUT)/windisk/DOS && for i in 1 2 3; do \
+		cp $(WINCD)/msdos/usa/msdos622/disks/144upg$$i.img ../d.img && chmod u+w ../d.img && \
+		truncate -s 1474560 ../d.img && 7z x -y -bd ../d.img >/dev/null || exit 1; done; rm ../d.img
+	head -c 512 $(WINCD)/msdos/usa/msdos622/disks/144upg1.img > $(OUT)/windisk/boot.bin
+	cd $(OUT)/windisk && mv DOS/IO.SYS DOS/MSDOS.SYS DOS/COMMAND.COM . && rm -f DOS/AUTOEXEC.BAT DOS/CONFIG.SYS
+	cp $(WINCD)/win311/usa/himem.sys $(OUT)/windisk/DOS/HIMEM.SYS
+	cp $(CACHE)/sources/ctmouse86.exe $(OUT)/windisk/DOS/CTMOUSE.EXE
+	nasm -f bin -o $(OUT)/windisk/DOS/E9ECHO.COM e9echo/e9echo.asm
+	cp -r $(WINCD)/win311/usa $(OUT)/windisk/WIN311
+	cp -r $(WINCD)/wfw311/usa $(OUT)/windisk/WFW311
+	chmod -R u+w $(OUT)/windisk
+	printf 'DEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/windisk/CONFIG.SYS
+	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nECHO Windows 3.11: C:\\WIN311\\SETUP, for Workgroups: C:\\WFW311\\SETUP\r\n' > $(OUT)/windisk/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --size $(WINDISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/windisk/boot.bin \
+		$(addprefix $(OUT)/windisk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN311 WFW311)
 
 mph: $(OUT)/8088mph.img
 

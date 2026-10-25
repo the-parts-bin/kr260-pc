@@ -6,6 +6,7 @@
 # (serial mouse movement) and print port E9h lines ("e9: ...").
 #
 #   make serial      the COM port (rtl/serial/uart8250.sv) and the serial mouse
+#   make sb          the Sound Blaster Pro (rtl/audio/sb_pro.sv)
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
@@ -113,7 +114,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: serial at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: serial sb at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -161,6 +162,16 @@ obj/serial/Vtb_serial: $(SERIAL_RTL) serial/tb_serial.sv serial/tb_serial.cpp
 
 serial: obj/serial/Vtb_serial
 	obj/serial/Vtb_serial
+
+# The Sound Blaster Pro (rtl/audio/sb_pro.sv)
+SB_RTL := $(ROOT)/rtl/audio/sb_pro.sv
+obj/sb/Vtb_sb: $(SB_RTL) sb/tb_sb.sv sb/tb_sb.cpp
+	mkdir -p obj/sb
+	$(VERILATOR) $(VFLAGS) --top-module tb_sb -Mdir obj/sb $(SB_RTL) \
+		sb/tb_sb.sv sb/tb_sb.cpp -o Vtb_sb
+
+sb: obj/sb/Vtb_sb
+	obj/sb/Vtb_sb
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
@@ -457,7 +468,7 @@ SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
 	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv)) \
 	$(wildcard $(SPK286)/rtl/timing/*.sv) $(wildcard $(SPK286)/rtl/timed/*.sv)
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
-	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/common/word_ram.sv \
+	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_pro.sv $(ROOT)/rtl/common/word_ram.sv \
 	$(ROOT)/rtl/mem/ddr_port.sv $(ROOT)/sim/at/axi_mem.sv \
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \

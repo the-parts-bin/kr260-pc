@@ -616,7 +616,7 @@ module xt_machine #(
     );
 
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (
-        .clk(clk), .rst(rst), .speaker(speaker), .fm(opl_snd >>> 1),
+        .clk(clk), .rst(rst), .speaker(speaker), .snd_l(opl_snd >>> 1), .snd_r(opl_snd >>> 1),
         .valid(aud_valid), .left(aud_l), .right(aud_r)
     );
 
