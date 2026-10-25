@@ -1,7 +1,10 @@
 // From z386 (https://github.com/nand2mario/z386, commit b8cd03f), Copyright
 // 2026 nand2mario, Apache License 2.0 (LICENSE). Modified for this project:
 // reset clears CR0 (upstream left it as it was, so a reset from protected
-// mode, as the AT BIOSes do through the 8042, came back in protected mode).
+// mode, as the AT BIOSes do through the 8042, came back in protected mode);
+// a shutdown output (faults that nest in fault delivery: the triple fault
+// some BIOSes use to return to real mode); an A20 mask input (the 486's
+// A20M#), applied to physical addresses ahead of the caches.
 //
 //
 // z386 - An 80386 core driven by the original 386 microcode
@@ -49,6 +52,11 @@ module z386
     input      [31:0]  snoop_addr,
     input              snoop_valid,
 
+    // A20 gate off: physical address bit 20 forced to 0 ahead of the caches
+    // (on the bus alone, the caches would hold the lines above 1 MB that the
+    // wrap must not see)
+    input              a20m,
+
     // Debug/test control
     input              single_step, // Halt after each instruction (for single-step tests)
 
@@ -56,7 +64,10 @@ module z386
     output     [31:0]  dbg_EIP,
     output     [31:0]  dbg_CS_base,
     output             dbg_pe,
-    output             dbg_vm
+    output             dbg_vm,
+
+    // Shutdown (a triple fault): held until reset
+    output reg         shutdown
 );
 
 reg dbg_first_done;                 // Debug: first instruction finished execution
@@ -294,7 +305,9 @@ wire        prot_validation_ok;     // M flag: Descriptor validated
 wire        prot_result_valid;      // Pipelined result is valid (2 cycles after test)
 
 wire        dcache_req_valid;
-wire [31:0] dcache_req_phys_addr;
+wire [31:0] dcache_req_phys_addr_raw;
+wire [31:0] dcache_req_phys_addr = {dcache_req_phys_addr_raw[31:21],
+                                    dcache_req_phys_addr_raw[20] & !a20m, dcache_req_phys_addr_raw[19:0]};
 wire        dcache_req_write;
 wire [3:0]  dcache_req_be;
 wire [31:0] dcache_req_wdata;
@@ -304,7 +317,9 @@ wire        dcache_req_accepted;
 wire        dcache_req_complete;
 wire [31:0] dcache_rdata;
 wire        icache_req_valid;
-wire [31:0] icache_req_phys_addr;
+wire [31:0] icache_req_phys_addr_raw;
+wire [31:0] icache_req_phys_addr = {icache_req_phys_addr_raw[31:21],
+                                    icache_req_phys_addr_raw[20] & !a20m, icache_req_phys_addr_raw[19:0]};
 wire        icache_req_accepted;
 wire        icache_req_complete;
 wire [127:0] icache_rdata;
@@ -891,7 +906,7 @@ paging_unit paging_inst (
 
     // Demand-side physical request interface
     .dcache_req_valid   (dcache_req_valid),
-    .dcache_req_phys_addr(dcache_req_phys_addr),
+    .dcache_req_phys_addr(dcache_req_phys_addr_raw),
     .dcache_req_write   (dcache_req_write),
     .dcache_req_be      (dcache_req_be),
     .dcache_req_wdata   (dcache_req_wdata),
@@ -903,7 +918,7 @@ paging_unit paging_inst (
 
     // Instruction-prefetch physical request interface
     .icache_req_valid   (icache_req_valid),
-    .icache_req_phys_addr(icache_req_phys_addr),
+    .icache_req_phys_addr(icache_req_phys_addr_raw),
     .icache_req_accepted(icache_req_accepted),
     .icache_req_complete(icache_req_complete),
     .icache_rdata       (icache_rdata),
@@ -934,6 +949,31 @@ always @(posedge clk) begin
         $display("%0t: PM FAULT CS:EIP=%0x:%0x SIGMA=%08x TMPF=%08x EFL=%08x", $time, CS, EIP, SIGMA, TMPF, EFLAGS);
 end
 // synthesis translate_on
+
+// Shutdown: entries to the common fault delivery routine (890h) with no
+// instruction completed in between. The 386 delivers a double fault at the
+// second and shuts down at the third; this core has no #DF, so it shuts down
+// one entry later (an INT n that faults can be the first). The Phoenix BIOS's
+// INT 15h block move returns to real mode this way: an empty IDT and INT 0.
+reg  [2:0] fault_nest;
+reg [11:0] uc_addr_d;
+always_ff @(posedge clk) begin
+    uc_addr_d <= uc_addr;
+    if (!reset_n) begin
+        fault_nest <= 3'd0;
+        shutdown <= 1'b0;
+    end else if (i_rni_delay && !stall && !page_fault) begin
+        fault_nest <= 3'd0;
+    end else if (uc_addr == 12'h890 && uc_addr_d != 12'h890) begin
+        if (fault_nest == 3'd4) begin
+            shutdown <= 1'b1;
+            // synthesis translate_off
+            $display("%0t: SHUTDOWN CS:EIP=%0x:%0x", $time, CS, EIP);
+            // synthesis translate_on
+        end else
+            fault_nest <= fault_nest + 3'd1;
+    end
+end
 
 // CR3 register update
 always_ff @(posedge clk) begin

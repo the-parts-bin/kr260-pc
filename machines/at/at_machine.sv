@@ -232,12 +232,13 @@ module at_machine #(
     logic [23:0] dma_waddr;
     logic        dma_mem_we;
     logic  [4:0] cpu_rst_cnt;
+    logic        cpu_shutdown;      // a triple fault: resets the CPU, as the AT's logic did
     wire         cpu_rst = rst || cpu_rst_cnt != 0;
 
     always_ff @(posedge clk)
         if (rst)
             cpu_rst_cnt <= 0;
-        else if (kbc_reset)
+        else if (kbc_reset || cpu_shutdown)
             cpu_rst_cnt <= '1;
         else if (cpu_rst_cnt != 0)
             cpu_rst_cnt <= cpu_rst_cnt - 1'b1;
@@ -255,7 +256,7 @@ module at_machine #(
             .valid(z_valid), .ready(z_ready), .write(z_write), .io(z_io), .resp_valid(z_resp),
             .intr(intr), .nmi(1'b0), .inta(z_inta),
             .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
-            .single_step(1'b0),
+            .a20m(!a20), .single_step(1'b0), .shutdown(cpu_shutdown),
             .dbg_CS(), .dbg_EIP(), .dbg_CS_base(), .dbg_pe(), .dbg_vm()
         );
         z386_atbus bridge (
@@ -277,7 +278,7 @@ module at_machine #(
             .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
             .execute_enable(1'b1), .timing_policy_request(2'd0),
             .intr(intr), .nmi(1'b0), .hold_request(dma_hrq),
-            .halted(halted), .shutdown(), .event_completed(),
+            .halted(halted), .shutdown(cpu_shutdown), .event_completed(),
             .debug_event_vector(), .debug_event_kind(), .debug_event_error_valid(),
             .debug_event_error_code(), .debug_fault_vector(), .debug_fault_error_code(),
             .debug_instruction_ip(), .debug_nmi_pending(), .debug_nmi_blocked(), .debug_sti_shadow(),
