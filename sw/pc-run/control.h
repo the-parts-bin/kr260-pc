@@ -16,6 +16,13 @@ std::vector<std::string> split_words(const std::string &line);
 // Quotes a word for split_words if it needs it
 std::string quote_word(const std::string &w);
 
+// The client side, for scripts (pc-run --send): connects to the socket at
+// path, sends one command line and returns the answer ("ok" or "error
+// MESSAGE"; the state lines sent on connecting are skipped). False and err
+// set if the socket cannot be reached or closes first.
+bool control_send(const std::string &path, const std::string &command, std::string &answer,
+		  std::string &err);
+
 class ControlServer {
 public:
 	~ControlServer();

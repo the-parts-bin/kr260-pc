@@ -22,6 +22,11 @@ module tb_xt #(
     input  wire         kbd_valid,
     input  wire   [7:0] kbd_data,
     output wire         kbd_ready,
+    input  wire         mouse_valid,
+    input  wire   [7:0] mouse_data,
+    output wire         mouse_ready,
+    output wire         e9_valid,
+    output wire   [7:0] e9_data,
     input  wire  [27:0] hd_sectors,
     input  wire  [31:0] fd_media0,
     input  wire  [31:0] fd_media1,
@@ -67,8 +72,16 @@ module tb_xt #(
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
 
+    // Reset through a register: logic that hangs combinationally off a
+    // top-level input is evaluated again on every eval() (Verilator's input
+    // region), much of the CPU through its reset. The machine leaves reset
+    // one clock later.
+    logic rst_q = 1;
+    always_ff @(posedge clk)
+        rst_q <= rst;
+
     xt_machine #(.EXACT_CPU(EXACT_CPU), .UCODE_DIR(UCODE_DIR), .RAM_BYTES(RAM_BYTES), .HAS_MDA(HAS_MDA),
-                 .HAS_EGA(HAS_EGA), .HAS_VGA(HAS_VGA)) m (.*);
+                 .HAS_EGA(HAS_EGA), .HAS_VGA(HAS_VGA)) m (.*, .rst(rst_q));
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

@@ -7,7 +7,8 @@
 //          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
-//          [--control SOCKET] [--cmos FILE]
+//          [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]
+//   pc-run [--control SOCKET] --send COMMAND
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
 // --floppies sets the number of drives the machine has (default: as many as
@@ -18,7 +19,14 @@
 // the composite output, whose saturation (default 100) and hue (default 0)
 // can be turned like a TV's. --cmos FILE keeps an AT's CMOS RAM in FILE as
 // its battery would (cmos.h): loaded at start, with the time from Linux,
-// saved when its settings change and on exit.
+// saved when its settings change and on exit. --memory KB sets an AT's
+// installed RAM (640K base memory, the first 384K above it lost to the
+// adapter space as on IBM's, the rest extended memory) up to what its
+// bitstream has, and the CMOS RAM to match. --debug FILE appends what the
+// machine writes to port E9h (test programs' output) to FILE.
+//
+// --send sends one control command to a running pc-run and prints its
+// answer (exit status 1 on "error" or no connection), for scripts.
 //
 // Control socket (default /run/pc-run.sock), one command per line:
 //   state                      send all state lines again
@@ -128,7 +136,8 @@ void usage()
 		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
-		"              [--control SOCKET] [--cmos FILE]\n");
+		"              [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]\n"
+		"       pc-run [--control SOCKET] --send COMMAND\n");
 }
 
 bool read_file(const std::string &path, std::vector<uint8_t> &data)
@@ -227,9 +236,10 @@ int main(int argc, char **argv)
 	const char *images[DiskService::DEVICES] = {};
 	bool read_only = false, grab = false, use_mouse = true;
 	std::vector<std::pair<std::string, uint32_t>> roms;
-	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path;
+	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path, debug_path, send;
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
+	int ext_kb = -1;        // AT: extended memory (-1: the bitstream's)
 	bool composite = false;
 	int saturation = 100, hue = 0;
 	Scancodes kbd = Scancodes::XT83;
@@ -286,17 +296,47 @@ int main(int argc, char **argv)
 			control_path = argv[++i];
 		} else if (a == "--cmos" && has_arg) {
 			cmos_path = argv[++i];
+		} else if (a == "--debug" && has_arg) {
+			debug_path = argv[++i];
+		} else if (a == "--send" && has_arg) {
+			send = argv[++i];
+		} else if (a == "--memory" && has_arg) {
+			int kb = atoi(argv[++i]);
+			if (kb < 1024 || kb > 16384) {
+				usage();
+				return 2;
+			}
+			ext_kb = kb - 1024;
 		} else {
 			usage();
 			return 2;
 		}
 	}
+	if (!send.empty()) {
+		std::string answer, err;
+		if (!control_send(control_path, send, answer, err)) {
+			fprintf(stderr, "pc-run: %s\n", err.c_str());
+			return 1;
+		}
+		printf("%s\n", answer.c_str());
+		return answer == "ok" ? 0 : 1;
+	}
 	if (floppies < 0)
 		floppies = images[1] ? 2 : 1;
+	FILE *debug = nullptr;
+	if (!debug_path.empty() && !(debug = fopen(debug_path.c_str(), "a"))) {
+		perror(debug_path.c_str());
+		return 1;
+	}
 
 	std::unique_ptr<CmosKeeper> cmos;
 	if (!cmos_path.empty())
-		cmos = std::make_unique<CmosKeeper>(cmos_path);
+		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb);
+	// MACH_CFG0: the XT's switches and monitor, the AT's extended memory
+	// (0: all the bitstream has)
+	auto cfg0 = [&] {
+		return sw1 | (composite ? 0x100 : 0) | uint32_t(ext_kb > 0 ? ext_kb : 0) << 16;
+	};
 
 	UioShell shell;
 	std::string err;
@@ -348,13 +388,18 @@ int main(int argc, char **argv)
 		// XT switches: diskette drives present, number of drives - 1
 		if (floppies)
 			sw1 |= 0x01 | (floppies - 1) << 6;
-		shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
+		shell.write(reg::MACH_CFG0, cfg0());
 		set_picture(shell, saturation, hue);
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
-		if (cmos)
+		if (cmos) {
 			cmos->start(shell);
+		} else if (ext_kb >= 0) {
+			std::vector<uint8_t> c = cmos_read(shell);
+			cmos_set_memory(c, ext_kb);
+			cmos_write(shell, c);
+		}
 		shell.write(reg::CTRL, 0);
 		shell.write(reg::FB_LO, uint32_t(shell.buffer_phys()));
 		shell.write(reg::FB_HI, uint32_t(shell.buffer_phys() >> 32));
@@ -449,7 +494,7 @@ int main(int argc, char **argv)
 			if (roms.empty())
 				return "error no machine";
 			composite = w[1] == "composite";
-			shell.write(reg::MACH_CFG0, sw1 | (composite ? 0x100 : 0));
+			shell.write(reg::MACH_CFG0, cfg0());
 			printf("monitor %s\n", w[1].c_str());
 			control.broadcast("monitor " + w[1]);
 		} else if (w[0] == "picture" && w.size() == 3) {
@@ -582,8 +627,16 @@ int main(int argc, char **argv)
 		// From the machine: keyboard commands (not acted on yet)
 		for (uint32_t v; (v = shell.read(reg::OUT0)) & 0x100;)
 			printf("keyboard: %02x\n", v & 0xff);
-		while (shell.read(reg::OUT1) & 0x100) {
+		// Port E9h
+		bool debugged = false;
+		for (uint32_t v; (v = shell.read(reg::OUT1)) & 0x100;) {
+			if (debug) {
+				fputc(int(v & 0xff), debug);
+				debugged = true;
+			}
 		}
+		if (debugged)
+			fflush(debug);
 	}
 
 	if (!roms.empty()) {

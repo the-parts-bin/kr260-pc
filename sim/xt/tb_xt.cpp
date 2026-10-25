@@ -1,9 +1,19 @@
 // Verilator harness for the XT machine (machines/xt/xt_machine.sv).
 //
 //   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
-//                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N]
+//                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N[@MS]]
 //                 [--iotrace N] [--warm] [--hd IMG] [--fd0 IMG] [--fd1 IMG]
-//                 [--sw1 HEX] [--wav FILE] [--composite]
+//                 [--sw1 HEX] [--wav FILE] [--composite] [--mouse MS]
+//
+// --save MS FILE writes a snapshot of the machine to FILE at the first moment
+// after MS milliseconds with the disk mailbox idle, and runs on; --restore
+// FILE starts from one instead of from reset (no ROM loading; give the same
+// disk images, which the snapshot does not contain). Builds with --savable
+// only, not the lockstep.
+//
+// --mouse moves the serial mouse on COM1 from MS milliseconds on: a
+// Microsoft packet every 40 ms, 4 right and 2 down, the left button held
+// every other second.
 //
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
 // the memory test. --hd serves IMG (raw) as the XT-IDE disk and --fd0/--fd1
@@ -11,7 +21,8 @@
 // the board.
 //
 // Loads the ROMs and the font through the machine's load port, runs N
-// milliseconds of machine time, logs POST codes (port 80h) and writes every
+// milliseconds of machine time, logs POST codes (port 80h) and the lines
+// test programs write to port E9h ("e9: TEXT"), and writes every
 // Nth video frame (as the raster arrives: from vsync, lines from hsync) as a
 // PPM image.
 //
@@ -45,6 +56,9 @@ using Vtb_xt = Vtb_at;
 #include "Vtb_xt.h"
 #endif
 #include "verilated.h"
+#ifdef VM_SAVABLE_SNAPSHOTS
+#include "verilated_save.h"
+#endif
 
 #ifdef XTCE_LOCKSTEP
 #include <sys/wait.h>
@@ -143,7 +157,11 @@ int main(int argc, char **argv)
 	int every = 50;
 	std::string keys;
 	double keys_at = 0;
+	double mouse_at = -1;
+	double save_at = -1;
+	std::string save_file, restore_file;
 	long trace = 0, iotrace = 0;
+	double trace_at = 0;        // --trace N@MS: from MS on
 	bool warm = false;
 	std::string hd, wav, fd[2];
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
@@ -174,6 +192,13 @@ int main(int argc, char **argv)
 			size_t at = s.rfind('@');
 			keys = s.substr(0, at);
 			keys_at = at == std::string::npos ? 0 : atof(s.c_str() + at + 1);
+		} else if (a == "--save" && i + 2 < argc) {
+			save_at = atof(argv[++i]);
+			save_file = argv[++i];
+		} else if (a == "--restore" && more) {
+			restore_file = argv[++i];
+		} else if (a == "--mouse" && more) {
+			mouse_at = atof(argv[++i]);
 		} else if (a == "--wav" && more) {
 			wav = argv[++i];
 		} else if (a == "--sw1" && more) {
@@ -189,7 +214,10 @@ int main(int argc, char **argv)
 		} else if (a == "--iotrace" && more) {
 			iotrace = atol(argv[++i]);
 		} else if (a == "--trace" && more) {
-			trace = atol(argv[++i]);
+			std::string v = argv[++i];
+			size_t at = v.find('@');
+			trace = atol(v.c_str());
+			trace_at = at == std::string::npos ? 0 : atof(v.c_str() + at + 1);
 		} else if (a == "--checkpoint" && more) {
 			ckpt_ms = atof(argv[++i]);
 		} else if (a == "--replay-history" && more) {
@@ -251,6 +279,34 @@ int main(int argc, char **argv)
 	bool mb_err = false;
 	t.sw1 = sw1;
 	t.composite = composite;
+	// The harness's own state, kept in snapshots with the model's
+	std::deque<uint8_t> kbd;
+	std::vector<uint8_t> frame(FW * FH * 3);
+	uint32_t fx = 0, fy = 0, nframes = 0, mouse_n = 0;
+	bool hs_d = false, vs_d = false;
+	uint8_t post = 0;
+#ifdef VM_SAVABLE_SNAPSHOTS
+	auto save = [&](VerilatedSave &os) {
+		os << m.cycles << fx << fy << nframes << mouse_n << hs_d << vs_d << post;
+		os << t;
+	};
+	auto restore = [&](VerilatedRestore &is) {
+		is >> m.cycles >> fx >> fy >> nframes >> mouse_n >> hs_d >> vs_d >> post;
+		is >> t;
+	};
+#endif
+	if (!restore_file.empty()) {
+#ifdef VM_SAVABLE_SNAPSHOTS
+		VerilatedRestore is;
+		is.open(restore_file.c_str());
+		restore(is);
+		is.close();
+		printf("restored %s at %.3f ms\n", restore_file.c_str(), m.cycles / CLK_HZ * 1000);
+#else
+		fprintf(stderr, "this build has no snapshots (--savable)\n");
+		return 1;
+#endif
+	} else {
 	t.rst = 1;
 	for (int i = 0; i < 16; i++)
 		m.tick();
@@ -299,13 +355,9 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 16; i++)
 		m.tick();
 	t.rst = 0;
+	}
 
-	std::deque<uint8_t> kbd;
 	bool keys_queued = keys.empty();
-	std::vector<uint8_t> frame(FW * FH * 3);
-	int fx = 0, fy = 0, nframes = 0;
-	bool hs_d = false, vs_d = false;
-	uint8_t post = 0;
 	const uint64_t end = uint64_t(ms / 1000.0 * CLK_HZ);
 
 #ifdef XTCE_LOCKSTEP
@@ -485,6 +537,17 @@ int main(int argc, char **argv)
 			audio.push_back(int16_t(t.aud_r));
 		}
 
+#ifdef VM_SAVABLE_SNAPSHOTS
+		if (save_at >= 0 && mb == MB_IDLE && !t.blk_pending && m.cycles / CLK_HZ * 1000 >= save_at) {
+			VerilatedSave os;
+			os.open(save_file.c_str());
+			save(os);
+			os.close();
+			printf("saved %s at %.3f ms\n", save_file.c_str(), m.cycles / CLK_HZ * 1000);
+			save_at = -1;
+		}
+#endif
+
 		// Disk mailbox, host side: one buffer word per cycle
 		t.blk_we = 0;
 		t.blk_ack = 0;
@@ -546,11 +609,12 @@ int main(int argc, char **argv)
 		}
 
 		bool io = t.dbg_type == 1 || t.dbg_type == 2 || t.dbg_type == 0;
-		if (t.dbg_cyc && (trace > 0 || (iotrace > 0 && io))) {
+		const bool tracing = trace > 0 && (trace_at == 0 || m.cycles / CLK_HZ * 1000 >= trace_at);
+		if (t.dbg_cyc && (tracing || (iotrace > 0 && io))) {
 			static const char *types[] = { "INTA", "IOR ", "IOW ", "HALT", "CODE", "MEMR", "MEMW", "PASV" };
 			printf("%10.3f us  %s %05x %02x\n", m.cycles / CLK_HZ * 1e6, types[t.dbg_type],
 			       t.dbg_addr, t.dbg_data);
-			if (trace > 0)
+			if (tracing)
 				trace--;
 			else
 				iotrace--;
@@ -565,6 +629,17 @@ int main(int argc, char **argv)
 		}
 		dma_d = t.dbg_dma;
 
+		// Port E9h: lines of text from test programs
+		static std::string e9;
+		if (t.e9_valid) {
+			if (t.e9_data == '\n') {
+				printf("%8.3f ms  e9: %s\n", m.cycles / CLK_HZ * 1000, e9.c_str());
+				e9.clear();
+			} else if (t.e9_data != '\r') {
+				e9 += char(t.e9_data);
+			}
+		}
+
 		if (t.post_code != post) {
 			post = t.post_code;
 			printf("%8.3f ms  POST %02x\n", m.cycles / CLK_HZ * 1000, post);
@@ -576,6 +651,22 @@ int main(int argc, char **argv)
 					kbd.push_back(b);
 			keys_queued = true;
 		}
+		// The mouse: a packet every 40 ms
+		static std::deque<uint8_t> mouse;
+		double now_ms = m.cycles / CLK_HZ * 1000;
+		if (mouse_at >= 0 && now_ms >= mouse_at + 40.0 * mouse_n) {
+			bool left = mouse_n / 25 % 2;
+			const int dx = 4, dy = 2;
+			mouse.push_back(uint8_t(0x40 | left << 5 | (dy >> 6 & 3) << 2 | (dx >> 6 & 3)));
+			mouse.push_back(dx & 0x3f);
+			mouse.push_back(dy & 0x3f);
+			mouse_n++;
+		}
+		t.mouse_valid = !mouse.empty();
+		t.mouse_data = mouse.empty() ? 0 : mouse.front();
+		if (t.mouse_ready && !mouse.empty())
+			mouse.pop_front();
+
 		t.kbd_valid = !kbd.empty();
 		t.kbd_data = kbd.empty() ? 0 : kbd.front();
 		if (t.kbd_ready && !kbd.empty())
@@ -608,7 +699,7 @@ int main(int argc, char **argv)
 			vs_d = vs;
 		}
 	}
-	printf("%.0f ms, %d frames, POST %02x\n", m.cycles / CLK_HZ * 1000, nframes, post);
+	printf("%.0f ms, %u frames, POST %02x\n", m.cycles / CLK_HZ * 1000, nframes, post);
 #ifdef XTCE_LOCKSTEP
 	if (replay) {
 		// A forked copy: the exit handlers would wait for threads it lacks

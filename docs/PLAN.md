@@ -214,6 +214,18 @@ later optimisation, not a starting point.
 - **System tests**: test386.asm (POST-code based CPU test), the BIOS POST,
   CheckIt/Landmark/TOPBENCH timings against known real-machine values, and a
   library of demo/game "golden screenshots" captured at specific frame numbers.
+- **Speed**: a machine simulates at 1/50 to 1/100 of real time. The
+  testbenches register their reset input (logic hanging combinationally off
+  a top-level input is evaluated again on every `eval()`: half the AT's
+  time); more threads, clang, PGO and newer Verilator gave nothing. The
+  testbenches save and restore snapshots (`--save MS FILE`, `--restore
+  FILE`, Verilator `--savable`), so a test starts after the BIOS POST, and
+  `--trace N@MS` traces bus cycles from a point in time.
+- **On the board**: test programs write lines to port E9h; the simulation
+  prints them (`e9: ...`), pc-run logs them (`--debug`, `/run/pc-debug.log`)
+  and `pc-test IMG [PATTERN]` boots a floppy and waits for a line, so tests
+  that only need DOS-level results run in real time. `E9ECHO TEXT` writes
+  from batch files.
 
 ---
 

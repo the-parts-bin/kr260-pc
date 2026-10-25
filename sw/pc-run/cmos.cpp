@@ -46,6 +46,17 @@ void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t)
 	cmos[0x32] = enc((t.tm_year + 1900) / 100);
 }
 
+void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb)
+{
+	cmos[0x17] = cmos[0x30] = uint8_t(ext_kb);
+	cmos[0x18] = cmos[0x31] = uint8_t(ext_kb >> 8);
+	unsigned sum = 0;
+	for (unsigned i = 0x10; i < 0x2e; i++)
+		sum += cmos[i];
+	cmos[0x2e] = uint8_t(sum >> 8);
+	cmos[0x2f] = uint8_t(sum);
+}
+
 bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
 {
 	if (a.size() != b.size())
@@ -73,6 +84,8 @@ void CmosKeeper::start(Regs &regs)
 	std::tm t;
 	localtime_r(&now, &t);
 	cmos_set_time(cmos, t);
+	if (ext_kb_ >= 0)
+		cmos_set_memory(cmos, unsigned(ext_kb_));
 	cmos_write(regs, cmos);
 	saved_ = cmos;
 }

@@ -9,7 +9,8 @@ module tb_at #(
     parameter real CPU_MHZ = 8.0,
     parameter int RAM_BYTES = 655360,
     parameter int EXT_KB = 1024,
-    parameter int DDR_KB = 14208        // to FE0000 (BIOSes leave the top 128K to the ROM), in a model of the DDR (axi_mem)
+    parameter int DDR_KB = 14208,       // to FE0000 (BIOSes leave the top 128K to the ROM), in a model of the DDR (axi_mem)
+    parameter int EXT_LIMIT_KB = 0      // extended memory the machine has (0: EXT_KB + DDR_KB)
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -22,6 +23,11 @@ module tb_at #(
     input  wire         kbd_valid,
     input  wire   [7:0] kbd_data,
     output wire         kbd_ready,
+    input  wire         mouse_valid,
+    input  wire   [7:0] mouse_data,
+    output wire         mouse_ready,
+    output wire         e9_valid,
+    output wire   [7:0] e9_data,
     input  wire  [27:0] hd_sectors,
     input  wire  [31:0] fd_media0,
     input  wire  [31:0] fd_media1,
@@ -74,12 +80,21 @@ module tb_at #(
     wire [15:0] ddr_wbe;
     wire [127:0] ddr_wdata, ddr_rdata;
 
+    // Reset through a register: logic that hangs combinationally off a
+    // top-level input is evaluated again on every eval() (Verilator's input
+    // region), most of the CPU through its reset: half the run time. The
+    // machine leaves reset one clock later.
+    logic rst_q = 1;
+    always_ff @(posedge clk)
+        rst_q <= rst;
+
     at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
                  .DDR_KB(DDR_KB)) m (
-        .clk(clk), .rst(rst),
+        .clk(clk), .rst(rst_q),
         .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .peek_addr(16'd0), .peek_data(),
-        .sw1(sw1), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
+        .sw1(sw1), .ext_kb(16'(EXT_LIMIT_KB)), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
+        .mouse_valid(mouse_valid), .mouse_data(mouse_data), .mouse_ready(mouse_ready), .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(vid_ce), .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
         .hd_sectors(hd_sectors), .fd_media0(fd_media0), .fd_media1(fd_media1),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),

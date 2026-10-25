@@ -78,6 +78,15 @@ int main()
 	b[0x10] = 0x40;
 	assert(cmos_settings_differ(a, b));
 
+	// Memory: the size and the checksum over 10h-2Dh
+	std::vector<uint8_t> m(CMOS_BYTES, 0);
+	m[0x10] = 0x40;
+	m[0x15] = 0x80;
+	m[0x16] = 0x02;
+	cmos_set_memory(m, 1408);
+	assert(m[0x17] == 0x80 && m[0x18] == 0x05 && m[0x30] == 0x80 && m[0x31] == 0x05);
+	assert(m[0x2e] == 0x01 && m[0x2f] == 0x47);     // 40 + 80 + 02 + 80 + 05
+
 	// The keeper: the machine's defaults when there is no file, saved when
 	// they change, loaded back (with the time) on the next start
 	char path[] = "/tmp/test_cmosXXXXXX";
@@ -102,9 +111,10 @@ int main()
 	{
 		FakeShell shell;
 		shell.ram[0x10] = 0x10;         // defaults again (a new bitstream)
-		CmosKeeper k(path);
+		CmosKeeper k(path, 1024);
 		k.start(shell);
 		assert(shell.ram[0x10] == 0x40);
+		assert(shell.ram[0x17] == 0x00 && shell.ram[0x18] == 0x04);
 	}
 	unlink(path);
 	printf("test_cmos: ok\n");

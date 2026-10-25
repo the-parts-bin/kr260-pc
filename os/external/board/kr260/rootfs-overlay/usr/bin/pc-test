@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs a test on the emulated PC: inserts a floppy image, resets the machine
+# and waits for a line its test program writes to port E9h (pc-run --debug,
+# /run/pc-debug.log), then prints that output.
+#
+#   pc-test [-t SECONDS] IMG [PATTERN]
+#
+# PATTERN (grep -E, default "^END") marks the end. Exit status 0 when it
+# came, 1 on timeout (default 120 s). The image stays inserted.
+set -eu
+
+timeout=120
+if [ "${1:-}" = "-t" ]; then
+	timeout=$2
+	shift 2
+fi
+[ $# -ge 1 ] || { echo "usage: pc-test [-t SECONDS] IMG [PATTERN]" >&2; exit 2; }
+img=$1 pattern=${2:-^END}
+log=/run/pc-debug.log
+
+pc-run --send "insert fd0 \"$img\"" >/dev/null
+: > "$log"
+pc-run --send reset >/dev/null
+i=0
+while [ $i -lt "$timeout" ]; do
+	if grep -qE "$pattern" "$log" 2>/dev/null; then
+		tr -d '\r' < "$log"
+		exit 0
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+tr -d '\r' < "$log"
+echo "pc-test: no \"$pattern\" after $timeout s" >&2
+exit 1

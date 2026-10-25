@@ -25,16 +25,23 @@ void cmos_write(Regs &regs, const std::vector<uint8_t> &cmos);
 // register B selects (BCD or binary, 24 or 12 hours)
 void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t);
 
+// Sets the extended memory size (17h-18h, and 30h-31h, which the BIOS's
+// count sets) and the checksum over 10h-2Dh (2Eh-2Fh)
+void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb);
+
 // Whether the settings differ (the clock and status registers 0-0Dh, which
 // change by themselves, are not settings)
 bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b);
 
 class CmosKeeper {
 public:
-	explicit CmosKeeper(std::string path) : path_(std::move(path)) {}
+	// ext_kb: the extended memory to set at each start (-1: as it is)
+	explicit CmosKeeper(std::string path, int ext_kb = -1)
+		: path_(std::move(path)), ext_kb_(ext_kb) {}
 
 	// At bring-up (machine in reset): the file's contents if there is one,
-	// else what the machine has (its defaults), with the time of day
+	// else what the machine has (its defaults), with the time of day and
+	// the memory size
 	void start(Regs &regs);
 	// Saves when the settings changed (call every few seconds)
 	void poll(Regs &regs);
@@ -43,6 +50,7 @@ public:
 
 private:
 	std::string path_;
+	int ext_kb_;
 	std::vector<uint8_t> saved_;
 };
 

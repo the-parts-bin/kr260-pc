@@ -42,6 +42,51 @@ std::string quote_word(const std::string &w)
 	return '"' + w + '"';
 }
 
+bool control_send(const std::string &path, const std::string &command, std::string &answer,
+		  std::string &err)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		err = strerror(errno);
+		return false;
+	}
+	sockaddr_un a = {};
+	a.sun_family = AF_UNIX;
+	strncpy(a.sun_path, path.c_str(), sizeof(a.sun_path) - 1);
+	if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) < 0) {
+		err = path + ": " + strerror(errno);
+		close(fd);
+		return false;
+	}
+	std::string out = command + "\n";
+	if (write(fd, out.data(), out.size()) != ssize_t(out.size())) {
+		err = strerror(errno);
+		close(fd);
+		return false;
+	}
+	std::string in;
+	char buf[256];
+	for (;;) {
+		size_t nl;
+		while ((nl = in.find('\n')) != std::string::npos) {
+			std::string line = in.substr(0, nl);
+			in.erase(0, nl + 1);
+			if (line == "ok" || line.rfind("error", 0) == 0) {
+				answer = line;
+				close(fd);
+				return true;
+			}
+		}
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n <= 0) {
+			err = "connection closed";
+			close(fd);
+			return false;
+		}
+		in.append(buf, size_t(n));
+	}
+}
+
 ControlServer::~ControlServer()
 {
 	for (const Client &c : clients_)

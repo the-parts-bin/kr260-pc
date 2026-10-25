@@ -142,7 +142,9 @@ module pc_core (
     wire [23:0] m_vid_rgb;
     wire  [1:0] m_in_valid, m_out_ready;
     wire [15:0] m_in_data;
-    wire        kbd_ready;
+    wire        kbd_ready, mouse_ready;
+    wire        e9_valid;           // port E9h bytes, out on channel 1
+    wire  [7:0] e9_data;
     wire        m_blk_req, m_blk_write, m_blk_done, m_blk_err, m_blk_idle, m_blk_we;
     wire  [1:0] m_blk_dev;
     wire  [3:0] m_blk_count;
@@ -222,7 +224,7 @@ module pc_core (
         .m_vid_clk(m_clk), .m_vid_ce(m_vid_ce), .m_vid_hs(m_vid_hs), .m_vid_vs(m_vid_vs),
         .m_vid_blank(m_vid_blank), .m_vid_rgb(m_vid_rgb),
         .m_clk(m_clk), .m_in_valid(m_in_valid), .m_in_data(m_in_data),
-        .m_in_ready({1'b0, kbd_ready}), .m_out_valid(2'b00), .m_out_data(16'd0),
+        .m_in_ready({mouse_ready, kbd_ready}), .m_out_valid({e9_valid, 1'b0}), .m_out_data({e9_data, 8'h00}),
         .m_out_ready(m_out_ready),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
@@ -289,7 +291,8 @@ module pc_core (
 `ifdef PC_AT
 `ifdef PC_386
     // 640K, 1 MB extended in UltraRAM, more in DDR to FE0000 (BIOSes leave
-    // the top 128K to the ROM)
+    // the top 128K to the ROM); MACH_CFG0[31:16] sets how much of it the
+    // machine has (pc-run --memory)
     at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `else
     at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
@@ -297,8 +300,10 @@ module pc_core (
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
         .peek_addr(m_peek_addr), .peek_data(m_peek_data),
-        .sw1(m_cfg0[7:0]),
+        .sw1(m_cfg0[7:0]), .ext_kb(m_cfg0[31:16]),
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
+        .mouse_valid(m_in_valid[1]), .mouse_data(m_in_data[15:8]), .mouse_ready(mouse_ready),
+        .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
         .hd_sectors(m_cfg1[27:0]), .fd_media0(m_cfg2), .fd_media1(m_cfg3),
@@ -330,6 +335,8 @@ module pc_core (
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr(m_ld_addr), .ld_data(m_ld_data),
         .sw1(m_cfg0[7:0]), .composite(m_cfg0[8]),
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
+        .mouse_valid(m_in_valid[1]), .mouse_data(m_in_data[15:8]), .mouse_ready(mouse_ready),
+        .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
         .hd_sectors(m_cfg1[27:0]), .fd_media0(m_cfg2), .fd_media1(m_cfg3),

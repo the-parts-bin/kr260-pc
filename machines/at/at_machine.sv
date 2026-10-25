@@ -15,7 +15,10 @@
 // devices yet, so only its registers), port 80h for
 // POST codes. The cards: the VGA (rtl/video/ega, VGA mode; its vertical
 // interrupt on IRQ9, the AT's IRQ2), the floppy controller (ao486's, 3F0h,
-// DMA 2, IRQ6) and the XT-IDE disk (300h) as on the XT, their sectors
+// DMA 2, IRQ6), the hard disk on the AT's IDE port (1F0h-1F7h and 3F6h,
+// IRQ14, 16-bit data transfers) and, the same disk, through an XT-IDE
+// adapter (300h, for the XTIDE Universal BIOS's XT build), the AdLib (OPL2 at 388h) and COM1
+// (3F8h, IRQ4, a Microsoft serial mouse on it) as on the XT, the disks' sectors
 // through the disk mailbox. Not yet: transfers on the 16-bit DMA
 // channels, the AT's IDE port, sound.
 //
@@ -23,7 +26,9 @@
 // RAM (RAM_BYTES), from 100000 extended memory (EXT_KB; in the same
 // UltraRAM, after the base memory), then DDR_KB more in DDR (ddr_*: 16-byte
 // lines through rtl/mem/ddr_port.sv; the bus waits for it; not for DMA yet);
-// the CMOS RAM reports both, A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
+// ext_kb limits the two at run time (the host sets it with the machine in
+// reset, and writes the CMOS RAM to match); the CMOS RAM's defaults report
+// both, A0000-BFFFF the VGA, C0000-DFFFF option ROMs (128K: the
 // VGA BIOS at C0000, the XTIDE BIOS at C8000), F0000-FFFFF the system BIOS
 // (64K), also at FF0000-FFFFFF where the 286 starts (CS base FF0000, IP
 // FFF0). The host loads the ROMs through the load port (ld_*, a physical
@@ -80,10 +85,24 @@ module at_machine #(
     // port 62h below)
     input  wire   [7:0] sw1,
 
+    // Extended memory the machine has, in KB (0: EXT_KB + DDR_KB, the most);
+    // changed with the machine in reset
+    input  wire  [15:0] ext_kb,
+
     // Keyboard scancodes from the host (set 1)
     input  wire         kbd_valid,
     input  wire   [7:0] kbd_data,
     output logic        kbd_ready,
+
+    // Microsoft serial mouse packets from the host (COM1)
+    input  wire         mouse_valid,
+    input  wire   [7:0] mouse_data,
+    output logic        mouse_ready,
+
+    // Bytes written to port E9h (the Bochs debug port): test programs'
+    // output to the host
+    output logic        e9_valid,
+    output logic  [7:0] e9_data,
 
     // Raster (the VGA's dot clock enable)
     output logic        vid_ce,
@@ -293,6 +312,13 @@ module at_machine #(
     wire is_inta = bus_status == ST_INTA;
     logic vga_mem_sel;
     localparam int EXT_BYTES = EXT_KB * 1024;
+    localparam int EXT_MAX_KB = EXT_KB + DDR_KB;
+    // Where extended memory ends (ext_kb, registered: quasi-static)
+    logic [24:0] ext_end;
+    always_ff @(posedge clk)
+        ext_end <= 25'h100000 + 25'(ext_kb == 0 || 32'(ext_kb) > EXT_MAX_KB ?
+                                   EXT_MAX_KB : 32'(ext_kb)) * 25'd1024;
+    wire ext_ok = maddr < 24'h100000 || {1'b0, maddr} < ext_end;
     // RAM at a physical address: the base memory, then extended memory
     function automatic logic in_ram(logic [23:0] a);
         return a < 24'(RAM_BYTES) || (a >= 24'h100000 && a < 24'(32'h100000 + EXT_BYTES));
@@ -300,7 +326,7 @@ module at_machine #(
     function automatic logic [23:0] ram_offset(logic [23:0] a);
         return a < 24'h100000 ? a : a - 24'h100000 + 24'(RAM_BYTES);
     endfunction
-    wire sel_ram = is_mem && in_ram(maddr);
+    wire sel_ram = is_mem && in_ram(maddr) && ext_ok;
     wire sel_rom = is_mem && (maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
     wire sel_opt = is_mem && maddr[23:17] == 7'b0000110;        // C0000-DFFFF
     wire sel_vga = is_mem && vga_mem_sel && maddr[23:20] == 4'h0;   // an 8-bit card
@@ -311,7 +337,7 @@ module at_machine #(
     localparam logic [24:0] DDR_END = 25'(32'h100000 + EXT_BYTES + DDR_KB * 1024);
     // (the ROM's copy at FF0000 comes first: a 16 MB machine's last 64K)
     wire        sel_ddr = is_mem && DDR_KB != 0 && maddr >= DDR_START && {1'b0, maddr} < DDR_END &&
-                          !sel_rom;
+                          ext_ok && !sel_rom;
     wire [23:0] ddr_off = maddr - DDR_START;
     assign ddr_we = bus_write;
     assign ddr_line = 22'(ddr_off[23:4]);
@@ -351,13 +377,19 @@ module at_machine #(
     wire  [7:0] wr_byte = sub_hi ? data_out[15:8] : data_out[7:0];
     logic       io_rd, io_wr, io_we_n, inta_n;
     logic       mem8;                   // the sub-cycles go to an 8-bit card's memory
+    logic       w16;                    // a 16-bit I/O cycle (io16)
+    logic [15:0] ide_rdata;             // the disk's data (word cycles take both bytes)
     logic       m8_rd, m8_wr;
     logic [7:0] io_q;                   // the device's byte
 
     // The cycle's length and stall clocks, set as it starts
     wire       start  = bs == B_IDLE && bus_valid && bus_status != ST_HALT;
-    wire       bus8   = is_io || is_inta || sel_vga;
-    wire [4:0] ws     = bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
+    // A word to the IDE data port (1F0h) is one 16-bit cycle: the drive
+    // answers IOCS16 for it; every other I/O goes a byte at a time
+    wire       io16   = is_io && address[15:1] == 15'h00f8 && lo_en && hi_en;
+    wire       bus8   = (is_io || is_inta || sel_vga) && !io16;
+    wire [4:0] ws     = io16 ? 5'd1 :
+                        bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
     wire       a_read = bus_status == ST_MEMR || bus_status == ST_IOR || is_inta;
     wire       bus_tick = bus8_r ? isa_tick : cpu_tick;
     assign stall_tick = cpu_tick && stall_ticks != 0;
@@ -396,7 +428,8 @@ module at_machine #(
             B_IDLE:
                 if (bus_valid && bus_status != ST_HALT) begin
                     second <= 0;
-                    two <= (is_io || sel_vga) && lo_en && hi_en;
+                    two <= (is_io || sel_vga) && lo_en && hi_en && !io16;
+                    w16 <= io16;
                     mem8 <= sel_vga;
                     if (sel_vga) begin
                         bs <= B_SUB;
@@ -437,8 +470,11 @@ module at_machine #(
                 if (cnt == 5'd4)
                     io_we_n <= 1;       // the KF chips latch writes on this edge
                 if (cnt == 5'd1) begin
-                    // The byte read: onto its lane
-                    if (sub_hi)
+                    // The byte read: onto its lane (the word of a 16-bit
+                    // cycle on both)
+                    if (w16)
+                        rd_word <= ide_rdata;
+                    else if (sub_hi)
                         rd_word[15:8] <= io_q;
                     else
                         rd_word[7:0] <= io_q;
@@ -535,10 +571,15 @@ module at_machine #(
     wire sel_page = port[15:4] == 12'h008;      // 80-8F
     wire sel_vgai = port[15:4] >= 12'h03b && port[15:4] <= 12'h03d;
     wire sel_ide  = port[15:5] == 11'b00000011000;      // 300-31F
-    wire sel_fdc  = port[15:3] == 13'h007e;     // 3F0-3F7
+    wire sel_hd1  = port[15:3] == 13'h003e;     // 1F0-1F7
+    wire sel_hd3  = port == 16'h03f6;           // 3F6 (3F7 is the floppy's)
+    wire sel_fdc  = port[15:3] == 13'h007e && !sel_hd3;     // 3F0-3F7
+    wire sel_com1 = port[15:3] == 13'h007f;     // 3F8-3FF
+    wire sel_opl  = port[15:1] == 15'h01c4;     // 388-389
 
     // 8259s
     logic [7:0] pic1_q, pic2_q, irq1v, irq2v;
+    logic       com1_irq, hd_irq;
     logic [2:0] cas;
     logic       pic2_int, pic2_io, pit_irq, kbd_irq, rtc_irq;
     KF8259 pic1 (
@@ -562,8 +603,8 @@ module at_machine #(
         .interrupt_request(irq2v)
     );
     logic fdc_irq, vga_irq;
-    assign irq1v = {1'b0, fdc_irq, 3'd0, pic2_int, kbd_irq, pit_irq};
-    assign irq2v = {6'd0, vga_irq, rtc_irq};
+    assign irq1v = {1'b0, fdc_irq, 1'b0, com1_irq, 1'b0, pic2_int, kbd_irq, pit_irq};
+    assign irq2v = {1'b0, hd_irq, 4'd0, vga_irq, rtc_irq};
 
     // 8254
     logic [7:0] pit_q;
@@ -609,7 +650,7 @@ module at_machine #(
     // MC146818
     logic [7:0] rtc_q, rtc_peek;
     assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : 8'hff;
-    rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_KB + DDR_KB)) rtc (
+    rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_MAX_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
         .wdata(wr_byte), .rdata(rtc_q),
@@ -732,16 +773,50 @@ module at_machine #(
     logic [7:0]  ide_q;
     logic        ide_cs1, ide_cs3, ide_rd_n, ide_wr_n;
     logic [2:0]  ide_a;
-    logic [15:0] ide_wdata, ide_rdata;
+    logic [15:0] ide_wdata;
+    logic        x_cs1, x_cs3, x_rd_n, x_wr_n;
+    logic  [2:0] x_a;
+    logic [15:0] x_wdata;
     xtide xtide (
         .clk(clk), .rst(rst), .mode(2'd2),
         .cs(sel_ide && (io_rd || io_wr)), .a(port[4:0]),
         .ior_n(!(io_rd && sel_ide)), .iow_n(!(io_wr && !io_wr_d && sel_ide)),
         .wdata(wr_byte), .rdata(ide_q),
-        .ide_cs1(ide_cs1), .ide_cs3(ide_cs3), .ide_a(ide_a),
-        .ide_rd_n(ide_rd_n), .ide_wr_n(ide_wr_n),
-        .ide_wdata(ide_wdata), .ide_rdata(ide_rdata)
+        .ide_cs1(x_cs1), .ide_cs3(x_cs3), .ide_a(x_a),
+        .ide_rd_n(x_rd_n), .ide_wr_n(x_wr_n),
+        .ide_wdata(x_wdata), .ide_rdata(ide_rdata)
     );
+
+    // The AT's IDE port, or the XT-IDE adapter's cycles; the interrupt goes
+    // to IRQ14 once software uses the AT port (the XT-IDE BIOS polls)
+    wire at_hd = sel_hd1 || sel_hd3;
+    logic hd_irq_on;
+    always_comb begin
+        if (at_hd) begin
+            ide_cs1 = sel_hd1 && (io_rd || io_wr);
+            ide_cs3 = sel_hd3 && (io_rd || io_wr);
+            ide_a = port[2:0];
+            ide_rd_n = !io_rd;
+            ide_wr_n = !io_wr;
+            ide_wdata = w16 ? data_out : {8'h00, wr_byte};
+        end else begin
+            ide_cs1 = x_cs1;
+            ide_cs3 = x_cs3;
+            ide_a = x_a;
+            ide_rd_n = x_rd_n;
+            ide_wr_n = x_wr_n;
+            ide_wdata = x_wdata;
+        end
+    end
+    logic ata_irq;
+    always_ff @(posedge clk)
+        if (rst)
+            hd_irq_on <= 0;
+        else if (at_hd && (io_rd || io_wr))
+            hd_irq_on <= 1;
+        else if (sel_ide && (io_rd || io_wr))
+            hd_irq_on <= 0;
+    assign hd_irq = ata_irq && hd_irq_on;
 
     logic  [1:0] c_req, c_write, c_done, c_idle, c_we;
     logic  [1:0] c_dev [2];
@@ -752,7 +827,7 @@ module at_machine #(
     ata_disk #(.DEV(2'd2)) hd (
         .clk(clk), .rst(rst), .sectors(hd_sectors),
         .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
-        .wdata(ide_wdata), .rdata(ide_rdata), .irq(),
+        .wdata(ide_wdata), .rdata(ide_rdata), .irq(ata_irq),
         .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
         .m_count(c_count[0]), .m_lba(c_lba[0]), .m_done(c_done[0]),
         .m_err(m_blk_err), .m_idle(c_idle[0]), .m_addr(c_addr[0]),
@@ -825,13 +900,58 @@ module at_machine #(
         else if (sel_page) io_q = dma_page[port[3:0]];
         else if (sel_vgai && vga_io_sel) io_q = vga_io_q;
         else if (sel_ide)  io_q = ide_q;
+        else if (sel_hd1 || sel_hd3) io_q = ide_rdata[7:0];
         else if (sel_fdc)  io_q = fdc_rq;
+        else if (sel_com1) io_q = com1_q;
+        else if (sel_opl)  io_q = opl_q;
     end
+    // Port E9h: to the host
+    always_ff @(posedge clk) begin
+        e9_valid <= io_wr && !io_wr_d && port == 16'h00e9;
+        e9_data <= wr_byte;
+    end
+
+    // =====================================================================
+    // COM1 and the mouse on it
+
+    logic [7:0] com1_q, m_rx_data;
+    logic       m_rx_valid, m_rx_ready, com1_dtr, com1_rts;
+    uart8250 #(.CLK_HZ(14318180.0 * OSC_DIV)) com1 (
+        .clk(clk), .rst(rst), .a(port[2:0]),
+        .rd(io_rd && sel_com1), .wr(io_wr && !io_wr_d && sel_com1),
+        .wdata(wr_byte), .rdata(com1_q), .irq(com1_irq),
+        .rx_valid(m_rx_valid), .rx_data(m_rx_data), .rx_ready(m_rx_ready),
+        .tx_valid(), .tx_data(),
+        .dtr(com1_dtr), .rts(com1_rts), .cts(1'b0), .dsr(1'b0), .ri(1'b0), .dcd(1'b0)
+    );
+    serial_mouse #(.CLK_HZ(14318180.0 * OSC_DIV)) mouse (
+        .clk(clk), .rst(rst),
+        .in_valid(mouse_valid), .in_data(mouse_data), .in_ready(mouse_ready),
+        .dtr(com1_dtr), .rts(com1_rts),
+        .rx_valid(m_rx_valid), .rx_data(m_rx_data), .rx_ready(m_rx_ready)
+    );
+
     // =====================================================================
     // Audio: the speaker as 48 kHz samples
 
+    // AdLib: OPL2 at 3.58 MHz (osc / 4)
+    logic [$clog2(4 * OSC_DIV)-1:0] opl_div;
+    logic       opl_cen;
+    logic [7:0] opl_q;
+    logic signed [15:0] opl_snd;
+    always_ff @(posedge clk) begin
+        opl_cen <= opl_div == 0;
+        opl_div <= opl_div + 1'b1;
+    end
+    jtopl2 opl (
+        .rst(rst), .clk(clk), .cen(opl_cen),
+        .din(wr_byte), .addr(port[0]),
+        .cs_n(!((io_rd || io_wr) && sel_opl)), .wr_n(!(io_wr && !io_wr_d && sel_opl)),
+        .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
+    );
+
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (
-        .clk(clk), .rst(rst), .speaker(speaker), .fm(16'sd0),
+        .clk(clk), .rst(rst), .speaker(speaker), .fm(opl_snd >>> 1),
         .valid(aud_valid), .left(aud_l), .right(aud_r)
     );
 endmodule

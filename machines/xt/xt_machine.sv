@@ -28,7 +28,8 @@
 // I/O: 00-0F 8237 DMA (channel 0 refresh, channel 2 floppy), 20-21 8259 PIC,
 // 3B0-3BF Hercules,
 // 40-43 8253 PIT, 60-63 8255 PPI, 80-83 DMA page registers, A0 NMI mask,
-// 388-389 AdLib (OPL2, jtopl), 3F0-3F7 floppy controller (ao486's, two
+// 388-389 AdLib (OPL2, jtopl), 3F8-3FF COM1 (8250, IRQ 4) with a
+// Microsoft serial mouse, 3F0-3F7 floppy controller (ao486's, two
 // drives, DMA 2, IRQ 6), 300-31F XT-IDE (XT-CF layout, the XTIDE
 // Universal BIOS default) with one
 // ATA disk, 3D0-3DF CGA. The last value
@@ -75,6 +76,16 @@ module xt_machine #(
     input  wire         kbd_valid,
     input  wire   [7:0] kbd_data,
     output logic        kbd_ready,
+
+    // Microsoft serial mouse packets from the host (COM1)
+    input  wire         mouse_valid,
+    input  wire   [7:0] mouse_data,
+    output logic        mouse_ready,
+
+    // Bytes written to port E9h (the Bochs debug port): test programs'
+    // output to the host
+    output logic        e9_valid,
+    output logic  [7:0] e9_data,
 
     // Raster (14.31818 MHz pixel enable)
     output logic        vid_ce,
@@ -396,6 +407,7 @@ module xt_machine #(
     wire sel_ide  = port[9:5] == 5'b11000;               // 300-31F
     wire sel_opl  = port[9:1] == 9'h1c4;                 // 388-389
     wire sel_fdc  = port[9:3] == 7'h7e;                  // 3F0-3F7
+    wire sel_com1 = port[9:3] == 7'h7f;                  // 3F8-3FF
 
     // =====================================================================
     // Memory
@@ -579,6 +591,30 @@ module xt_machine #(
         .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
     );
 
+    // Port E9h: to the host
+    always_ff @(posedge clk) begin
+        e9_valid <= io_wr && wr_cnt == 2 && port[9:0] == 10'h0e9;
+        e9_data <= wr_data;
+    end
+
+    // COM1 and the mouse on it
+    logic [7:0] com1_q, m_rx_data;
+    logic       m_rx_valid, m_rx_ready, com1_dtr, com1_rts;
+    uart8250 #(.CLK_HZ(14318180.0 * OSC_DIV)) com1 (
+        .clk(clk), .rst(rst), .a(port[2:0]),
+        .rd(io_rd && sel_com1), .wr(io_wr && sel_com1 && wr_cnt == 2),
+        .wdata(wr_data), .rdata(com1_q), .irq(com1_irq),
+        .rx_valid(m_rx_valid), .rx_data(m_rx_data), .rx_ready(m_rx_ready),
+        .tx_valid(), .tx_data(),
+        .dtr(com1_dtr), .rts(com1_rts), .cts(1'b0), .dsr(1'b0), .ri(1'b0), .dcd(1'b0)
+    );
+    serial_mouse #(.CLK_HZ(14318180.0 * OSC_DIV)) mouse (
+        .clk(clk), .rst(rst),
+        .in_valid(mouse_valid), .in_data(mouse_data), .in_ready(mouse_ready),
+        .dtr(com1_dtr), .rts(com1_rts),
+        .rx_valid(m_rx_valid), .rx_data(m_rx_data), .rx_ready(m_rx_ready)
+    );
+
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (
         .clk(clk), .rst(rst), .speaker(speaker), .fm(opl_snd >>> 1),
         .valid(aud_valid), .left(aud_l), .right(aud_r)
@@ -606,7 +642,8 @@ module xt_machine #(
     endgenerate
 
     logic fdc_irq;
-    assign irq = {1'b0, fdc_irq, 3'd0, ega_irq, kbd_irq, timer_out[0]};
+    logic com1_irq;
+    assign irq = {1'b0, fdc_irq, 1'b0, com1_irq, 1'b0, ega_irq, kbd_irq, timer_out[0]};
 
     // DMA controller. Channel 0 does the DRAM refresh: on the XT, PIT
     // channel 1 sets a flip-flop that requests it every 15 us, and DACK0
@@ -974,6 +1011,7 @@ module xt_machine #(
             else if (sel_ide)  din = ide_q;
             else if (sel_opl)  din = opl_q;
             else if (sel_fdc)  din = fdc_rq;
+            else if (sel_com1) din = com1_q;
         S_INTA:
             din = pic_q;
         default: ;

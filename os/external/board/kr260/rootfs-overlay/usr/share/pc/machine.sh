@@ -9,6 +9,8 @@
 #   PC_MACHINE_OPTS  pc-run options of the machine, e.g. its switches
 #   PC_CMOS          yes: the machine has CMOS RAM (an AT), kept in
 #                    /data/pc/cmos/ID.bin (pc-run --cmos)
+#   PC_MEMORY        an AT's installed RAM in KB (pc-run --memory; the
+#                    bitstreams have up to 16256); unset: all of it
 # The selected machine's ID is in /data/pc/machine (default: xt-cga).
 # Each machine's hard disk is in /data/pc/disks/ID (an image path, or
 # "none"; pc-disk use), else pc.conf's PC_HD0. Floppies and the monitor
@@ -44,6 +46,7 @@ machine_load() {
 	PC_ROMS=
 	PC_MACHINE_OPTS=
 	PC_CMOS=
+	PC_MEMORY=
 	. "$(machine_conf "$1")"
 }
 

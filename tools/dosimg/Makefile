@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest clean
 
 freedos: $(OUT)/freedos.img
 
@@ -49,7 +49,7 @@ $(OUT)/freedos.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(OUT)/fd/KERNEL.SYS $(OUT)/fd/COMMAND.COM $(OUT)/fd/CONFIG.SYS $(OUT)/fd/AUTOEXEC.BAT
 
-XTDEV_SOURCES := tcpp101.zip tc201.zip debug.zip ctmouse.zip xtidecfg_r638.com TOPBV38G.ZIP \
+XTDEV_SOURCES := tcpp101.zip tc201.zip debug.zip ctmouse.zip ctmouse86.exe xtidecfg_r638.com TOPBV38G.ZIP \
 	area5150.zip 8088MPH.ZIP imd120.zip
 
 xtdev: $(OUT)/xtdev.img
@@ -72,11 +72,31 @@ $(OUT)/vt-%.img: $(OUT)/vgatest/%.com mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KER
 	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/vt-$*/CONFIG.SYS $<
 
+# A 360K FreeDOS floppy for the simulation: CuteMouse (its 8086 build) on
+# COM1, then
+# MOUSEPOS (mousetest/mousepos.asm) reports what the driver sees
+mousetest: $(OUT)/mousetest.img
+
+$(OUT)/mousetest.img: mousetest/mousepos.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(CACHE)/sources/ctmouse86.exe
+	rm -rf $(OUT)/mousetest && mkdir -p $(OUT)/mousetest
+	nasm -f bin -o $(OUT)/mousetest/MOUSEPOS.COM $<
+	nasm -f bin -o $(OUT)/mousetest/E9ECHO.COM e9echo/e9echo.asm
+	cp $(CACHE)/sources/ctmouse86.exe $(OUT)/mousetest/CTMOUSE.EXE
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/mousetest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nCTMOUSE /S1\r\nMOUSEPOS\r\n' > $(OUT)/mousetest/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(OUT)/mousetest/CONFIG.SYS $(OUT)/mousetest/AUTOEXEC.BAT \
+		$(OUT)/mousetest/CTMOUSE.EXE $(OUT)/mousetest/MOUSEPOS.COM $(OUT)/mousetest/E9ECHO.COM
+
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
-		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST)
+		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \
+		mousetest/mousepos.asm
 	./stage-xtdev.sh $(CACHE) $(OUT)/fd $(OUT)/xtdev
 	mkdir -p $(OUT)/xtdev/TEST/VGA
 	cp $(VGATEST) $(OUT)/xtdev/TEST/VGA/
+	nasm -f bin -o $(OUT)/xtdev/DOS/E9ECHO.COM e9echo/e9echo.asm
+	nasm -f bin -o $(OUT)/xtdev/TEST/MOUSEPOS.COM mousetest/mousepos.asm
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin \
 		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
 		DOS TC TC2 TEST)

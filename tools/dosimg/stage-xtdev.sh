@@ -38,6 +38,9 @@ x DOS "$src/debug.zip" BIN/DEBUG.COM
 x DOS "$src/ctmouse.zip" BIN/CTMOUSE.EXE BIN/CTMOUSE/MOUSETST.COM BIN/CTMOUSE/PROTOCOL.COM \
 	BIN/CTMOUSE/COMTEST.COM DOC/CTMOUSE/CTMOUSE.TXT
 cp "$src/xtidecfg_r638.com" "$out/DOS/XTIDECFG.COM"
+# FreeDOS's CTMOUSE uses 286 instructions (PUSHA/POPA) and hangs an 8088:
+# the 8086 build of the same version
+cp "$src/ctmouse86.exe" "$out/DOS/CTMOUSE.EXE"
 
 # Turbo C++ 1.01: the distribution's zips, and the IDE and help in archives
 # split over two disks (each part with a 4-byte header)
@@ -94,14 +97,17 @@ C:\TC         Turbo C++ 1.01 (Borland, free for personal use): TC is the IDE,
               library directories). C:\TC\BIN is on the PATH.
 C:\TC2        Turbo C 2.01: TC, TCC (CD \TC2 first). The .ARC files hold the
               BGI drivers, examples and startup code: UNPACK BGI.ARC
-C:\DOS        DEBUG (FreeDOS), CTMOUSE (CuteMouse mouse driver), XTIDECFG
-              (XTIDE Universal BIOS configuration)
+C:\DOS        DEBUG (FreeDOS), CTMOUSE (CuteMouse mouse driver, its 8086
+              build: CTMOUSE /S1 for the serial mouse on COM1), XTIDECFG
+              (XTIDE Universal BIOS configuration), E9ECHO TEXT (writes TEXT
+              to port E9h: pc-test on the board, the simulation's log)
 C:\TEST       TOPBENCH  The Oldskool PC Benchmark: speed against a database
                         of real machines
               AREA5150  Area 5150 (CRTC+Hornet, 2022): CGA timing torture
               8088MPH   8088 MPH (Hornet+CRTC+DESiRE, 2015): CGA composite
                         and CPU timing torture
               IMD       ImageDisk (Dave Dunfield): floppy imaging, TESTFDC
+              MOUSEPOS  the mouse as INT 33h reports it, for 3 seconds
 EOF
 sed -i 's/$/\r/' "$out/README.TXT"
 

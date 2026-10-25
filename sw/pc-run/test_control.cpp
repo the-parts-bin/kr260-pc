@@ -3,6 +3,7 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -81,6 +82,31 @@ int main()
 		close(c);
 		service(srv, joined, msgs);
 		expect("hung up", !srv.has_clients());
+
+		// The client (pc-run --send) in a child: state lines first, then
+		// the answer
+		pid_t pid = fork();
+		if (pid == 0) {
+			std::string answer, e;
+			bool ok = control_send(sock, "reset", answer, e);
+			_exit(ok && answer == "ok" ? 0 : 1);
+		}
+		msgs.clear();
+		joined.clear();
+		for (int i = 0; i < 1000 && msgs.empty(); i++) {
+			srv.service(joined, msgs);
+			usleep(1000);
+		}
+		expect("client command", msgs.size() == 1 && msgs[0].line == "reset");
+		if (!msgs.empty()) {
+			srv.send(msgs[0].client, "menu 0");
+			srv.send(msgs[0].client, "ok");
+		}
+		int status = 0;
+		waitpid(pid, &status, 0);
+		expect("client answer", WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		std::string answer;
+		expect("client no server", !control_send(std::string(path) + "/none", "x", answer, err));
 	}
 	expect("socket removed", access(sock.c_str(), F_OK) != 0);
 	rmdir(path);

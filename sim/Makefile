@@ -1,4 +1,11 @@
 # Verilator simulations.
+#
+# The machine testbenches (xt/tb_xt.cpp, behind xt/tb_xt.sv or at/tb_at.sv)
+# take --save MS FILE / --restore FILE (snapshots: start a test after the
+# POST, snap/ is for them), --trace N@MS (bus cycles from MS on), --mouse MS
+# (serial mouse movement) and print port E9h lines ("e9: ...").
+#
+#   make serial      the COM port (rtl/serial/uart8250.sv) and the serial mouse
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
@@ -82,6 +89,10 @@ VFLAGS   := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast \
             -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
             -Wno-PINCONNECTEMPTY $(VOPT)
 
+# The machine testbenches (xt/tb_xt.cpp) can save and restore snapshots
+# (--save MS FILE, --restore FILE); not the lockstep build
+TB_SNAP  := --savable -CFLAGS -DVM_SAVABLE_SNAPSHOTS
+
 SHELL_RTL := $(ROOT)/rtl/common/cdc.sv \
              $(ROOT)/rtl/video/monitor/vmon_pkg.sv \
              $(ROOT)/rtl/video/monitor/vmon_capture.sv \
@@ -102,7 +113,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: serial at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -140,6 +151,16 @@ obj/ega/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega.cpp $(MARTY_LIB)
 	mkdir -p obj/ega
 	$(VERILATOR) $(VFLAGS) --top-module ega -Mdir obj/ega $(ROOT)/rtl/video/ega/ega.sv \
 		ega/tb_ega.cpp $(abspath $(MARTY_LIB)) -LDFLAGS "-lbz2 -lpthread -ldl -lm" -o Vega
+
+# The COM port and the serial mouse (rtl/serial)
+SERIAL_RTL := $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv
+obj/serial/Vtb_serial: $(SERIAL_RTL) serial/tb_serial.sv serial/tb_serial.cpp
+	mkdir -p obj/serial
+	$(VERILATOR) $(VFLAGS) --top-module tb_serial -Mdir obj/serial $(SERIAL_RTL) \
+		serial/tb_serial.sv serial/tb_serial.cpp -o Vtb_serial
+
+serial: obj/serial/Vtb_serial
+	obj/serial/Vtb_serial
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
@@ -322,6 +343,7 @@ XT_RTL   := $(MCL86) \
             $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
             $(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv \
             $(ROOT)/rtl/storage/floppy.v $(PCXT)/common/simple_fifo.v \
+            $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
             $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/common/byte_ram.sv $(ROOT)/rtl/io/blk_mailbox.sv \
             $(ROOT)/rtl/audio/pcm_sampler.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
             $(ROOT)/machines/xt/xt_machine.sv xt/tb_xt.sv
@@ -341,6 +363,16 @@ $(CACHE)/roms/ide_xt_r638.bin:
 	$(ROOT)/scripts/fetch.sh roms/ide_xt_r638.bin
 
 $(XUB): $(CACHE)/roms/ide_xt_r638.bin
+	mkdir -p out
+	python3 -I $(ROOT)/scripts/mkoptrom.py --set 49=00 $< $@
+
+# Its AT build, for the AT's IDE port
+XUB_AT   := $(abspath out/ide_at.rom)
+
+$(CACHE)/roms/ide_at_r638.bin:
+	$(ROOT)/scripts/fetch.sh roms/ide_at_r638.bin
+
+$(XUB_AT): $(CACHE)/roms/ide_at_r638.bin
 	mkdir -p out
 	python3 -I $(ROOT)/scripts/mkoptrom.py --set 49=00 $< $@
 
@@ -384,7 +416,7 @@ obj/xt/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 	mkdir -p obj/xt
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) \
-		--top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+		$(TB_SNAP) --top-module tb_xt -Mdir obj/xt $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xt/
 
 # The XT with the EGA and a test option ROM in place of the EGA BIOS
@@ -392,7 +424,7 @@ obj/xte/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 	mkdir -p obj/xte
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GHAS_EGA=1 \
-		--top-module tb_xt -Mdir obj/xte $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+		$(TB_SNAP) --top-module tb_xt -Mdir obj/xte $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xte/
 
 out/egatest.rom: ega/egatest.asm $(ROOT)/scripts/mkoptrom.py
@@ -405,7 +437,7 @@ obj/xtxe/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCO
 	mkdir -p obj/xtxe
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
-		-GHAS_EGA=1 --top-module tb_xt -Mdir obj/xtxe $(filter-out %.svh,$(XT_RTL)) \
+		-GHAS_EGA=1 $(TB_SNAP) --top-module tb_xt -Mdir obj/xtxe $(filter-out %.svh,$(XT_RTL)) \
 		$(CPU8088_SRC) xt/tb_xt.cpp -o Vtb_xt
 
 xt-ega: obj/xte/Vtb_xt obj/xtxe/Vtb_xt $(BIOS) $(FONT) out/egatest.rom
@@ -432,7 +464,8 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
 	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
-	$(PCXT)/common/simple_fifo.v $(ROOT)/machines/at/at_machine.sv
+	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
+	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(ROOT)/machines/at/at_machine.sv
 
 $(SPK286)/rtl/spk286.sv:
 	$(ROOT)/scripts/fetch.sh spk286
@@ -452,7 +485,7 @@ obj/atd/Vtb_at: $(SPK286)/rtl/spk286.sv $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt
 	mkdir -p obj/atd
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -I$(SPK286)/rtl $(XT_INC) \
-		-CFLAGS "-std=c++23 -DTB_AT" --top-module tb_at -Mdir obj/atd \
+		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/atd \
 		$(filter-out %.svh,$(AT_RTL) $(XT_RTL)) at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
 
 at-dos: obj/atd/Vtb_at $(BIOS) $(FONT) $(XUB) $(VGABIOS) $(ROOT)/tools/dosimg/out/freedos.img
@@ -546,7 +579,7 @@ obj/at386/Vtb_at: $(Z386_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(V
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
 		-I$(SPK286)/rtl -I$(Z386) $(XT_INC) -GCPU=386 -GCPU_MHZ=16.0 \
-		-CFLAGS "-std=c++23 -DTB_AT" --top-module tb_at -Mdir obj/at386 \
+		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at386 \
 		$(Z386)/z386_pkg.sv $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %z386_pkg.sv,$(Z386_RTL)) \
 		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
 
@@ -570,7 +603,7 @@ obj/xtv/Vtb_xt: $(XT_RTL) xt/tb_xt.cpp
 	mkdir -p obj/xtv
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GHAS_VGA=1 \
-		--top-module tb_xt -Mdir obj/xtv $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
+		$(TB_SNAP) --top-module tb_xt -Mdir obj/xtv $(filter-out %.svh,$(XT_RTL)) xt/tb_xt.cpp -o Vtb_xt
 	cp $(PCXT)/8088/mcl86_ucode.mem obj/xtv/
 
 $(VGABIOS):
@@ -618,7 +651,7 @@ obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCOD
 	mkdir -p obj/xtx
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
-		--top-module tb_xt -Mdir obj/xtx $(filter-out %.svh,$(XT_RTL)) \
+		$(TB_SNAP) --top-module tb_xt -Mdir obj/xtx $(filter-out %.svh,$(XT_RTL)) \
 		$(CPU8088_SRC) xt/tb_xt.cpp -o Vtb_xt
 
 MS ?= 2000

@@ -84,6 +84,9 @@ start() {
 		mkdir -p "$DIR/cmos"
 		set -- "$@" --cmos "$DIR/cmos/$id.bin"
 	fi
+	[ -n "$PC_MEMORY" ] && set -- "$@" --memory "$PC_MEMORY"
+	# Port E9h output of test programs (pc-test)
+	set -- "$@" --debug /run/pc-debug.log
 	# shellcheck disable=SC2086
 	set -- "$@" $PC_MACHINE_OPTS $PC_OPTS
 
