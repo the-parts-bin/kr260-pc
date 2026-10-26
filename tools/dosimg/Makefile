@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test windisk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test windisk win95disk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -134,27 +134,35 @@ $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(O
 		$(addprefix $(OUT)/xtdev/,KERNEL.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT README.TXT \
 		DOS TC TC2 TEST)
 
-# Windows 3.11 and Windows for Workgroups 3.11 to install on MS-DOS 6.22,
-# from the MSDN 16-bit OS CD (user-supplied, like the ROMs; WINCD is where
-# it is mounted): the system and C:\DOS from the MS-DOS 6.22 upgrade
-# floppies, the setup sets in C:\WIN311 and C:\WFW311 (SETUP there)
+# MS-DOS 6.22 from the MSDN 16-bit OS CD (user-supplied, like the ROMs;
+# WINCD is where it is mounted): the system files and C:\DOS from the
+# upgrade floppies, HIMEM.SYS from Windows 3.11, CuteMouse, E9ECHO; staged
+# in out/dos622 for the disks below
 WINCD ?= /run/media/$(USER)/16-BIT
+
+$(OUT)/dos622/IO.SYS: e9echo/e9echo.asm $(CACHE)/sources/ctmouse86.exe
+	test -d $(WINCD)/msdos/usa || { echo "no MS-DOS CD at WINCD=$(WINCD)"; exit 1; }
+	rm -rf $(OUT)/dos622 && mkdir -p $(OUT)/dos622/DOS
+	# (the images leave out the unused sectors at the end: padded to 1.44M)
+	cd $(OUT)/dos622/DOS && for i in 1 2 3; do \
+		cp $(WINCD)/msdos/usa/msdos622/disks/144upg$$i.img ../d.img && chmod u+w ../d.img && \
+		truncate -s 1474560 ../d.img && 7z x -y -bd ../d.img >/dev/null || exit 1; done; rm ../d.img
+	head -c 512 $(WINCD)/msdos/usa/msdos622/disks/144upg1.img > $(OUT)/dos622/boot.bin
+	cd $(OUT)/dos622 && mv DOS/IO.SYS DOS/MSDOS.SYS DOS/COMMAND.COM . && rm -f DOS/AUTOEXEC.BAT DOS/CONFIG.SYS
+	cp $(WINCD)/win311/usa/himem.sys $(OUT)/dos622/DOS/HIMEM.SYS
+	cp $(CACHE)/sources/ctmouse86.exe $(OUT)/dos622/DOS/CTMOUSE.EXE
+	nasm -f bin -o $(OUT)/dos622/DOS/E9ECHO.COM e9echo/e9echo.asm
+	chmod -R u+w $(OUT)/dos622
+
+# Windows 3.11 and Windows for Workgroups 3.11 to install on MS-DOS 6.22:
+# the setup sets in C:\WIN311 and C:\WFW311 (SETUP there)
 WINDISK_MB ?= 256
 
 windisk: $(OUT)/windisk.img
 
-$(OUT)/windisk.img: mkdosimg.py $(OUT)/mbr.bin e9echo/e9echo.asm $(CACHE)/sources/ctmouse86.exe
-	test -d $(WINCD)/win311/usa || { echo "no Windows CD at WINCD=$(WINCD)"; exit 1; }
-	rm -rf $(OUT)/windisk && mkdir -p $(OUT)/windisk/DOS
-	# (the images leave out the unused sectors at the end: padded to 1.44M)
-	cd $(OUT)/windisk/DOS && for i in 1 2 3; do \
-		cp $(WINCD)/msdos/usa/msdos622/disks/144upg$$i.img ../d.img && chmod u+w ../d.img && \
-		truncate -s 1474560 ../d.img && 7z x -y -bd ../d.img >/dev/null || exit 1; done; rm ../d.img
-	head -c 512 $(WINCD)/msdos/usa/msdos622/disks/144upg1.img > $(OUT)/windisk/boot.bin
-	cd $(OUT)/windisk && mv DOS/IO.SYS DOS/MSDOS.SYS DOS/COMMAND.COM . && rm -f DOS/AUTOEXEC.BAT DOS/CONFIG.SYS
-	cp $(WINCD)/win311/usa/himem.sys $(OUT)/windisk/DOS/HIMEM.SYS
-	cp $(CACHE)/sources/ctmouse86.exe $(OUT)/windisk/DOS/CTMOUSE.EXE
-	nasm -f bin -o $(OUT)/windisk/DOS/E9ECHO.COM e9echo/e9echo.asm
+$(OUT)/windisk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
+	rm -rf $(OUT)/windisk && mkdir -p $(OUT)/windisk
+	cp -r $(OUT)/dos622/. $(OUT)/windisk/
 	cp -r $(WINCD)/win311/usa $(OUT)/windisk/WIN311
 	cp -r $(WINCD)/wfw311/usa $(OUT)/windisk/WFW311
 	chmod -R u+w $(OUT)/windisk
@@ -162,6 +170,30 @@ $(OUT)/windisk.img: mkdosimg.py $(OUT)/mbr.bin e9echo/e9echo.asm $(CACHE)/source
 	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nECHO Windows 3.11: C:\\WIN311\\SETUP, for Workgroups: C:\\WFW311\\SETUP\r\n' > $(OUT)/windisk/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --size $(WINDISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/windisk/boot.bin \
 		$(addprefix $(OUT)/windisk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN311 WFW311)
+
+# Windows 95 OSR2 to install on MS-DOS 6.22, from the MSDN CD (user-supplied;
+# W95CD is where it is mounted): its setup files in C:\WIN95 (SETUP there;
+# the CD's readme has the MSDN test product key). 500 MB: under the 1024
+# cylinders MS-DOS reaches through the BIOS; OSR2 wants a disk with no
+# Windows on it.
+W95CD ?= /run/media/$(USER)/USCD1
+WIN95DISK_MB ?= 500
+
+win95disk: $(OUT)/win95disk.img
+
+$(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
+	test -d $(W95CD)/osr2/setup || { echo "no Windows 95 CD at W95CD=$(W95CD)"; exit 1; }
+	if [ -d $(OUT)/win95disk ]; then chmod -R u+w $(OUT)/win95disk; fi
+	rm -rf $(OUT)/win95disk && mkdir -p $(OUT)/win95disk
+	cp -r $(OUT)/dos622/. $(OUT)/win95disk/
+	cp -r $(W95CD)/osr2/setup $(OUT)/win95disk/WIN95
+	chmod -R u+w $(OUT)/win95disk
+	cp $(W95CD)/osr2/readme.txt $(OUT)/win95disk/WIN95/MSDNREAD.TXT
+	chmod u+w $(OUT)/win95disk/WIN95/MSDNREAD.TXT
+	printf 'DEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/win95disk/CONFIG.SYS
+	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN95\\SMARTDRV.EXE\r\nECHO Windows 95 OSR2: C:\\WIN95\\SETUP (product key: C:\\WIN95\\MSDNREAD.TXT)\r\n' > $(OUT)/win95disk/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --size $(WIN95DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win95disk/boot.bin \
+		$(addprefix $(OUT)/win95disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN95)
 
 mph: $(OUT)/8088mph.img
 
