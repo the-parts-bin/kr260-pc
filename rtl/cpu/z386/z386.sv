@@ -4,8 +4,10 @@
 // mode, as the AT BIOSes do through the 8042, came back in protected mode);
 // a shutdown output (faults that nest in fault delivery: the triple fault
 // some BIOSes use to return to real mode); an A20 mask input (the 486's
-// A20M#), applied to physical addresses ahead of the caches; I/O held until
-// the data cache's queued writes are out.
+// A20M#), applied to physical addresses ahead of the caches; I/O and
+// instruction fills held until the data cache's queued writes are out; in
+// V86 mode I/O always through the I/O bitmap; single-step traps and DR7 (as
+// z486).
 //
 //
 // z386 - An 80386 core driven by the original 386 microcode
@@ -368,8 +370,12 @@ wire ext_direct_req = dcache_direct_req && !direct_rd_pending && !dcache_writes_
                       !dcache_read_pending && !icache_read_pending;
 wire ext_dcache_req = dcache_mem_valid && !ext_direct_req &&
                       !direct_rd_pending && !icache_read_pending;
+// Instruction fills wait for the queued writes too: a write patches the
+// icache's line when it enters the queue, so a fill of a line not yet held
+// must not read memory before the write reaches it (code copied, then run:
+// MS-DOS's low stub, put in place before DOS=HIGH jumps to it)
 wire ext_icache_req = icache_mem_valid && !ext_direct_req && !ext_dcache_req &&
-                      !direct_rd_pending && !dcache_read_pending;
+                      !direct_rd_pending && !dcache_read_pending && !dcache_writes_pending;
 
 localparam [1:0] EXT_SRC_NONE   = 2'd0;
 localparam [1:0] EXT_SRC_DIRECT = 2'd1;
@@ -959,13 +965,6 @@ always_ff @(posedge clk) begin
     end
 end
 
-// synthesis translate_off
-// Debug: log every protected-mode (non-V86) fault delivery
-always @(posedge clk) begin
-    if (reset_n && uc_addr == 12'h890 && !EFLAGS[17])
-        $display("%0t: PM FAULT CS:EIP=%0x:%0x SIGMA=%08x TMPF=%08x EFL=%08x", $time, CS, EIP, SIGMA, TMPF, EFLAGS);
-end
-// synthesis translate_on
 
 // Shutdown: entries to the common fault delivery routine (890h) with no
 // instruction completed in between. The 386 delivers a double fault at the
@@ -991,6 +990,49 @@ always_ff @(posedge clk) begin
             fault_nest <= fault_nest + 3'd1;
     end
 end
+
+// synthesis translate_off
+// Debug: fault deliveries outside V86 mode, with the decoder's view of the
+// instruction (the first 8 at each place); the last 256 control transfers
+// (to another CS or more than 16 bytes away: from CS:EIP, its opcode, to
+// CS:EIP) once, at the first #UD
+reg [47:0] dbg_fault_at;
+reg  [3:0] dbg_fault_rep;
+reg [111:0] dbg_ring [0:255];
+reg  [7:0] dbg_ring_n;
+reg        dbg_ring_dumped;
+reg [47:0] dbg_prev;
+reg  [7:0] dbg_prev_op;
+always @(posedge clk) begin
+    if (!reset_n) begin
+        dbg_ring_n <= 0;
+        dbg_ring_dumped <= 0;
+    end else if (i_first) begin
+        if (CS != dbg_prev[47:32] || EIP - dbg_prev[31:0] > 32'd16 && dbg_prev[31:0] - EIP > 32'd16) begin
+            dbg_ring[dbg_ring_n] <= {dbg_prev, dbg_prev_op, CS, EIP, EFLAGS[17], 7'd0};
+            dbg_ring_n <= dbg_ring_n + 1'b1;
+        end
+        dbg_prev <= {CS, EIP};
+        dbg_prev_op <= i.opcode;
+    end
+    if (reset_n && uc_addr == 12'h890 && uc_addr_d != 12'h890 && !EFLAGS[17]) begin
+        if ({CS, EIP} != dbg_fault_at || dbg_fault_rep != 4'd8)
+            $display("%0t: PM FAULT CS:EIP=%0x:%0x SIGMA=%08x TMPF=%08x EFL=%08x op=%s%02x modrm=%02x pe=%0d pfx=%0d replock=%0d d32=%0d a32=%0d len=%0d imm=%08x",
+                     $time, CS, EIP, SIGMA, TMPF, EFLAGS, i.has_0f ? "0f " : "", i.opcode, i.modrm, CR0[0],
+                     i.prefix_count, i.rep_lock, i.data32, i.addr32, i.length, i.immediate);
+        dbg_fault_rep <= {CS, EIP} != dbg_fault_at ? 4'd1 : (dbg_fault_rep == 4'd8 ? 4'd8 : dbg_fault_rep + 4'd1);
+        dbg_fault_at <= {CS, EIP};
+        if (SIGMA[7:0] == 8'd6 && !dbg_ring_dumped && i.opcode != 8'ha6) begin
+            dbg_ring_dumped <= 1;
+            for (int k = 0; k < 256; k++) begin
+                automatic logic [111:0] e = dbg_ring[8'(dbg_ring_n + k)];
+                $display("JUMP %3d %04x:%08x op=%02x -> %04x:%08x%s", k, e[111:96], e[95:64], e[63:56],
+                         e[55:40], e[39:8], e[7] ? " vm" : "");
+            end
+        end
+    end
+end
+// synthesis translate_on
 
 // CR3 register update
 always_ff @(posedge clk) begin
