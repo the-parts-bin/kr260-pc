@@ -1,0 +1,16 @@
+Vivado 2026.1 rejects 'input logic' ports without a net type under
+`default_nettype none (an implicit net of type none); upstream builds with
+2024.2. The file's own `default_nettype wire at its end stays.
+
+diff --git a/data_access.sv b/data_access.sv
+index 2f17678..081ad88 100644
+--- a/data_access.sv
++++ b/data_access.sv
+@@ -3,7 +3,6 @@
+ // Direct loads, microcode reads, RMW and direct stores through the L1 probe port and sidecar TLB
+ //
+ `include "z486_platform.svh"
+-`default_nettype none
+ module data_access
+     import z486_pkg::*;
+ (

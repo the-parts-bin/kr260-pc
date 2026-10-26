@@ -62,6 +62,10 @@
 #                    the AT board with z386 (CPU=386, docs/M5.md): the IBM
 #                    5170 BIOS (roms/pc, user-supplied), the Bochs VGABIOS
 #                    (out/at386)
+#   make at486 [AT486_MS=20000] [AT486_BIOS=...] [AT486_ARGS="--hd IMG ..."]
+#                    the AT board with z486 (CPU=486, docs/M6.md): the
+#                    Phoenix BIOS, the XTIDE BIOS, the Bochs VGABIOS
+#                    (out/at486)
 #   make xt-vga [VGA_MS=12000]
 #                    the XT with the VGA (HAS_VGA) and the Bochs VGABIOS
 #                    (LGPL, from MartyPC), booting FreeDOS (out/xtv)
@@ -114,7 +118,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: serial sb at-test at-dos at386 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: serial sb at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -598,6 +602,32 @@ at386: obj/at386/Vtb_at $(FONT) $(VGABIOS)
 	mkdir -p out/at386
 	cd obj/at386 && ./Vtb_at --rom $(AT_BIOS)@f0000 --rom $(VGABIOS)@c0000 \
 		--font $(FONT) --ms $(AT386_MS) --frames ../../out/at386 --every 50
+
+# The AT board with z486 (CPU=486, docs/M6.md): its sources as its own
+# build lists them (boards/common/rtl_sources.f; module names as z386's,
+# so never both), the Phoenix BIOS (the IBM one wants a 6-8 MHz 286)
+Z486     := $(CACHE)/z486
+Z486_RTL = $(addprefix $(Z486)/,$(filter-out boards/%,$(shell cat $(Z486)/boards/common/rtl_sources.f 2>/dev/null))) \
+	$(ROOT)/machines/at/z386_atbus.sv
+Z486_ROMS = $(Z486)/ucode.hex $(Z486)/pla_entry_rom.hex $(Z486)/pla_group_entry.hex $(Z486)/x87/x87_ucode.mem
+AT486_BIOS ?= $(abspath $(ROOT)/roms/pc/at-phoenix-a286-101.rom)
+AT486_MS ?= 20000
+$(Z486)/boards/common/rtl_sources.f:
+	$(ROOT)/scripts/fetch.sh z486
+obj/at486/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(VERILATOR_NEW)
+	mkdir -p obj/at486
+	cp $(Z486_ROMS) obj/at486/
+	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
+		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GDDR_KB=1024 \
+		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at486 \
+		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
+		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+
+at486: obj/at486/Vtb_at $(FONT) $(VGABIOS) $(XUB_AT)
+	mkdir -p out/at486
+	cd obj/at486 && ./Vtb_at --rom $(AT486_BIOS)@f0000 --rom $(XUB_AT)@c8000 --rom $(VGABIOS)@c0000 \
+		--font $(FONT) --ms $(AT486_MS) --frames ../../out/at486 --every 50 $(AT486_ARGS)
 
 DECDIFF_CYCLES ?= 2000000
 z386-netlist: $(ZROM)/u/Vtb_ucode_diff $(ZROM)/d/Vtb_decoder_diff

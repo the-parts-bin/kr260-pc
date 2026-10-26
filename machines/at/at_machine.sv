@@ -1,7 +1,9 @@
 // IBM PC/AT (5170) class machine (docs/M4.md): the SPK286 80286 core
 // (cache/spk286, MIT) on a 16-bit system bus; or (CPU=386, docs/M5.md) z386
 // (cache/z386, rtl/cpu/z386; Apache-2.0) on the same board, as a 386SX:
-// its doublewords as 16-bit cycles through machines/at/z386_atbus.sv.
+// its doublewords as 16-bit cycles through machines/at/z386_atbus.sv; or
+// (CPU=486, docs/M6.md) z486 (cache/z486, Apache-2.0), whose bus is z386's,
+// through the same bridge.
 //
 // The CPU, RAM, the ROMs, and the AT system board's chips: two 8259s in
 // cascade (KF8259; master 20h, slave A0h on its IRQ2), the 8254 timer
@@ -59,7 +61,7 @@
 
 module at_machine #(
     parameter int OSC_DIV = 4,          // clk = OSC_DIV x 14.31818 MHz
-    parameter int CPU = 286,            // 286: SPK286; 386: z386
+    parameter int CPU = 286,            // 286: SPK286; 386: z386; 486: z486
     parameter real CPU_MHZ = 8.0,       // the CPU's bus clock (the 5170: 6 or 8)
     parameter real BUS_MHZ = 8.0,       // the ISA bus clock (I/O, the cards)
     parameter int RAM_BYTES = 655360,
@@ -68,7 +70,7 @@ module at_machine #(
     // CMOS 10h, the floppy drives: the controller model behaves as an 80-track
     // drive, which PhoenixBIOS detects (a 1.44M drive, 40h); the IBM 5170 BIOS
     // (1985) knows no 3.5" drives (360K, 10h)
-    parameter logic [7:0] FLOPPY_TYPES = CPU == 386 ? 8'h40 : 8'h10
+    parameter logic [7:0] FLOPPY_TYPES = CPU >= 386 ? 8'h40 : 8'h10
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -244,7 +246,55 @@ module at_machine #(
             cpu_rst_cnt <= cpu_rst_cnt - 1'b1;
 
     generate
-    if (CPU == 386) begin : g_386
+    if (CPU == 486) begin : g_486
+        wire [31:2] z_addr;
+        wire  [3:0] z_be;
+        wire  [7:0] z_burst;
+        wire [31:0] z_dout, z_din;
+        wire        z_valid, z_ready, z_write, z_io, z_inta, z_resp;
+        wire [15:0] z_cs;
+        wire [31:0] z_eip;
+        wire        z_pe, z_vm;
+        // Lines come as bursts of words (no whole-line responses); no x87 yet
+        z486 #(.PROTECT_UMA_ROM(1), .ENABLE_X87(0)) cpu (
+            .clk(clk), .reset_n(!cpu_rst),
+            .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
+            .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
+            .din(z_din), .line_din(128'd0), .dout(z_dout),
+            .valid(z_valid), .ready(z_ready), .write(z_write), .io(z_io),
+            .resp_valid(z_resp), .line_resp_valid(1'b0),
+            .intr(intr), .nmi(1'b0), .inta(z_inta), .x87_ferr(), .x87_ignne(1'b0),
+            .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
+            .a20_enable(a20), .cpu_speed_sel(3'd0),
+            .fast_off_req(1'b0), .cache_off_req(1'b0), .x87_off_req(1'b0),
+            .single_step(1'b0),
+            .dbg_CS(z_cs), .dbg_EIP(z_eip), .dbg_CS_base(), .dbg_pe(z_pe), .dbg_vm(z_vm), .dbg_x87_state(),
+            .triple_fault_reset(cpu_shutdown)
+        );
+        // synthesis translate_off
+        // Where the CPU is, every 2^20 clocks (about 18 ms)
+        logic [19:0] z_sample;
+        always_ff @(posedge clk) begin
+            z_sample <= z_sample + 1'b1;
+            if (z_sample == 0)
+                $display("CPU CS:EIP=%04x:%08x pe=%0d vm=%0d bus: valid=%0d ready=%0d addr=%08x be=%x io=%0d wr=%0d inta=%0d burst=%0d",
+                         z_cs, z_eip, z_pe, z_vm, z_valid, z_ready, {z_addr, 2'b00}, z_be, z_io, z_write, z_inta, z_burst);
+        end
+        // synthesis translate_on
+        z386_atbus bridge (
+            .clk(clk), .rst(cpu_rst),
+            .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
+            .z_valid(z_valid), .z_write(z_write), .z_io(z_io), .z_inta(z_inta),
+            .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
+            .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
+            .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
+            .hold_request(dma_hrq), .hlda(dma_hlda)
+        );
+        assign halted = 0;
+        assign queue_count = 4'd1;
+        assign data_oe = bus_write;
+        assign bus_lock = 0;
+    end else if (CPU == 386) begin : g_386
         wire [31:2] z_addr;
         wire  [3:0] z_be;
         wire  [7:0] z_burst;

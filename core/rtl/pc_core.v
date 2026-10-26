@@ -274,6 +274,7 @@ module pc_core (
 
     // PC_AT (make MACHINE=at): the AT with SPK286 and the VGA (docs/M4.md)
     // PC_386 (make MACHINE=386): the same board with z386 (docs/M5.md)
+    // PC_486 (make MACHINE=486): with z486 (docs/M6.md)
     // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
     // microcode images added to the project by name
     // PC_EGA / PC_VGA (make EGA=1 / VGA=1): the EGA or the VGA in place of
@@ -294,6 +295,8 @@ module pc_core (
     // the top 128K to the ROM); MACH_CFG0[31:16] sets how much of it the
     // machine has (pc-run --memory)
     at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
+`elsif PC_486
+    at_machine #(.OSC_DIV(4), .CPU(486), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `else
     at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
 `endif

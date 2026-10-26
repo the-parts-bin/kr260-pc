@@ -26,7 +26,7 @@ singlestep/80386 git https://github.com/SingleStepTests/80386.git 459d49fbe6280e
 singlestep/80386_protected git https://github.com/nand2mario/SingleStepTests_80386_protected.git a29bc96a35af205ca148027f280d0789dee34b6e
 
 # 80486 core with x87 (successor of z386). Same licence split.
-z486   git   https://github.com/nand2mario/z486.git   825118543e3b00cf8d176804fd2c29ea0759ef83
+z486   git   https://github.com/nand2mario/z486.git   62ae68e3c4c13e7d69cd1cc619b2b8fe26c1841c
 
 # PCXT_MiSTer (GPL-3.0; the parts used here are MIT): the MCL86 8088/8086
 # core (Ted Fried, refactored by Marcus Andrade) and the KFPC-XT chipset

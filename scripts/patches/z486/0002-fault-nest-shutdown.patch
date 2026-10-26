@@ -1,0 +1,118 @@
+A fault that recurs while it is being delivered, with no instruction
+completed in between, shuts down (triple-fault reset). An INT n past the
+IDT limit (not checked) reads a zero gate from the table's base and
+faults on it for ever, never reaching #DF: the PhoenixBIOS A286 returns
+from INT 15h AH=87h through an IDT of limit 0 and INT 0 (z386 in this
+repository has the same guard). Test: tests/programs/idt_limit_triple.
+
+diff --git a/tests/programs/idt_limit_triple.asm b/tests/programs/idt_limit_triple.asm
+new file mode 100644
+index 0000000..057adb0
+--- /dev/null
++++ b/tests/programs/idt_limit_triple.asm
+@@ -0,0 +1,38 @@
++; idt_limit_triple.asm - INT n past the IDT limit in protected mode shuts
++; down (the PhoenixBIOS A286 returns from INT 15h AH=87h this way): an IDT
++; of limit 0, INT 0: #GP(2), #GP again for vector 13 (#DF), then a fault
++; delivering #DF: triple fault, reset.
++
++BITS 16
++org 0
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov ax, 1
++    lmsw ax
++    jmp 0x08:pm16
++pm16:
++    mov ax, 0x10
++    mov ss, ax
++    mov ds, ax
++    lidt [cs:idt_desc]
++    int 0
++
++    ; A working triple-fault detector never reaches this path.
++    mov al, 0xff
++    mov dx, 0xe0
++    out dx, al
++    hlt
++
++align 8
++gdt:
++    dq 0
++    dw 0xffff, 0x0000, 0x9a00, 0x0000   ; 16-bit code, base 0
++    dw 0xffff, 0x0000, 0x9200, 0x0000   ; 16-bit data, base 0
++gdt_desc:
++    dw 3 * 8 - 1
++    dd gdt
++idt_desc:
++    dw 0
++    dd 0
+diff --git a/tests/programs/idt_limit_triple.json b/tests/programs/idt_limit_triple.json
+new file mode 100644
+index 0000000..39fe9c9
+--- /dev/null
++++ b/tests/programs/idt_limit_triple.json
+@@ -0,0 +1,18 @@
++{
++  "asm": "idt_limit_triple.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "expect_triple_fault": true,
++  "cycles": 2000
++}
+diff --git a/z486.sv b/z486.sv
+index e481979..3eb3753 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -2419,9 +2419,37 @@ event_control #(.ENABLE_X87(ENABLE_X87)) event_control_inst (
+     // Debug and board
+     .dbg_first_done(dbg_first_done),
+     .debug_ip(debug_ip),
+-    .triple_fault_reset(triple_fault_reset)
++    .triple_fault_reset(triple_fault_event)
+ );
+ 
++// A fault that recurs while it is being delivered, with no instruction
++// completed in between, shuts down as a triple fault does. The #DF logic
++// above needs the faults marked contributory, which not every delivery path
++// does: an INT n past the IDT limit (not checked) reads a zero gate from the
++// table's base and faults on it for ever (the PhoenixBIOS A286 returns to
++// real mode from INT 15h AH=87h through an IDT of limit 0 and INT 0). Five
++// entries to the common delivery routine (890h): more than #GP, #DF.
++wire       triple_fault_event;
++reg  [2:0] fault_nest;
++reg [11:0] fault_nest_uc_d;
++reg        fault_nest_shutdown;
++always_ff @(posedge clk) begin
++    fault_nest_uc_d <= uc_addr;
++    fault_nest_shutdown <= 1'b0;
++    if (!reset_n)
++        fault_nest <= 3'd0;
++    else if (boundary_point)
++        fault_nest <= 3'd0;
++    else if (uc_addr == 12'h890 && fault_nest_uc_d != 12'h890) begin
++        if (fault_nest == 3'd4) begin
++            fault_nest_shutdown <= 1'b1;
++            fault_nest <= 3'd0;
++        end else
++            fault_nest <= fault_nest + 3'd1;
++    end
++end
++assign triple_fault_reset = triple_fault_event || fault_nest_shutdown;
++
+ assign uc_alu_src       = uc[36:31];  // ABCDEF: ALU source / jump offset
+ assign uc_dest          = uc[30:24];  // GHIJKLM: destination
+ assign uc_source        = uc[23:18];  // NOPQRS: source

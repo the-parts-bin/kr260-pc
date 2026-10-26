@@ -119,6 +119,7 @@ if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
 # our z386.sv and caches (rtl/cpu/z386) with upstream's other files, its
 # microcode image (loaded by name with $readmemh; Intel's, so not in the
 # repository)
+set cpu_inc [list $cache/z386]
 if {[info exists ::env(PC_386)] && $::env(PC_386) == 1} {
     set z386 $cache/z386
     if {![file exists $z386/ucode.hex]} {
@@ -131,6 +132,28 @@ if {[info exists ::env(PC_386)] && $::env(PC_386) == 1} {
         $top/machines/at/z386_atbus.sv $z386/ucode.hex] [glob $z386/*.svh]]
     lappend defines PC_386
 }
+# The 486 on the AT board (PC_486=1 from make MACHINE=486, docs/M6.md):
+# z486 as its own build lists its sources (they share module names with
+# z386's: one or the other), with its Xilinx RAM and DSP forms
+# (Z486_XILINX); its microcode and PLA images loaded by name
+if {[info exists ::env(PC_486)] && $::env(PC_486) == 1} {
+    set z486 $cache/z486
+    if {![file exists $z486/boards/common/rtl_sources.f]} {
+        error "$z486 missing: run scripts/fetch.sh z486"
+    }
+    set srcs {}
+    foreach f [split [string trim [read [open $z486/boards/common/rtl_sources.f]]] "\n"] {
+        set f [string trim $f]
+        if {$f ne "" && ![string match boards/* $f]} { lappend srcs $z486/$f }
+    }
+    add_files -norecurse [concat $srcs [list $top/machines/at/z386_atbus.sv $z486/ucode.hex \
+        $z486/pla_entry_rom.hex $z486/pla_group_entry.hex $z486/x87/x87_ucode.mem] \
+        [glob $z486/*.svh $z486/x87/*.svh] [list $z486/x87/x87_logexp_rom.sv]]
+    # (included by x87_control.sv, not compiled alone)
+    set_property file_type {Verilog Header} [get_files $z486/x87/x87_logexp_rom.sv]
+    lappend defines PC_486 Z486_XILINX=1
+    set cpu_inc [list $cache/z486 $cache/z486/x87]
+}
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
     lappend defines PC_EGA
@@ -142,7 +165,8 @@ if {[info exists ::env(PC_VGA)] && $::env(PC_VGA) == 1} {
 if {[llength $defines]} {
     set_property verilog_define $defines [current_fileset]
 }
-set_property include_dirs [list $cache/spk286/rtl $cache/z386 $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
+# (z386 and z486 have headers of the same names: the machine's CPU only)
+set_property include_dirs [list $cache/spk286/rtl {*}$cpu_inc $top/rtl/video/cga $top/sim/out/ucode $kf/KF8259/HDL $kf/KF8253/HDL $kf/KF8255/HDL $kf/KF8237/HDL] \
     [current_fileset]
 # Written for Quartus, which takes SystemVerilog constructs in .v files
 set_property file_type SystemVerilog [get_files [list $top/rtl/storage/floppy.v \

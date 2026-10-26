@@ -8,7 +8,8 @@ all: bitstream
 
 # IMPL_STRATEGY=...: see scripts/build.tcl.
 # MACHINE=at: the AT with SPK286 and the VGA (docs/M4.md); MACHINE=386:
-# the same board with z386 (docs/M5.md); otherwise the
+# the same board with z386 (docs/M5.md); MACHINE=486: with z486
+# (docs/M6.md); otherwise the
 # XT: EXACT=1, the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA or
 # the VGA in place of the CGA (docs/M3.md). Changing any recreates the
 # project.
@@ -30,7 +31,7 @@ endif
 
 build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
 	mkdir -p build
-	PC_AT=$(if $(filter at 386,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) \
+	PC_AT=$(if $(filter at 386 486,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486,$(MACHINE)),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) \
 		$(VIVADO) -source $<
 
 project: build/core.xpr
