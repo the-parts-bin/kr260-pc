@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest windisk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test windisk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -107,6 +107,20 @@ $(OUT)/sbtest.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/sbtest/SBTEST.COM
 $(OUT)/sbtest-hd.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/sbtest/SBTEST.COM
 	python3 -I mkdosimg.py $@ --size 32 --mbr $(OUT)/mbr.bin --boot $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/sbtest/,CONFIG.SYS AUTOEXEC.BAT SBTEST.COM E9ECHO.COM)
+
+# The 386 protected-mode test (v86test/v86test.asm): paging, V86 mode, the
+# I/O bitmap, ring 3, as Windows' 386 enhanced mode uses them; run from
+# AUTOEXEC on a 360K floppy
+v86test: $(OUT)/v86test.img
+
+$(OUT)/v86test.img: v86test/v86test.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/v86test && mkdir -p $(OUT)/v86test
+	nasm -f bin -o $(OUT)/v86test/V86TEST.COM $<
+	nasm -f bin -o $(OUT)/v86test/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/v86test/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nV86TEST\r\n' > $(OUT)/v86test/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/v86test/,CONFIG.SYS AUTOEXEC.BAT V86TEST.COM E9ECHO.COM)
 
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \

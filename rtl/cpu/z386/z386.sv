@@ -78,6 +78,7 @@ wire [31:0] dbg_addr = {addr, 2'b0};  // Debug: full 32-bit address
 
 reg [31:0] CR0, CR2, CR3;
 reg [31:0] DR6, DR7;
+localparam DEST_DR7 = 7'h19;     // (as z486; z386_pkg has DR6 only)
 reg [31:0] EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI;
 reg [31:0] EIP = 32'h0000FFF0;      // Architectural IP (next instruction) - reset vector
 wire [15:0] AX = EAX[15:0];
@@ -227,7 +228,8 @@ wire       i_entry_raw = (i_rni || i_rni_delay || ~uc_active) && ~halted && !sta
 assign     i_entry = i_entry_raw && !any_fault;
 
 // i_pop: actually pop the instruction queue
-wire       interrupt_at_boundary = i_rni_delay && interrupt_pending && !single_step;
+wire       tf_trap_pending;         // a single-step trap at this boundary (below)
+wire       interrupt_at_boundary = i_rni_delay && (interrupt_pending || tf_trap_pending) && !single_step;
 assign     i_pop = init_cycle && !stall && !page_fault && !interrupt_at_boundary && !q_flush;
 
 wire       core_live = !halted && uc_active && !fault_suppress_delay_slot && !interrupt_entry;
@@ -833,6 +835,18 @@ wire iack_busop = uc_p_iack;        // IACK bus operation (interrupt acknowledge
 wire nmi_edge = nmi && !nmi_prev && !nmi_blocked;
 wire nmi_request_active = nmi_pending || nmi_edge;
 wire interrupt_pending = nmi_request_active || (intr_pending && EFLAGS[9]);
+
+// Single-step (as z486): TF at an instruction's start traps (#DB, vector 1)
+// when it completes, ahead of NMI and INTR; not after INT n, INT3 or INTO
+// taken (their handlers start with TF clear), MOV SS or POP SS; not when it
+// faults (the trap follows when it runs again). The microcode at 93Fh sets
+// DR6.BS and delivers it.
+localparam [11:0] UADDR_SINGLE_STEP = 12'h93F;
+reg  tf_active;
+wire tf_trap_suppress = !i.has_0f && (i.opcode == 8'hCC || i.opcode == 8'hCD ||
+                                      (i.opcode == 8'hCE && EFLAGS[11]) || i.opcode == 8'h17 ||
+                                      (i.opcode == 8'h8E && i.modrm[5:3] == 3'd2));
+assign tf_trap_pending = tf_active && !tf_trap_suppress;
 wire nmi_accept_boundary = i_rni_delay && !stall && !page_fault &&
                            nmi_request_active && !single_step;
 
@@ -1467,6 +1481,9 @@ assign div_overflow = (div_first_cycle && uc_exec && (
 )) || idiv2_overflow;
 
 // Relative jump condition evaluator: returns true when relative jump should be taken
+wire instr_is_io = !i.has_0f && (i.opcode[7:2] == 6'b111001 || i.opcode[7:2] == 6'b111011 ||
+                                  i.opcode[7:2] == 6'b011011);   // E4-E7, EC-EF, 6C-6F
+
 function automatic logic is_reljump_taken(input [6:0] aluop);
     case (aluop)
         ALUJMP_JNcond:  is_reljump_taken = !check_condition(i.opcode[3:0]);
@@ -1488,7 +1505,10 @@ function automatic logic is_reljump_taken(input [6:0] aluop);
         ALUJMP_JMISC2:  is_reljump_taken = misc2_flag;
         ALUJMP_JNERRC:  is_reljump_taken = !error_code_flag;
         ALUJMP_JNT:     is_reljump_taken = EFLAGS[14];
-        ALUJMP_JIO_OK:  is_reljump_taken = !pe || cpl <= EFLAGS[13:12]; // JIO_OK: CPL <= IOPL
+        // JIO_OK: CPL <= IOPL. For IN, OUT, INS and OUTS in V86 mode never:
+        // the I/O bitmap decides whatever IOPL is (the IOPL-sensitive CLI,
+        // STI, PUSHF, POPF, INT and IRET share the test)
+        ALUJMP_JIO_OK:  is_reljump_taken = !pe || (cpl <= EFLAGS[13:12] && !(EFLAGS[17] && instr_is_io));
         ALUJMP_JMP:     is_reljump_taken = 1'b1;                // Unconditional jump
         ALUJMP_JNOINT:  is_reljump_taken = !interrupt_pending;  // Jump if NO interrupt
         ALUJMP_JNBUSY:  is_reljump_taken = 1'b1;                // FPU busy — always taken (no FPU)
@@ -1659,7 +1679,9 @@ always_comb begin
         uaddr_now = ss_fault_r ? UADDR_STACK_FAULT : UADDR_GENERAL_FAULT1;
 
     if (i_rni_delay && !stall && !page_fault) begin
-        if (nmi_request_active && !single_step)
+        if (tf_trap_pending && !single_step)
+            uaddr_now = UADDR_SINGLE_STEP;
+        else if (nmi_request_active && !single_step)
             uaddr_now = UADDR_NMI;
         else if (intr_pending && EFLAGS[9] && !single_step && !inhibit_interrupts)
             uaddr_now = UADDR_HARDWARE_IRQ;
@@ -1686,6 +1708,7 @@ always_ff @(posedge clk) begin
         debug_ip <= 32'h0;
         gate_in_progress <= 1'b0;
         interrupt_entry <= 1'b0;
+        tf_active <= 1'b0;
     end else begin
         // Commit the same next address that is launched to the ROM.
         uaddr <= uaddr_now;
@@ -1792,9 +1815,22 @@ always_ff @(posedge clk) begin
                 uc_active <= 1'b0;
         end
 
+        // Single-step: TF as the instruction starts (its pop may share the
+        // clock with the last one's end); nothing if it faults
+        if (i_rni_delay && !stall && !page_fault)
+            tf_active <= 1'b0;
+        if (i_pop)
+            tf_active <= EFLAGS[8];
+        if (any_fault)
+            tf_active <= 1'b0;
+
         // Interrupt recognition at instruction completion. MUST be last in the always_ff
         if (i_rni_delay && !stall && !page_fault) begin
-            if (nmi_request_active && !single_step) begin
+            if (tf_trap_pending && !single_step) begin
+                uc_active <= 1'b1;
+                interrupt_entry <= 1'b1;
+                init_cycle <= 1'b0;
+            end else if (nmi_request_active && !single_step) begin
                 uc_active <= 1'b1;
                 interrupt_entry <= 1'b1;
                 init_cycle <= 1'b0;
@@ -2539,6 +2575,7 @@ always_ff @(posedge clk) begin
             end
 
             DEST_DR6: DR6 <= dest_value;
+            DEST_DR7: DR7 <= dest_value;
 
             // Paging-related destinations (NOP for now)
             DEST_PAGER5: ; // Page cache register - paging-related, NOP
