@@ -30,6 +30,7 @@ module fdc_bridge (
     input  wire  [15:0] mgmt_readdata,
 
     // Disk mailbox, machine side
+    output logic        m_lock,         // the mailbox for a sector (blk_arb)
     output logic        m_req,
     output logic        m_write,
     output logic  [1:0] m_dev,
@@ -48,6 +49,10 @@ module fdc_bridge (
         S_WR_COPY, S_WR_REQ, S_WR_WAIT, S_DONE
     } state_t;
     state_t st;
+    // The mailbox and its buffer, from a sector's request (or its copy in)
+    // until it is in the controller (or out)
+    assign m_lock = st == S_RD_REQ || st == S_RD_WAIT || st == S_RD_COPY ||
+                    st == S_WR_COPY || st == S_WR_REQ || st == S_WR_WAIT;
 
     logic [31:0] media_d [2];       // last parameters written
     logic        cfg_drive;
@@ -146,8 +151,8 @@ module fdc_bridge (
                 st <= S_DONE;
         end
 
-        // Write: FIFO into the mailbox buffer, then out
-        S_WR_COPY: begin
+        // Write: FIFO into the mailbox buffer (once the mailbox is ours), then out
+        S_WR_COPY: if (m_idle || i != 0) begin
             // mgmt_readdata shows the FIFO's head (a cycle late); a read
             // pulse takes it, and the next head shows two cycles later
             if (ph == 0) begin

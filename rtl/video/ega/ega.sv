@@ -41,7 +41,8 @@
 // other write to 3x8h locks them again), segment select (3CDh, usable once
 // the KEY has been set), the sequencer's 6 and 7, the CRTC's 30h-37h (33h
 // and 35h writable without the KEY, 35h's bits but 4 and 7 under 11h's
-// protection), the attribute controller's 16h. 256K of memory for now:
+// protection), the attribute controller's 16h, the Video Subsystem Enable
+// at 46E8h instead of 3C3h (CRTC 34h bit 3). 256K of memory for now:
 // segments fold onto it, and CRTC 37h reports 256K.
 
 module ega #(
@@ -64,6 +65,9 @@ module ega #(
     input  wire   [7:0] io_wdata,
     output logic  [7:0] io_rdata,
     output logic        io_sel,
+    // ET4000: a write to 46E8h (the Video Subsystem Enable there, CRTC 34h
+    // bit 3: bit 3 enables the card), data on io_wdata
+    input  wire         vse46_wr,
 
     // CPU memory, A0000-BFFFF. mem_sel: the card decodes mem_a (with the
     // RAM enabled); mem_rdata is valid three cycles after mem_rd rises (a
@@ -217,7 +221,7 @@ module ega #(
                         ac_ff <= 0;
                     end
                 10'h3c2: misc <= io_wdata;
-                10'h3c3: if (VGA) vga_en <= io_wdata[0];
+                10'h3c3: if (VGA && !(ET4000 && et_crtc[4][3])) vga_en <= io_wdata[0];
                 10'h3c4: seq_a <= io_wdata[4:0];
                 10'h3c5:
                     if (seq_a < 5)
@@ -278,6 +282,8 @@ module ega #(
                     end else if (io_a == crtc_base + 10)
                         feature <= io_wdata[1:0];
                 endcase
+            if (ET4000 && vse46_wr && et_crtc[4][3])
+                vga_en <= io_wdata[3];
             // Input status 1 resets the attribute controller's flip-flop
             if (io_rd && io_a == crtc_base + 10)
                 ac_ff <= 0;
@@ -888,7 +894,7 @@ module ega #(
                     5'h16: io_rdata = ET4000 ? et_atc16 : 8'h00;
                     default: io_rdata = 8'h00;
                     endcase
-            10'h3c3: io_rdata = {7'd0, vga_en};
+            10'h3c3: if (ET4000 && et_crtc[4][3]) io_sel = 0; else io_rdata = {7'd0, vga_en};
             10'h3c4: io_rdata = {3'b000, seq_a};
             10'h3c5: io_rdata = seq_a < 5 ? seq[seq_a[2:0]] :
                                 ET4000 && seq_a == 5'd6 ? et_seq6 :

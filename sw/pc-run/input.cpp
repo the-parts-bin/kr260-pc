@@ -145,12 +145,14 @@ std::vector<uint8_t> mouse_packet(MouseProtocol proto, MouseState &m)
 			uint8_t(dy & 0x3f),
 		};
 	}
-	// PS/2: Yov Xov Ys Xs 1 M R L, X, Y (9-bit two's complement, +y is up)
-	int dx = take(m.dx, -255, 255), dy = -take(m.dy, -255, 255);
+	// PS/2: Yov Xov Ys Xs 1 M R L, X, Y (9-bit two's complement, +y is
+	// up), the wheel (+towards the user)
+	int dx = take(m.dx, -255, 255), dy = -take(m.dy, -255, 255), dz = -take(m.dz, -127, 127);
 	return {
 		uint8_t((dy < 0) << 5 | (dx < 0) << 4 | 0x08 | m.middle << 2 | m.right << 1 | m.left),
 		uint8_t(dx),
 		uint8_t(dy),
+		uint8_t(dz),
 	};
 }
 

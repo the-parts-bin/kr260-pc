@@ -817,7 +817,7 @@ module xt_machine #(
             .io_wr(sel_egai && (EXACT_CPU ? x_io_wr && cpu_ce_pos : io_wr && wr_cnt == 2)),
             .io_rd(sel_egai && (EXACT_CPU ? x_io_rd : io_rd)),
             .io_a(port[9:0]), .io_wdata(EXACT_CPU ? wr_data_x : wr_data),
-            .io_rdata(ega_io_q), .io_sel(ega_io_sel),
+            .io_rdata(ega_io_q), .io_sel(ega_io_sel), .vse46_wr(1'b0),
             .mem_wr(!sel_mda && (EXACT_CPU ? x_mem_wr && cpu_ce_pos : mem_wr)),
             .mem_rd(!sel_mda && cyc_active && (cyc_type == S_MEMR || cyc_type == S_CODE)),
             .mem_a(cyc_addr), .mem_wdata(EXACT_CPU ? wr_data_x : wr_data),
@@ -908,7 +908,7 @@ module xt_machine #(
     );
 
     // Mailbox clients: 0 the hard disk, 1 the floppy controller
-    logic  [1:0] c_req, c_write, c_done, c_idle, c_we;
+    logic  [1:0] c_lock, c_req, c_write, c_done, c_idle, c_we;
     logic  [1:0] c_dev [2];
     logic  [3:0] c_count [2];
     logic [31:0] c_lba [2];
@@ -919,7 +919,7 @@ module xt_machine #(
         .clk(clk), .rst(rst), .sectors(hd_sectors),
         .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
         .wdata(ide_wdata), .rdata(ide_rdata), .irq(),
-        .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
+        .m_lock(c_lock[0]), .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
         .m_count(c_count[0]), .m_lba(c_lba[0]), .m_done(c_done[0]),
         .m_err(m_blk_err), .m_idle(c_idle[0]), .m_addr(c_addr[0]),
         .m_we(c_we[0]), .m_wdata(c_wdata[0]), .m_rdata(m_blk_rdata)
@@ -972,14 +972,14 @@ module xt_machine #(
         .request(fdc_request), .mgmt_address(fdc_mgmt_addr), .mgmt_fddn(fdc_mgmt_fddn),
         .mgmt_write(fdc_mgmt_wr), .mgmt_writedata(fdc_mgmt_wdata), .mgmt_read(fdc_mgmt_rd),
         .mgmt_readdata(fdc_mgmt_rdata),
-        .m_req(c_req[1]), .m_write(c_write[1]), .m_dev(c_dev[1]), .m_count(c_count[1]),
+        .m_lock(c_lock[1]), .m_req(c_req[1]), .m_write(c_write[1]), .m_dev(c_dev[1]), .m_count(c_count[1]),
         .m_lba(c_lba[1]), .m_done(c_done[1]), .m_err(m_blk_err), .m_idle(c_idle[1]),
         .m_addr(c_addr[1]), .m_we(c_we[1]), .m_wdata(c_wdata[1]), .m_rdata(m_blk_rdata)
     );
 
     blk_arb mb_arb (
         .clk(clk), .rst(rst),
-        .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
+        .c_lock(c_lock), .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
         .c_done(c_done), .c_idle(c_idle), .c_addr(c_addr), .c_we(c_we), .c_wdata(c_wdata),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev), .m_count(m_blk_count),
         .m_lba(m_blk_lba), .m_done(m_blk_done), .m_idle(m_blk_idle),

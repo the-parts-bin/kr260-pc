@@ -21,11 +21,15 @@ std::vector<uint8_t> key_bytes(Scancodes set, unsigned key, bool down);
 
 enum class MouseProtocol {
 	Microsoft,  // 3-byte serial (1200 baud, 7N1), two buttons
-	PS2,        // 3-byte standard PS/2 packet, three buttons
+	PS2,        // for the AT's PS/2 mouse (the 8042's aux port): a 3-byte
+	            // PS/2 packet and the wheel (8-bit, +towards the user, as
+	            // the IntelliMouse's 4th byte); the machine sends the
+	            // guest what its mode asks for
 };
 
 struct MouseState {
 	int dx = 0, dy = 0;     // accumulated motion, +y down (Linux REL_Y)
+	int dz = 0;             // the wheel, +up (Linux REL_WHEEL)
 	bool left = false, right = false, middle = false;
 };
 

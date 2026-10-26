@@ -75,7 +75,8 @@ int main()
 	m.dx = -2;
 	m.dy = 4;     // down, which is -y for PS/2
 	m.right = true;
-	expect("ps2 move", mouse_packet(MouseProtocol::PS2, m), { 0x3a, 0xfe, 0xfc });
+	m.dz = 1;     // the wheel up: -1
+	expect("ps2 move", mouse_packet(MouseProtocol::PS2, m), { 0x3a, 0xfe, 0xfc, 0xff });
 
 	printf("%s\n", failures ? "FAIL" : "PASS");
 	return failures != 0;

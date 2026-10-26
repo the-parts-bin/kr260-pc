@@ -38,6 +38,7 @@ module ata_disk #(
     output logic        irq,
 
     // Disk mailbox, machine side
+    output logic        m_lock,         // the mailbox for a whole command (blk_arb)
     output logic        m_req,
     output logic        m_write,
     output logic  [1:0] m_dev,
@@ -152,12 +153,15 @@ module ata_disk #(
         RD_WAIT,
         PF0, PF1, PF2, PF3, // loading data_word from the buffer
         XFER_IN,        // host reads data (DRQ)
+        WR_START,       // a write command: the mailbox first (BSY), then DRQ
         WR_DATA,        // host writes data (DRQ)
         WR_HI,          // storing the high byte of a written word
         WR_REQ,         // writing sectors
         WR_WAIT
     } state_t;
     state_t st;
+    // The mailbox and its buffer are this command's from start to end
+    assign m_lock = st != IDLE;
 
     logic [27:0] lba;           // next sector to transfer
     logic  [8:0] left;          // sectors left in the command (1..256)
@@ -291,8 +295,8 @@ module ata_disk #(
                 8'h30, 8'h31, 8'hc5: begin              // WRITE SECTORS / MULTIPLE
                     ptr <= 0;
                     chunk <= 0;
-                    status <= ST_DRDY | ST_DSC | ST_DRQ;
-                    st <= WR_DATA;
+                    status <= ST_BSY;
+                    st <= WR_START;
                 end
                 8'h90: begin                            // EXECUTE DEVICE DIAGNOSTIC
                     error <= 8'h01;
@@ -333,8 +337,8 @@ module ata_disk #(
                 endcase
             end
 
-        ID_FILL: begin
-            // Two buffer bytes per word, low byte first
+        ID_FILL: if (m_idle) begin
+            // Two buffer bytes per word, low byte first (the mailbox locked)
             m_we <= 1;
             m_addr <= {id_i[7:0], id_hi};
             m_wdata <= id_hi ? id_word[15:8] : id_word[7:0];
@@ -414,6 +418,12 @@ module ata_disk #(
                 end else begin
                     st <= PF0;
                 end
+            end
+
+        WR_START:
+            if (m_idle) begin
+                status <= ST_DRDY | ST_DSC | ST_DRQ;
+                st <= WR_DATA;
             end
 
         WR_DATA:

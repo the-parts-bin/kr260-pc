@@ -158,6 +158,7 @@ int main(int argc, char **argv)
 	std::string keys;
 	double keys_at = 0;
 	double mouse_at = -1;
+	bool mouse_ps2 = false;     // --ps2: the AT's PS/2 mouse (4-byte reports), not COM1's
 	double save_at = -1;
 	std::string save_file, restore_file;
 	long trace = 0, iotrace = 0;
@@ -199,6 +200,8 @@ int main(int argc, char **argv)
 			restore_file = argv[++i];
 		} else if (a == "--mouse" && more) {
 			mouse_at = atof(argv[++i]);
+		} else if (a == "--ps2") {
+			mouse_ps2 = true;
 		} else if (a == "--wav" && more) {
 			wav = argv[++i];
 		} else if (a == "--sw1" && more) {
@@ -657,11 +660,22 @@ int main(int argc, char **argv)
 		if (mouse_at >= 0 && now_ms >= mouse_at + 40.0 * mouse_n) {
 			bool left = mouse_n / 25 % 2;
 			const int dx = 4, dy = 2;
-			mouse.push_back(uint8_t(0x40 | left << 5 | (dy >> 6 & 3) << 2 | (dx >> 6 & 3)));
-			mouse.push_back(dx & 0x3f);
-			mouse.push_back(dy & 0x3f);
+			if (mouse_ps2) {
+				// a PS/2 packet (+y up) and the wheel
+				mouse.push_back(uint8_t(0x08 | 0x20 | left));
+				mouse.push_back(uint8_t(dx));
+				mouse.push_back(uint8_t(-dy));
+				mouse.push_back(uint8_t(mouse_n % 8 == 0 ? 1 : 0));
+			} else {
+				mouse.push_back(uint8_t(0x40 | left << 5 | (dy >> 6 & 3) << 2 | (dx >> 6 & 3)));
+				mouse.push_back(dx & 0x3f);
+				mouse.push_back(dy & 0x3f);
+			}
 			mouse_n++;
 		}
+#ifdef TB_AT
+		t.mouse_ps2 = mouse_ps2;
+#endif
 		t.mouse_valid = !mouse.empty();
 		t.mouse_data = mouse.empty() ? 0 : mouse.front();
 		if (t.mouse_ready && !mouse.empty())

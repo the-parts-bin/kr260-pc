@@ -111,6 +111,7 @@ module at_machine #(
     input  wire         mouse_valid,
     input  wire   [7:0] mouse_data,
     output logic        mouse_ready,
+    input  wire         mouse_ps2,      // the mouse is on the 8042's aux port (IRQ12), not COM1
 
     // Bytes written to port E9h (the Bochs debug port): test programs'
     // output to the host
@@ -679,7 +680,7 @@ module at_machine #(
     );
     logic fdc_irq, vga_irq;
     assign irq1v = {1'b0, fdc_irq, sb_irq, com1_irq, 1'b0, pic2_int, kbd_irq, pit_irq};
-    assign irq2v = {1'b0, hd_irq, 4'd0, vga_irq, rtc_irq};
+    assign irq2v = {1'b0, hd_irq, 1'b0, aux_irq, 2'd0, vga_irq, rtc_irq};
 
     // 8254
     logic [7:0] pit_q;
@@ -736,12 +737,14 @@ module at_machine #(
 
     // 8042
     logic [7:0] kbc_q;
+    logic       aux_ready, aux_irq, serial_mouse_ready;
     kbc8042 #(.KBD_CLKS(int'(14318.18 * OSC_DIV))) kbc (      // 1 ms
         .clk(clk), .rst(rst),
         .wr(io_wr && !io_wr_d && sel_kbc), .rd(io_rd && sel_kbc), .a2(port[2]),
         .wdata(wr_byte), .rdata(kbc_q),
         .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
-        .irq1(kbd_irq), .a20(a20), .cpu_reset(kbc_reset)
+        .aux_valid(mouse_valid && mouse_ps2), .aux_data(mouse_data), .aux_ready(aux_ready),
+        .irq1(kbd_irq), .irq12(aux_irq), .a20(a20), .cpu_reset(kbc_reset)
     );
 
     // =====================================================================
@@ -765,15 +768,17 @@ module at_machine #(
         if (dma_ack[0]) dma_addr[23:16] = dma_page[7];      // 87h
     end
     // DMA to and from DDR (extended memory past the UltraRAM's): when a
-    // memory read or write command starts at such an address, a byte's
-    // line read or byte write on the DDR port, the 8237 held in its wait
-    // state (READY low) until it is done; a read's byte then comes from the
-    // line
+    // memory read or write command has been on for 16 clocks at such an
+    // address (a write's byte from the device then settled: the UltraRAM
+    // takes it as the command ends), a byte's line read or byte write on
+    // the DDR port, the 8237 held in its wait state (READY low) until it is
+    // done; a read's byte then comes from the line
     wire  [7:0] dma_dev_byte = dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
     wire        dma_in_ddr = DDR_KB != 0 && dma_addr >= DDR_START && {1'b0, dma_addr} < DDR_END;
     logic       dma_ddr_busy, dma_ddr_done;     // this command's DDR access: under way, done
     logic [7:0] dma_ddr_rbyte;
     logic       dma_ddr_cmd;                    // the command was a DDR one (a read's byte)
+    logic [3:0] dma_ddr_settle;                 // clocks of the command before the access
     wire        dma_ready = !(dma_hlda && (!dma_mr_n || !dma_mw_n) && dma_in_ddr && !dma_ddr_done);
     always_ff @(posedge clk) begin
         dma_mr_n_d <= dma_mr_n;
@@ -791,9 +796,13 @@ module at_machine #(
             dma_ddr_busy <= 0;
             dma_ddr_done <= 0;
             dma_ddr_cmd <= 0;
+            dma_ddr_settle <= 0;
         end else if (dma_mr_n && dma_mw_n) begin
             dma_ddr_done <= 0;          // (between commands)
+            dma_ddr_settle <= 0;
             if (dma_mr_n_d) dma_ddr_cmd <= 0;
+        end else if (dma_hlda && dma_in_ddr && !dma_ddr_busy && !dma_ddr_done && dma_ddr_settle != 4'hf) begin
+            dma_ddr_settle <= dma_ddr_settle + 1'b1;
         end else if (dma_hlda && dma_in_ddr && !dma_ddr_busy && !dma_ddr_done) begin
             dma_ddr_req <= 1;
             dma_ddr_busy <= 1;
@@ -869,6 +878,7 @@ module at_machine #(
         .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
         .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
         .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
+        .vse46_wr(port == 16'h46e8 && io_wr && !io_wr_d),
         .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_a(m8_addr), .mem_wdata(wr_byte),
         .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
         .irq(vga_irq),
@@ -927,7 +937,7 @@ module at_machine #(
             hd_irq_on <= 0;
     assign hd_irq = ata_irq && hd_irq_on;
 
-    logic  [1:0] c_req, c_write, c_done, c_idle, c_we;
+    logic  [1:0] c_lock, c_req, c_write, c_done, c_idle, c_we;
     logic  [1:0] c_dev [2];
     logic  [3:0] c_count [2];
     logic [31:0] c_lba [2];
@@ -937,7 +947,7 @@ module at_machine #(
         .clk(clk), .rst(rst), .sectors(hd_sectors),
         .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
         .wdata(ide_wdata), .rdata(ide_rdata), .irq(ata_irq),
-        .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
+        .m_lock(c_lock[0]), .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
         .m_count(c_count[0]), .m_lba(c_lba[0]), .m_done(c_done[0]),
         .m_err(m_blk_err), .m_idle(c_idle[0]), .m_addr(c_addr[0]),
         .m_we(c_we[0]), .m_wdata(c_wdata[0]), .m_rdata(m_blk_rdata)
@@ -976,13 +986,13 @@ module at_machine #(
         .request(fdc_request), .mgmt_address(fdc_mgmt_addr), .mgmt_fddn(fdc_mgmt_fddn),
         .mgmt_write(fdc_mgmt_wr), .mgmt_writedata(fdc_mgmt_wdata), .mgmt_read(fdc_mgmt_rd),
         .mgmt_readdata(fdc_mgmt_rdata),
-        .m_req(c_req[1]), .m_write(c_write[1]), .m_dev(c_dev[1]), .m_count(c_count[1]),
+        .m_lock(c_lock[1]), .m_req(c_req[1]), .m_write(c_write[1]), .m_dev(c_dev[1]), .m_count(c_count[1]),
         .m_lba(c_lba[1]), .m_done(c_done[1]), .m_err(m_blk_err), .m_idle(c_idle[1]),
         .m_addr(c_addr[1]), .m_we(c_we[1]), .m_wdata(c_wdata[1]), .m_rdata(m_blk_rdata)
     );
     blk_arb mb_arb (
         .clk(clk), .rst(rst),
-        .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
+        .c_lock(c_lock), .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
         .c_done(c_done), .c_idle(c_idle), .c_addr(c_addr), .c_we(c_we), .c_wdata(c_wdata),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev), .m_count(m_blk_count),
         .m_lba(m_blk_lba), .m_done(m_blk_done), .m_idle(m_blk_idle),
@@ -1036,10 +1046,12 @@ module at_machine #(
     );
     serial_mouse #(.CLK_HZ(14318180.0 * OSC_DIV)) mouse (
         .clk(clk), .rst(rst),
-        .in_valid(mouse_valid), .in_data(mouse_data), .in_ready(mouse_ready),
+        .in_valid(mouse_valid && !mouse_ps2), .in_data(mouse_data), .in_ready(serial_mouse_ready),
         .dtr(com1_dtr), .rts(com1_rts),
         .rx_valid(m_rx_valid), .rx_data(m_rx_data), .rx_ready(m_rx_ready)
     );
+
+    assign mouse_ready = mouse_ps2 ? aux_ready : serial_mouse_ready;
 
     // =====================================================================
     // Audio: the speaker and the cards as 48 kHz samples

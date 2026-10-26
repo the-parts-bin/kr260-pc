@@ -1,10 +1,13 @@
 // Shares one disk mailbox (machine side, see blk_mailbox) between two
-// clients, e.g. the hard disk and the floppy controller. A client owns the
-// mailbox, request and buffer, from its request until it drops it; the
-// other waits (its m_idle stays low). Between requests the buffer stays with
-// the last owner, which may still be reading it (the hard disk keeps its
-// sectors there while the CPU reads them out). The machine's disk accesses
-// are sequential, so the two never need the buffer at the same time.
+// clients, e.g. the hard disk and the floppy controller. A client locks the
+// mailbox, request and buffer, for a whole operation (c_lock: the hard disk
+// from a command until the CPU has moved the last word, which spans its
+// requests; the floppy from a sector until it is in the controller or on
+// the disk), and only touches the buffer once it has it (c_idle); the other
+// waits meanwhile. Under Windows 95 the two do overlap: the floppy's 32-bit
+// driver runs while the real-mode BIOS is in the middle of a hard disk
+// transfer, and a floppy sector read into the shared buffer then went to
+// the hard disk as its data.
 `default_nettype none
 
 module blk_arb (
@@ -12,6 +15,7 @@ module blk_arb (
     input  wire         rst,
 
     // Clients
+    input  wire   [1:0] c_lock,         // wants or has the mailbox (an operation)
     input  wire   [1:0] c_req,
     input  wire   [1:0] c_write,
     input  wire   [1:0] c_dev [2],
@@ -35,43 +39,43 @@ module blk_arb (
     output logic        m_we,
     output logic  [7:0] m_wdata
 );
-    logic owner;        // client using (or last using) the mailbox
-    logic busy;         // owner's request in progress
+    logic owner;        // client with the mailbox (or the last one)
+    logic locked;       // owner has it
 
     always_ff @(posedge clk) begin
-        if (!busy) begin
-            if (c_req[0] && m_idle) begin
+        if (!locked) begin
+            if (c_lock[0]) begin
                 owner <= 0;
-                busy <= 1;
-            end else if (c_req[1] && m_idle) begin
+                locked <= 1;
+            end else if (c_lock[1]) begin
                 owner <= 1;
-                busy <= 1;
+                locked <= 1;
             end
-        end else if (!c_req[owner]) begin
-            busy <= 0;
+        end else if (!c_lock[owner]) begin
+            locked <= 0;
         end
         if (rst) begin
             owner <= 0;
-            busy <= 0;
+            locked <= 0;
         end
     end
 
-    assign m_req   = busy && c_req[owner];
+    assign m_req   = locked && c_req[owner];
     assign m_write = c_write[owner];
     assign m_dev   = c_dev[owner];
     assign m_count = c_count[owner];
     assign m_lba   = c_lba[owner];
     assign m_addr  = c_addr[owner];
-    assign m_we    = c_we[owner];
+    assign m_we    = locked && c_we[owner];
     assign m_wdata = c_wdata[owner];
 
     always_comb begin
         c_done = 0;
         c_done[owner] = m_done;
-        // A client may raise its request when the mailbox is free and no
-        // one else holds it
-        c_idle[0] = m_idle && (!busy || owner == 0) && !(busy && owner == 1);
-        c_idle[1] = m_idle && (!busy || owner == 1) && !(busy && owner == 0);
+        // A client may use the buffer and raise a request once it has the
+        // mailbox (and the mailbox is idle)
+        c_idle = 0;
+        c_idle[owner] = locked && m_idle;
     end
 endmodule
 

@@ -332,10 +332,11 @@ int main(int argc, char **argv)
 	std::unique_ptr<CmosKeeper> cmos;
 	if (!cmos_path.empty())
 		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies);
-	// MACH_CFG0: the XT's switches and monitor, the AT's extended memory
-	// (0: all the bitstream has)
+	// MACH_CFG0: the XT's switches and monitor, the AT's mouse port (bit 9:
+	// PS/2) and extended memory (0: all the bitstream has)
 	auto cfg0 = [&] {
-		return sw1 | (composite ? 0x100 : 0) | uint32_t(ext_kb > 0 ? ext_kb : 0) << 16;
+		return sw1 | (composite ? 0x100 : 0) | (mouse == MouseProtocol::PS2 ? 0x200 : 0) |
+		       uint32_t(ext_kb > 0 ? ext_kb : 0) << 16;
 	};
 
 	UioShell shell;
@@ -594,6 +595,9 @@ int main(int argc, char **argv)
 				} else if (ev.type == EV_REL && ev.code == REL_Y) {
 					ms.dy += ev.value;
 					mouse_moved = true;
+				} else if (ev.type == EV_REL && ev.code == REL_WHEEL) {
+					ms.dz += ev.value;
+					mouse_moved = true;
 				} else if (ev.type == EV_SYN && mouse_moved) {
 					mouse_report = true;
 				}
@@ -619,10 +623,11 @@ int main(int argc, char **argv)
 		// 1000 (often one axis each); the motion adds up in ms meanwhile, so
 		// a packet carries all of it, with no backlog behind it.
 		constexpr unsigned CHAN_BYTES = 16;     // the channel's FIFO (pc_shell.v)
-		if (mouse_report && use_mouse && to_mouse.empty() && (st >> 8 & 0xff) >= CHAN_BYTES - 3) {
+		const unsigned report = mouse == MouseProtocol::PS2 ? 4 : 3;
+		if (mouse_report && use_mouse && to_mouse.empty() && (st >> 8 & 0xff) >= CHAN_BYTES - report) {
 			for (uint8_t b : mouse_packet(mouse, ms))
 				to_mouse.push_back(b);
-			mouse_moved = ms.dx || ms.dy;
+			mouse_moved = ms.dx || ms.dy || (mouse == MouseProtocol::PS2 && ms.dz);
 			mouse_report = mouse_moved;
 		}
 

@@ -305,7 +305,7 @@ module pc_core (
         .peek_addr(m_peek_addr), .peek_data(m_peek_data),
         .sw1(m_cfg0[7:0]), .ext_kb(m_cfg0[31:16]),
         .kbd_valid(m_in_valid[0]), .kbd_data(m_in_data[7:0]), .kbd_ready(kbd_ready),
-        .mouse_valid(m_in_valid[1]), .mouse_data(m_in_data[15:8]), .mouse_ready(mouse_ready),
+        .mouse_valid(m_in_valid[1]), .mouse_data(m_in_data[15:8]), .mouse_ready(mouse_ready), .mouse_ps2(m_cfg0[9]),
         .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
