@@ -312,11 +312,12 @@ int main(int argc, char **argv)
 	ticks(10);
 	check(L() == 0 && R() == 0, "D3: speaker off mutes the DAC");
 
-	// FM through the mixer
-	t->fm = 8000;
+	// FM through the mixer, in stereo (an OPL3's channels)
+	t->fm_l = 8000;
+	t->fm_r = -8000;
 	ticks(10);
-	snprintf(what, sizeof what, "FM: %d", L());
-	check(L() > 3000 && L() == R(), what);
+	snprintf(what, sizeof what, "FM: %d, %d", L(), R());
+	check(L() > 3000 && R() == -L(), what);
 	wr(0x4, 0x26);
 	wr(0x5, 0x0e);
 	ticks(10);

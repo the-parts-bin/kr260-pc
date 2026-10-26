@@ -1,0 +1,13 @@
+afifo.v sets `default_nettype none and leaves it set: files compiled after
+it in the same unit (jtopl's, in Vivado's order) then fail. Reset it at
+the end, as the OPL3's other files do.
+
+diff --git a/rtl/soc/sound/opl3/afifo.v b/rtl/soc/sound/opl3/afifo.v
+index 7886324..bbcba3e 100644
+--- a/rtl/soc/sound/opl3/afifo.v
++++ b/rtl/soc/sound/opl3/afifo.v
+@@ -813,3 +813,4 @@ module afifo #(
+ `endif
+ // }}}
+ endmodule
++`default_nettype wire

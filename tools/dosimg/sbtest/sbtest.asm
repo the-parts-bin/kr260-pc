@@ -9,6 +9,11 @@
 ;   AUTO n t            auto-init blocks of 0.2 s, the fourth ended by DAh:
 ;                       interrupts (4), ticks (14)
 ;   AFTER n             interrupts in the half second after (0)
+;   XREAD n t           a single-cycle block of 0.1 s played from 2 MB (DMA
+;                       from extended memory, copied there with INT 15h
+;                       AH=87h): interrupts (1), ticks (2)
+;   XWRITE xx           the DSP's E2h byte (for A5h, the first after a reset:
+;                       DD) written by DMA to 2 MB + 100h, read back
 ;   END
         org 100h
 
@@ -176,6 +181,62 @@ BLOCK   equ 2198                ; auto-init blocks: 0.2 s
         call hex
         call newline
 
+        ; Extended memory: the tone's first 0.1 s copied to 2 MB, played
+        ; from there
+        mov ax, [buf_seg]
+        mov dx, 0
+        mov bx, XBUF >> 16
+        mov si, 0
+        mov cx, XLEN / 2
+        call xmove
+        mov al, 49h             ; single, read, channel 1
+        mov cx, XLEN
+        mov bl, XBUF >> 16
+        xor di, di
+        call dma_setup_x
+        mov word [irqs], 0
+        call ticks
+        mov [t0], ax
+        mov al, 14h
+        call dsp_wr
+        mov ax, XLEN - 1
+        call dsp_wr16
+        mov bx, 1
+        mov cx, 20
+        call wait_irqs
+        mov dx, s_xread
+        call result
+
+        ; E2h: the DSP writes its byte by DMA to 2 MB + 100h
+        mov al, 45h             ; single, write, channel 1
+        mov cx, 1
+        mov bl, XBUF >> 16
+        mov di, 100h
+        call dma_setup_x
+        mov al, 0E2h
+        call dsp_wr
+        mov al, 0A5h
+        call dsp_wr
+        call ticks
+        mov si, ax
+.e2w:   call ticks
+        sub ax, si
+        cmp ax, 2
+        jb .e2w
+        mov ax, XBUF >> 16      ; 2 MB + 100h -> the buffer's start
+        mov dx, 100h
+        mov bx, [buf_seg]
+        mov si, 0
+        mov cx, 1
+        call xmove_back
+        mov dx, s_xwrite
+        call puts
+        mov es, [buf_seg]
+        mov al, [es:0]
+        xor ah, ah
+        call hex
+        call newline
+
         mov al, 0D3h            ; speaker off
         call dsp_wr
         mov al, 5               ; mask channel 1
@@ -237,6 +298,70 @@ ticks:  push es
         mov es, ax
         mov ax, [es:6Ch]
         pop es
+        ret
+
+; INT 15h AH=87h: CX words from linear AX:DX (AX the bits 23-16: page) to
+; BX (page) : SI; xmove: from buf_seg:DX (AX the segment) to BX:SI
+xmove:  push cx
+        push ax
+        mov cl, 4
+        pop ax
+        push ax
+        shl ax, cl
+        add dx, ax              ; (buf_seg is 64K aligned: its low bits 0)
+        pop ax
+        mov cl, 12
+        shr ax, cl
+        pop cx
+xmove_back:
+        push es
+        mov [gdt_src + 2], dx
+        mov [gdt_src + 4], al
+        mov [gdt_dst + 2], si
+        mov [gdt_dst + 4], bl
+        cmp bx, XBUF >> 16
+        je .go
+        ; (to conventional memory: BX was a segment)
+        mov ax, bx
+        push cx
+        mov cl, 4
+        shl ax, cl
+        mov [gdt_dst + 2], ax
+        mov ax, bx
+        mov cl, 12
+        shr ax, cl
+        mov [gdt_dst + 4], al
+        pop cx
+.go:    push ds
+        pop es
+        mov si, gdt
+        mov ah, 87h
+        int 15h
+        pop es
+        ret
+
+; Channel 1: mode AL, CX bytes from page BL, address DI
+dma_setup_x:
+        push ax
+        mov al, 5
+        out 0Ah, al
+        xor al, al
+        out 0Ch, al
+        pop ax
+        out 0Bh, al
+        mov ax, di
+        out 02h, al
+        mov al, ah
+        out 02h, al
+        mov al, bl
+        out 83h, al
+        mov ax, cx
+        dec ax
+        out 03h, al
+        mov al, ah
+        out 03h, al
+        mov al, 1
+        out 0Ah, al
         ret
 
 ; Channel 1: mode AL, CX bytes from buf_seg:0 (64K aligned: address 0)
@@ -358,6 +483,20 @@ hex:    push cx
         pop cx
         ret
 
+XBUF    equ 200000h         ; 2 MB: past the UltraRAM's extended memory
+XLEN    equ 1098            ; 0.1 s at 11 kHz
+
+; INT 15h AH=87h's descriptors: two empty, source, destination, two empty
+        align 8
+gdt:    times 16 db 0
+gdt_src dw 0FFFFh, 0
+        db 0, 93h
+        dw 0
+gdt_dst dw 0FFFFh, 0
+        db 0, 93h
+        dw 0
+        times 16 db 0
+
 irqs    dw 0
 t0      dw 0
 buf_seg dw 0
@@ -370,4 +509,6 @@ s_opl   db 'OPL ', 0
 s_single db 'SINGLE ', 0
 s_auto  db 'AUTO ', 0
 s_after db 'AFTER ', 0
+s_xread db 'XREAD ', 0
+s_xwrite db 'XWRITE ', 0
 s_end   db 'END', 0

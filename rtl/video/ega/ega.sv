@@ -35,9 +35,18 @@
 //
 // Video RAM is one 64K x 32 RAM, a byte per plane: the CPU path on one port,
 // the display fetch (all four planes at once) on the other.
+//
+// With ET4000 = 1 (and VGA) the Tseng ET4000AX's registers (its 1990
+// databook): the KEY that unlocks them (3BFh = 03h, then 3x8h = A0h; any
+// other write to 3x8h locks them again), segment select (3CDh, usable once
+// the KEY has been set), the sequencer's 6 and 7, the CRTC's 30h-37h (33h
+// and 35h writable without the KEY, 35h's bits but 4 and 7 under 11h's
+// protection), the attribute controller's 16h. 256K of memory for now:
+// segments fold onto it, and CRTC 37h reports 256K.
 
 module ega #(
     parameter bit VGA = 0,
+    parameter bit ET4000 = 0,           // (with VGA)
     parameter logic [3:0] SWITCHES = 4'b1001    // EGA, enhanced colour monitor
 ) (
     input  wire         clk,
@@ -95,9 +104,14 @@ module ega #(
     logic [5:0] ac_a;                   // bit 5: palette address source
     logic [5:0] ac_pal [0:15];
     logic [7:0] ac_mode, ac_overscan, ac_plane_en, ac_pan, ac_csel;
-    logic [4:0] crtc_a;                 // CRTC (3x4/3x5)
+    logic [5:0] crtc_a;                 // CRTC (3x4/3x5; 30h-37h: the ET4000's)
     logic [7:0] crtc [0:24];
     logic       vga_en;                 // VGA: video subsystem enable (3C3)
+    // ET4000: the KEY (and whether it has been set since reset), the last
+    // 3BFh written, segment select, the extended registers
+    logic       et_key, et_key_once;
+    logic [7:0] et_herc, et_seg, et_seq6, et_seq7, et_atc16;
+    logic [7:0] et_crtc [0:7];          // CRTC 30h-37h
     // VGA DAC: pel mask, write and read index, the component (0-2) of the
     // entry being written or read, the state (3C7: 0 written 3C8, 3 3C7)
     logic [7:0]  dac_mask, dac_wi, dac_ri;
@@ -160,6 +174,17 @@ module ega #(
             ac_pan <= 0;
             ac_csel <= 0;
             vga_en <= 1;
+            et_key <= 0;
+            et_key_once <= 0;
+            et_herc <= 0;
+            et_seg <= 0;
+            et_seq6 <= 0;
+            et_seq7 <= 8'hbc;           // power-up: VGA mode, the 32K ROM
+            et_atc16 <= 0;
+            for (int i = 0; i < 8; i++)
+                et_crtc[i] <= 0;
+            et_crtc[6] <= 8'h40;        // 36h: 16-bit memory interface
+            et_crtc[7] <= 8'h0d;        // 37h: 256K (2 x 256K x 4, 8 bits)
             dac_mask <= 8'hff;
             dac_wi <= 0;
             dac_ri <= 0;
@@ -186,6 +211,7 @@ module ega #(
                             5'h12: ac_plane_en <= io_wdata;
                             5'h13: ac_pan <= io_wdata;
                             5'h14: if (VGA) ac_csel <= io_wdata;
+                            5'h16: if (ET4000 && et_key) et_atc16 <= io_wdata;
                             default: ;
                             endcase
                         ac_ff <= 0;
@@ -193,7 +219,15 @@ module ega #(
                 10'h3c2: misc <= io_wdata;
                 10'h3c3: if (VGA) vga_en <= io_wdata[0];
                 10'h3c4: seq_a <= io_wdata[4:0];
-                10'h3c5: if (seq_a < 5) seq[seq_a[2:0]] <= io_wdata;
+                10'h3c5:
+                    if (seq_a < 5)
+                        seq[seq_a[2:0]] <= io_wdata;
+                    else if (ET4000 && et_key && seq_a == 5'd6)
+                        et_seq6 <= io_wdata;
+                    else if (ET4000 && et_key && seq_a == 5'd7)
+                        et_seq7 <= io_wdata;
+                10'h3bf: if (ET4000) et_herc <= io_wdata;
+                10'h3cd: if (ET4000 && et_key_once) et_seg <= io_wdata;
                 10'h3c6: if (VGA) dac_mask <= io_wdata;
                 10'h3c7: if (VGA) begin
                     dac_ri <= io_wdata;
@@ -220,15 +254,26 @@ module ega #(
                 10'h3cf: if (gc_a < 9) gc[gc_a] <= io_wdata;
                 default:
                     if (io_a == crtc_base + 4)
-                        crtc_a <= io_wdata[4:0];
-                    else if (io_a == crtc_base + 5) begin
-                        if (crtc_a < 25) begin
+                        crtc_a <= io_wdata[5:0];
+                    else if (io_a == crtc_base + 8) begin
+                        if (ET4000) begin
+                            et_key <= et_herc == 8'h03 && io_wdata == 8'ha0;
+                            if (et_herc == 8'h03 && io_wdata == 8'ha0)
+                                et_key_once <= 1;
+                        end
+                    end else if (io_a == crtc_base + 5) begin
+                        if (ET4000 && crtc_a[5:3] == 3'b110) begin
+                            if (crtc_a[2:0] == 3'd5 && crtc_protect)
+                                {et_crtc[5][7], et_crtc[5][4]} <= {io_wdata[7], io_wdata[4]};
+                            else if (et_key || crtc_a[2:0] == 3'd3 || crtc_a[2:0] == 3'd5)
+                                et_crtc[crtc_a[2:0]] <= io_wdata;
+                        end else if (crtc_a < 25) begin
                             if (crtc_protect && crtc_a < 7)
                                 ;
                             else if (crtc_protect && crtc_a == 7)
                                 crtc[7][4] <= io_wdata[4];
                             else
-                                crtc[crtc_a] <= io_wdata;
+                                crtc[crtc_a[4:0]] <= io_wdata;
                         end
                     end else if (io_a == crtc_base + 10)
                         feature <= io_wdata[1:0];
@@ -823,9 +868,9 @@ module ega #(
         end else if (io_a == crtc_base + 10) begin
             io_sel = 1;
             io_rdata = {2'b00, diag, vsync, 2'b00, !of.de};
-        end else if (io_a == crtc_base + 5 && crtc_a >= 5'h0c && crtc_a <= 5'h11 && !VGA) begin
+        end else if (io_a == crtc_base + 5 && crtc_a >= 6'h0c && crtc_a <= 6'h11 && !VGA) begin
             io_sel = 1;
-            io_rdata = crtc[crtc_a];
+            io_rdata = crtc[crtc_a[4:0]];
         end else if (VGA) begin
             io_sel = 1;
             case (io_a)
@@ -840,11 +885,15 @@ module ega #(
                     5'h12: io_rdata = ac_plane_en;
                     5'h13: io_rdata = ac_pan;
                     5'h14: io_rdata = ac_csel;
+                    5'h16: io_rdata = ET4000 ? et_atc16 : 8'h00;
                     default: io_rdata = 8'h00;
                     endcase
             10'h3c3: io_rdata = {7'd0, vga_en};
             10'h3c4: io_rdata = {3'b000, seq_a};
-            10'h3c5: io_rdata = seq_a < 5 ? seq[seq_a[2:0]] : 8'hff;
+            10'h3c5: io_rdata = seq_a < 5 ? seq[seq_a[2:0]] :
+                                ET4000 && seq_a == 5'd6 ? et_seq6 :
+                                ET4000 && seq_a == 5'd7 ? et_seq7 : 8'hff;
+            10'h3cd: if (ET4000) io_rdata = et_seg; else io_sel = 0;
             10'h3c6: io_rdata = dac_mask;
             10'h3c7: io_rdata = {6'd0, dac_state};
             10'h3c8: io_rdata = dac_wi;
@@ -855,9 +904,10 @@ module ega #(
             10'h3cf: io_rdata = gc_a < 9 ? gc[gc_a] : 8'hff;
             default:
                 if (io_a == crtc_base + 4)
-                    io_rdata = {3'b000, crtc_a};
+                    io_rdata = {2'b00, crtc_a};
                 else if (io_a == crtc_base + 5)
-                    io_rdata = crtc_a < 25 ? crtc[crtc_a] : 8'hff;
+                    io_rdata = crtc_a < 25 ? crtc[crtc_a[4:0]] :
+                               ET4000 && crtc_a[5:3] == 3'b110 ? et_crtc[crtc_a[2:0]] : 8'hff;
                 else
                     io_sel = 0;
             endcase

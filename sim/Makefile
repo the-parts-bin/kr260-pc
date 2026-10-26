@@ -471,6 +471,14 @@ SPK286_RTL = $(SPK286)/microcode/generated/spk286_microcode_pkg.sv \
 	$(SPK286)/rtl/spk286_protected_pkg.sv $(SPK286)/rtl/spk286_tss_pkg.sv \
 	$(filter-out %_pkg.sv,$(wildcard $(SPK286)/rtl/*.sv)) \
 	$(wildcard $(SPK286)/rtl/timing/*.sv) $(wildcard $(SPK286)/rtl/timed/*.sv)
+# The OPL3 (opl3_fpga as ao486_MiSTer carries it; scripts/patches/ao486), its
+# package first
+OPL3_DIR := $(CACHE)/ao486/rtl/soc/sound/opl3
+OPL3_RTL = $(OPL3_DIR)/opl3_pkg.sv $(filter-out %/opl3_pkg.sv,$(wildcard $(OPL3_DIR)/*.sv)) \
+	$(OPL3_DIR)/afifo.v $(CACHE)/ao486/rtl/common/synchronizer.sv
+$(OPL3_DIR)/opl3_pkg.sv:
+	$(ROOT)/scripts/fetch.sh ao486
+
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
 	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_pro.sv $(ROOT)/rtl/common/word_ram.sv \
 	$(ROOT)/rtl/mem/ddr_port.sv $(ROOT)/sim/at/axi_mem.sv \
@@ -480,7 +488,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
-	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(ROOT)/machines/at/at_machine.sv
+	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(OPL3_RTL) $(ROOT)/machines/at/at_machine.sv
 
 $(SPK286)/rtl/spk286.sv:
 	$(ROOT)/scripts/fetch.sh spk286
@@ -619,7 +627,7 @@ obj/at486/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT
 	cp $(Z486_ROMS) obj/at486/
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
-		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GDDR_KB=1024 \
+		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GDDR_KB=1024 -GET4000=1 \
 		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at486 \
 		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
 		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at

@@ -16,7 +16,8 @@ module tb_sb (
     input  wire         dma_done,
     input  wire   [7:0] dma_rdata,
     output wire   [7:0] dma_wdata,
-    input  wire  signed [15:0] fm,
+    input  wire  signed [15:0] fm_l,
+    input  wire  signed [15:0] fm_r,
     output wire  signed [15:0] out_l,
     output wire  signed [15:0] out_r
 );

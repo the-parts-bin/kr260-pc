@@ -19,12 +19,14 @@
 // interrupt on IRQ9, the AT's IRQ2), the floppy controller (ao486's, 3F0h,
 // DMA 2, IRQ6), the hard disk on the AT's IDE port (1F0h-1F7h and 3F6h,
 // IRQ14, 16-bit data transfers) and, the same disk, through an XT-IDE
-// adapter (300h, for the XTIDE Universal BIOS's XT build), the AdLib (OPL2 at 388h) and COM1
-// (3F8h, IRQ4, a Microsoft serial mouse on it) as on the XT, a Sound Blaster
-// Pro (rtl/audio/sb_pro.sv: 220h, IRQ5, DMA 1; its FM is the same OPL2, also
-// at 220h-223h and 228h-229h, without the Pro's second chip), the disks'
-// sectors through the disk mailbox. Not yet: transfers on the 16-bit DMA
-// channels, DMA to and from DDR.
+// adapter (300h, for the XTIDE Universal BIOS's XT build), the AdLib (388h:
+// an OPL2, on the 386 and 486 an OPL3) and COM1 (3F8h, IRQ4, a Microsoft
+// serial mouse on it) as on the XT, a Sound Blaster Pro (rtl/audio/sb_pro.sv:
+// 220h, IRQ5, DMA 1; its FM is the same chip, also at 220h-223h and
+// 228h-229h: with the OPL2 without the Pro's second chip, with the OPL3 as
+// a Pro 2), the disks'
+// sectors through the disk mailbox; DMA to and from DDR as well. Not yet:
+// transfers on the 16-bit DMA channels.
 //
 // Memory map (24-bit physical addresses, A20 gated by the 8042): 00000-9FFFF
 // RAM (RAM_BYTES), from 100000 extended memory (EXT_KB; in the same
@@ -70,7 +72,14 @@ module at_machine #(
     // CMOS 10h, the floppy drives: the controller model behaves as an 80-track
     // drive, which PhoenixBIOS detects (a 1.44M drive, 40h); the IBM 5170 BIOS
     // (1985) knows no 3.5" drives (360K, 10h)
-    parameter logic [7:0] FLOPPY_TYPES = CPU >= 386 ? 8'h40 : 8'h10
+    parameter logic [7:0] FLOPPY_TYPES = CPU >= 386 ? 8'h40 : 8'h10,
+    // The FM chip: an OPL3 (opl3_fpga: AdLib at 388-38B, the Sound Blaster's
+    // 2x0-2x3 as a Pro 2's) on the 386 and 486, else an OPL2 (jtopl: 388-389,
+    // the Pro's left chip at 2x0-2x1 and both at 2x8-2x9)
+    parameter bit OPL3 = CPU >= 386,
+    // The VGA with the ET4000AX's extensions (rtl/video/ega; docs/M6.md):
+    // for the Tseng video BIOS
+    parameter bit ET4000 = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -392,10 +401,16 @@ module at_machine #(
     wire        sel_ddr = is_mem && DDR_KB != 0 && maddr >= DDR_START && {1'b0, maddr} < DDR_END &&
                           ext_ok && !sel_rom;
     wire [23:0] ddr_off = maddr - DDR_START;
-    assign ddr_we = bus_write;
-    assign ddr_line = 22'(ddr_off[23:4]);
-    assign ddr_wbe = 16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
-    assign ddr_wdata = {8{data_out}};
+    // The port is the CPU's, or the DMA's while it has the bus (the CPU's
+    // bus cycles are then idle): a byte a cycle (below)
+    logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
+    logic [23:0] dma_ddr_off;
+    logic  [7:0] dma_ddr_wbyte;
+    assign ddr_req = bus_ddr_req || dma_ddr_req;
+    assign ddr_we = dma_hlda ? dma_ddr_we : bus_write;
+    assign ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
+    assign ddr_wbe = dma_hlda ? 16'd1 << dma_ddr_off[3:0] : 16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
+    assign ddr_wdata = dma_hlda ? {16{dma_ddr_wbyte}} : {8{data_out}};
 
     // =====================================================================
     // Memory: 16-bit words in UltraRAM (word_ram)
@@ -475,7 +490,7 @@ module at_machine #(
             inta_n <= 1;
             m8_rd <= 0;
             m8_wr <= 0;
-            ddr_req <= 0;
+            bus_ddr_req <= 0;
         end else
             case (bs)
             B_IDLE:
@@ -498,7 +513,7 @@ module at_machine #(
                         inta_n <= !is_inta;
                     end else if (sel_ddr) begin
                         bs <= B_DDR;
-                        ddr_req <= 1;
+                        bus_ddr_req <= 1;
                     end else begin
                         bs <= B_MEM;
                         cnt <= 5'd2;
@@ -507,7 +522,7 @@ module at_machine #(
                 end
             B_DDR:                      // until the line is read or written
                 if (ddr_done) begin
-                    ddr_req <= 0;
+                    bus_ddr_req <= 0;
                     rd_word <= ddr_rdata[16 * ddr_off[3:1] +: 16];
                     bs <= B_TIME;
                 end
@@ -631,8 +646,11 @@ module at_machine #(
     wire sel_sb   = port[15:4] == 12'h022;      // 220-22F: the Sound Blaster
     wire sb_fm    = port[3:2] == 2'b00 || port[3:1] == 3'b100;    // its FM: 2x0-3, 2x8-9
     wire sel_sbd  = sel_sb && !sb_fm;           // its DSP and mixer
-    wire sel_opl  = port[15:1] == 15'h01c4 || sel_sb && sb_fm;    // 388-389, the SB's
-    wire opl_wr   = sel_opl && !(sel_sb && port[1]);  // (2x2-3: the Pro's right chip)
+    wire sel_opl  = (OPL3 ? port[15:2] == 14'h00e2 : port[15:1] == 15'h01c4) ||  // 388-38B / 388-389
+                    sel_sb && sb_fm;                                            // the SB's
+    wire opl_wr   = sel_opl && !(!OPL3 && sel_sb && port[1]);  // (OPL2: not the Pro's right chip)
+    // The OPL3's address: its bank in A1 (2x8-9 is bank 0)
+    wire [1:0] opl_a = {port[1] && !(sel_sb && port[3]), port[0]};
 
     // 8259s
     logic [7:0] pic1_q, pic2_q, irq1v, irq2v;
@@ -746,21 +764,54 @@ module at_machine #(
         if (dma_ack[1]) dma_addr[23:16] = dma_page[3];      // 83h
         if (dma_ack[0]) dma_addr[23:16] = dma_page[7];      // 87h
     end
+    // DMA to and from DDR (extended memory past the UltraRAM's): when a
+    // memory read or write command starts at such an address, a byte's
+    // line read or byte write on the DDR port, the 8237 held in its wait
+    // state (READY low) until it is done; a read's byte then comes from the
+    // line
+    wire  [7:0] dma_dev_byte = dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
+    wire        dma_in_ddr = DDR_KB != 0 && dma_addr >= DDR_START && {1'b0, dma_addr} < DDR_END;
+    logic       dma_ddr_busy, dma_ddr_done;     // this command's DDR access: under way, done
+    logic [7:0] dma_ddr_rbyte;
+    logic       dma_ddr_cmd;                    // the command was a DDR one (a read's byte)
+    wire        dma_ready = !(dma_hlda && (!dma_mr_n || !dma_mw_n) && dma_in_ddr && !dma_ddr_done);
     always_ff @(posedge clk) begin
         dma_mr_n_d <= dma_mr_n;
         dma_mw_n_d <= dma_mw_n;
         dma_mem_we <= dma_hlda && dma_mw_n && !dma_mw_n_d;
         if (!dma_mw_n) begin
             dma_waddr <= dma_addr;
-            dma_wbyte <= dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
+            dma_wbyte <= dma_dev_byte;
         end
         if (dma_mr_n && !dma_mr_n_d)
-            dma_rbyte <= dma_addr[0] ? ram_q[15:8] : ram_q[7:0];
+            dma_rbyte <= dma_ddr_cmd ? dma_ddr_rbyte : dma_addr[0] ? ram_q[15:8] : ram_q[7:0];
+
+        if (rst) begin
+            dma_ddr_req <= 0;
+            dma_ddr_busy <= 0;
+            dma_ddr_done <= 0;
+            dma_ddr_cmd <= 0;
+        end else if (dma_mr_n && dma_mw_n) begin
+            dma_ddr_done <= 0;          // (between commands)
+            if (dma_mr_n_d) dma_ddr_cmd <= 0;
+        end else if (dma_hlda && dma_in_ddr && !dma_ddr_busy && !dma_ddr_done) begin
+            dma_ddr_req <= 1;
+            dma_ddr_busy <= 1;
+            dma_ddr_cmd <= 1;
+            dma_ddr_we <= !dma_mw_n;
+            dma_ddr_off <= dma_addr - DDR_START;
+            dma_ddr_wbyte <= dma_dev_byte;
+        end else if (dma_ddr_busy && ddr_done) begin
+            dma_ddr_req <= 0;
+            dma_ddr_busy <= 0;
+            dma_ddr_done <= 1;
+            dma_ddr_rbyte <= ddr_rdata[8 * dma_ddr_off[3:0] +: 8];
+        end
     end
 
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(dma_ce_pos), .cpu_ce_negedge(dma_ce_neg), .reset(rst),
-        .chip_select_n(!(sel_dma && (io_rd || io_wr))), .ready(1'b1), .hold_acknowledge(dma_hlda),
+        .chip_select_n(!(sel_dma && (io_rd || io_wr))), .ready(dma_ready), .hold_acknowledge(dma_hlda),
         .dma_request({1'b0, fdc_drq, sb_drq, 1'b0}), .data_bus_in(wr_byte), .data_bus_out(dma_q),
         .io_read_n_in(!io_rd), .io_read_n_out(), .io_read_n_io(),
         .io_write_n_in(io_we_n), .io_write_n_out(), .io_write_n_io(),
@@ -814,7 +865,7 @@ module at_machine #(
         m8_wr_d <= m8_wr;
     // Its memory decode on the address of the cycle (the sub-cycle's byte)
     wire [19:0] m8_addr = {maddr[19:1], two ? second : maddr[0]};
-    ega #(.VGA(1)) vga (
+    ega #(.VGA(1), .ET4000(ET4000)) vga (
         .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
         .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
         .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
@@ -993,21 +1044,37 @@ module at_machine #(
     // =====================================================================
     // Audio: the speaker and the cards as 48 kHz samples
 
-    // AdLib: OPL2 at 3.58 MHz (osc / 4)
-    logic [$clog2(4 * OSC_DIV)-1:0] opl_div;
-    logic       opl_cen;
+    // The FM chip: the OPL3 on the machine clock (it divides it by 1152 to
+    // the chip's 49.7 kHz: cache/ao486, scripts/patches/ao486), or the OPL2
+    // at 3.58 MHz (osc / 4)
     logic [7:0] opl_q;
-    logic signed [15:0] opl_snd;
-    always_ff @(posedge clk) begin
-        opl_cen <= opl_div == 0;
-        opl_div <= opl_div + 1'b1;
+    logic signed [15:0] opl_l, opl_r;
+    generate
+    if (OPL3) begin : g_opl3
+        opl3 opl (
+            .clk(clk), .clk_host(clk), .clk_dac(1'b0), .ic_n(!rst),
+            .cs_n(!((io_rd || io_wr) && sel_opl)), .rd_n(!io_rd), .wr_n(!(io_wr && opl_wr)),
+            .address(opl_a), .din(wr_byte), .dout(opl_q),
+            .sample_valid(), .sample_l(opl_l), .sample_r(opl_r), .led(), .irq_n()
+        );
+    end else begin : g_opl2
+        logic [$clog2(4 * OSC_DIV)-1:0] opl_div;
+        logic       opl_cen;
+        logic signed [15:0] opl_snd;
+        always_ff @(posedge clk) begin
+            opl_cen <= opl_div == 0;
+            opl_div <= opl_div + 1'b1;
+        end
+        jtopl2 opl (
+            .rst(rst), .clk(clk), .cen(opl_cen),
+            .din(wr_byte), .addr(port[0]),
+            .cs_n(!((io_rd || io_wr) && sel_opl)), .wr_n(!(io_wr && !io_wr_d && opl_wr)),
+            .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
+        );
+        assign opl_l = opl_snd;
+        assign opl_r = opl_snd;
     end
-    jtopl2 opl (
-        .rst(rst), .clk(clk), .cen(opl_cen),
-        .din(wr_byte), .addr(port[0]),
-        .cs_n(!((io_rd || io_wr) && sel_opl)), .wr_n(!(io_wr && !io_wr_d && opl_wr)),
-        .dout(opl_q), .irq_n(), .snd(opl_snd), .sample()
-    );
+    endgenerate
 
     // The Sound Blaster Pro: its DMA transfers end a clock after dack falls
     // (the byte a read took is latched as it ends); the FM through its mixer
@@ -1024,7 +1091,7 @@ module at_machine #(
         .wdata(wr_byte), .rdata(sb_q), .irq(sb_irq),
         .drq(sb_drq), .dack(dma_ack[1]), .dma_done(dack1_dd && !dack1_d),
         .dma_rdata(dma_rbyte), .dma_wdata(sb_dma_out),
-        .fm(opl_snd), .out_l(sb_l), .out_r(sb_r)
+        .fm_l(opl_l), .fm_r(opl_r), .out_l(sb_l), .out_r(sb_r)
     );
 
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (

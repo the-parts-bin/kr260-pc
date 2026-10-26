@@ -4,7 +4,8 @@
 // silence block, pause/continue, the speaker switch, the identification
 // and test commands, and the Pro's mixer (voice, FM and master volume,
 // stereo output). The FM chip is outside (the card's 2x0-2x3/2x8-2x9 decode
-// to it); its samples come in on fm and leave mixed.
+// to it); its samples come in on fm_l/fm_r (an OPL2 gives both the same)
+// and leave mixed.
 //
 // Not modelled yet: ADPCM (the commands take their bytes at the rate and
 // raise their interrupts, the output stays silent), recording (the ADC
@@ -39,7 +40,8 @@ module sb_pro #(
     input  wire   [7:0] dma_rdata,
     output logic  [7:0] dma_wdata,
 
-    input  wire  signed [15:0] fm,      // the FM chip's samples
+    input  wire  signed [15:0] fm_l,    // the FM chip's samples
+    input  wire  signed [15:0] fm_r,
     output logic signed [15:0] out_l,   // the card's output (DAC + FM)
     output logic signed [15:0] out_r
 );
@@ -396,8 +398,8 @@ module sb_pro #(
         pcm_r <= speaker ? $signed({dac_r ^ 8'h80, 8'h00}) : 16'sd0;
         v_l <= scale(pcm_l >>> 1, mx_voice[7:5]);
         v_r <= scale(pcm_r >>> 1, mx_voice[3:1]);
-        f_l <= scale(fm >>> 1, mx_fm[7:5]);
-        f_r <= scale(fm >>> 1, mx_fm[3:1]);
+        f_l <= scale(fm_l >>> 1, mx_fm[7:5]);
+        f_r <= scale(fm_r >>> 1, mx_fm[3:1]);
         out_l <= scale(v_l + f_l, mx_master[7:5]);
         out_r <= scale(v_r + f_r, mx_master[3:1]);
     end

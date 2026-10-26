@@ -77,6 +77,11 @@ fdkernel git   https://github.com/FDOS/kernel.git  d6791add2043c9d7b584d840a8ffa
 # jtopl (GPL-3.0, Jose Tejada): cycle-accurate OPL2 for the AdLib
 jtopl  git   https://github.com/jotego/jtopl.git  7ac0c819ad274e208206f2acccbbde80aa06ed1a  hdl
 
+# ao486_MiSTer: Greg Taylor's opl3_fpga (LGPL-3.0) as it carries it (the OPL3
+# of the 386 and 486), its synchronizer; its SB16 DSP (BSD, Aleksander
+# Osman, Alexey Melnikov) as a reference
+ao486  git   https://github.com/MiSTer-devel/ao486_MiSTer.git  628ddbcb101f836812981b06367b5080161fad4f  rtl/soc/sound,rtl/common
+
 # XT development disk (tools/dosimg, make xtdev). Not free software unless
 # noted; fetched for personal use, never committed.
 # Turbo C++ 1.01 and Turbo C 2.01: Borland's "antique software" downloads,

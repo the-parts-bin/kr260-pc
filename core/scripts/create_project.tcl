@@ -114,6 +114,12 @@ if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
         $top/machines/at/at_machine.sv \
     ] [glob $spk/rtl/*.sv $spk/rtl/timing/*.sv $spk/rtl/timed/*.sv]]
     lappend defines PC_AT
+    # The OPL3 of the 386 and 486 (opl3_fpga as ao486_MiSTer carries it)
+    set opl3 $cache/ao486/rtl/soc/sound/opl3
+    if {![file exists $opl3/opl3_pkg.sv]} {
+        error "$opl3 missing: run scripts/fetch.sh ao486"
+    }
+    add_files -norecurse [concat [glob $opl3/*.sv] [list $opl3/afifo.v $cache/ao486/rtl/common/synchronizer.sv]]
 }
 # The 386 on the AT board (PC_386=1 from make MACHINE=386, docs/M5.md): z386,
 # our z386.sv and caches (rtl/cpu/z386) with upstream's other files, its
