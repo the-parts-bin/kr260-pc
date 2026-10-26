@@ -79,7 +79,10 @@ module at_machine #(
     parameter bit OPL3 = CPU >= 386,
     // The VGA with the ET4000AX's extensions (rtl/video/ega; docs/M6.md):
     // for the Tseng video BIOS
-    parameter bit ET4000 = 0
+    parameter bit ET4000 = 0,
+    // A Sound Blaster 16 in place of the Pro (rtl/audio/sb_pro.sv), its
+    // 16-bit DMA on channel 5 (the second 8237): on the 486
+    parameter bit SB16 = CPU >= 486
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -407,11 +410,15 @@ module at_machine #(
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
     logic [23:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
+    logic [15:0] dma_ddr_wword;
+    logic        dma_ddr_word;
     assign ddr_req = bus_ddr_req || dma_ddr_req;
     assign ddr_we = dma_hlda ? dma_ddr_we : bus_write;
     assign ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
-    assign ddr_wbe = dma_hlda ? 16'd1 << dma_ddr_off[3:0] : 16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
-    assign ddr_wdata = dma_hlda ? {16{dma_ddr_wbyte}} : {8{data_out}};
+    assign ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
+                     16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
+    assign ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
+                       {8{data_out}};
 
     // =====================================================================
     // Memory: 16-bit words in UltraRAM (word_ram)
@@ -422,6 +429,8 @@ module at_machine #(
     // write's (latched) when it happens
     logic [23:0] dma_addr;
     logic  [7:0] dma_wbyte, dma_rbyte;
+    logic [15:0] dma_wword, dma_rword;  // the second 8237's (16-bit) transfers
+    logic        dma_wword_en;          // the write is a word
     wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : maddr;
     wire  [23:0] ram_o = ram_offset(ram_a);
     wire  [$clog2(WORDS)-1:0] ram_w = ram_o[$clog2(WORDS):1];
@@ -592,11 +601,11 @@ module at_machine #(
     // space reads 00: UltraRAM takes no initial contents, and the option ROM
     // scan only looks for 55AA)
     wire       ram_dma_we = dma_mem_we && in_ram(dma_waddr);
-    wire [1:0] ram_we = ram_dma_we ? {dma_waddr[0], !dma_waddr[0]} :
+    wire [1:0] ram_we = ram_dma_we ? (dma_wword_en ? 2'b11 : {dma_waddr[0], !dma_waddr[0]}) :
                         wr_now && sel_ram ? {hi_en, lo_en} : 2'b00;
     word_ram #(.WORDS(WORDS)) ram (
         .clk(clk), .addr(ram_w), .we(ram_we),
-        .wdata(ram_dma_we ? {2{dma_wbyte}} : data_out), .rdata(ram_q)
+        .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) : data_out), .rdata(ram_q)
     );
     wire       ld_rom = ld_we && !ld_font && ld_addr[23:16] == 8'h0f;
     wire       ld_opt = ld_we && !ld_font && ld_addr[23:17] == 7'b0000110;
@@ -755,17 +764,38 @@ module at_machine #(
     // for the device at the end of its read command.
 
     logic  [7:0] dma_q, fdc_dma_out, sb_dma_out;
-    logic  [3:0] dma_ack, dma_ack_n;
-    logic [15:0] dma_a16;
+    logic [15:0] sb_dma16_out;
+    logic  [3:0] dma_ack, dma_ack_n, dma2_ack, dma2_ack_n;
+    logic [15:0] dma_a16, dma2_a16;
     logic        dma_mr_n, dma_mw_n, dma_eop_n, dma_mr_n_d, dma_mw_n_d;
-    logic        fdc_drq, fdc_dma_done, fdc_tc_done, sb_drq;
+    logic        dma1_mr_n, dma1_mw_n, dma2_mr_n, dma2_mw_n;
+    logic        fdc_drq, fdc_dma_done, fdc_tc_done, sb_drq, sb_drq16;
     assign dma_ack = ~dma_ack_n;
+    assign dma2_ack = ~dma2_ack_n;
+    // The two 8237s share the bus, the first's requests first (on the AT
+    // the second's channel 4 cascades the first); dma_own2: the second's
+    // turn. Its transfers are words: address {page 7-1, A15-A0, 0}.
+    logic dma1_hrq, dma2_hrq, dma_own2;
+    assign dma_hrq = dma1_hrq || dma2_hrq;
+    always_ff @(posedge clk)
+        if (rst)
+            dma_own2 <= 0;
+        else if (!dma_hlda || (dma_own2 ? !dma2_hrq : !dma1_hrq))
+            dma_own2 <= !dma1_hrq && dma2_hrq;
+    wire dma1_hlda = dma_hlda && !dma_own2;
+    wire dma2_hlda = dma_hlda && dma_own2;
+    assign dma_mr_n = dma_own2 ? dma2_mr_n : dma1_mr_n;
+    assign dma_mw_n = dma_own2 ? dma2_mw_n : dma1_mw_n;
     always_comb begin
         dma_addr = {8'd0, dma_a16};
         if (dma_ack[2]) dma_addr[23:16] = dma_page[1];      // 81h
         if (dma_ack[3]) dma_addr[23:16] = dma_page[2];      // 82h
         if (dma_ack[1]) dma_addr[23:16] = dma_page[3];      // 83h
         if (dma_ack[0]) dma_addr[23:16] = dma_page[7];      // 87h
+        if (dma_own2)
+            dma_addr = {dma2_ack[1] ? dma_page[11][7:1] :   // 8Bh
+                        dma2_ack[2] ? dma_page[9][7:1] :    // 89h
+                        dma_page[10][7:1], dma2_a16, 1'b0}; // 8Ah
     end
     // DMA to and from DDR (extended memory past the UltraRAM's): when a
     // memory read or write command has been on for 16 clocks at such an
@@ -774,6 +804,8 @@ module at_machine #(
     // the DDR port, the 8237 held in its wait state (READY low) until it is
     // done; a read's byte then comes from the line
     wire  [7:0] dma_dev_byte = dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
+    wire [15:0] dma_dev_word = dma2_ack[1] ? sb_dma16_out : 16'hffff;
+    logic [15:0] dma_ddr_rword;
     wire        dma_in_ddr = DDR_KB != 0 && dma_addr >= DDR_START && {1'b0, dma_addr} < DDR_END;
     logic       dma_ddr_busy, dma_ddr_done;     // this command's DDR access: under way, done
     logic [7:0] dma_ddr_rbyte;
@@ -787,9 +819,13 @@ module at_machine #(
         if (!dma_mw_n) begin
             dma_waddr <= dma_addr;
             dma_wbyte <= dma_dev_byte;
+            dma_wword <= dma_dev_word;
+            dma_wword_en <= dma_own2;
         end
-        if (dma_mr_n && !dma_mr_n_d)
+        if (dma_mr_n && !dma_mr_n_d) begin
             dma_rbyte <= dma_ddr_cmd ? dma_ddr_rbyte : dma_addr[0] ? ram_q[15:8] : ram_q[7:0];
+            dma_rword <= dma_ddr_cmd ? dma_ddr_rword : ram_q;
+        end
 
         if (rst) begin
             dma_ddr_req <= 0;
@@ -810,38 +846,41 @@ module at_machine #(
             dma_ddr_we <= !dma_mw_n;
             dma_ddr_off <= dma_addr - DDR_START;
             dma_ddr_wbyte <= dma_dev_byte;
+            dma_ddr_wword <= dma_dev_word;
+            dma_ddr_word <= dma_own2;
         end else if (dma_ddr_busy && ddr_done) begin
             dma_ddr_req <= 0;
             dma_ddr_busy <= 0;
             dma_ddr_done <= 1;
             dma_ddr_rbyte <= ddr_rdata[8 * dma_ddr_off[3:0] +: 8];
+            dma_ddr_rword <= ddr_rdata[8 * dma_ddr_off[3:0] +: 16];
         end
     end
 
     KF8237 dma (
         .clock(clk), .cpu_ce_posedge(dma_ce_pos), .cpu_ce_negedge(dma_ce_neg), .reset(rst),
-        .chip_select_n(!(sel_dma && (io_rd || io_wr))), .ready(dma_ready), .hold_acknowledge(dma_hlda),
+        .chip_select_n(!(sel_dma && (io_rd || io_wr))), .ready(dma_ready), .hold_acknowledge(dma1_hlda),
         .dma_request({1'b0, fdc_drq, sb_drq, 1'b0}), .data_bus_in(wr_byte), .data_bus_out(dma_q),
         .io_read_n_in(!io_rd), .io_read_n_out(), .io_read_n_io(),
         .io_write_n_in(io_we_n), .io_write_n_out(), .io_write_n_io(),
         .end_of_process_n_in(1'b1), .end_of_process_n_out(dma_eop_n),
         .address_in(port[3:0]), .address_out(dma_a16), .output_highst_address(),
-        .hold_request(dma_hrq), .dma_acknowledge(dma_ack_n), .address_enable(), .address_strobe(),
-        .memory_read_n(dma_mr_n), .memory_write_n(dma_mw_n)
+        .hold_request(dma1_hrq), .dma_acknowledge(dma_ack_n), .address_enable(), .address_strobe(),
+        .memory_read_n(dma1_mr_n), .memory_write_n(dma1_mw_n)
     );
 
-    // The second 8237 (16-bit channels 4-7): registers only for now
+    // The second 8237 (16-bit channels 4-7): channel 5 the SB16's
     logic [7:0] dma2_q;
     KF8237 dma2 (
         .clock(clk), .cpu_ce_posedge(dma_ce_pos), .cpu_ce_negedge(dma_ce_neg), .reset(rst),
-        .chip_select_n(!(sel_dma2 && (io_rd || io_wr))), .ready(1'b1), .hold_acknowledge(1'b0),
-        .dma_request(4'd0), .data_bus_in(wr_byte), .data_bus_out(dma2_q),
+        .chip_select_n(!(sel_dma2 && (io_rd || io_wr))), .ready(dma_ready), .hold_acknowledge(dma2_hlda),
+        .dma_request({2'b00, sb_drq16, 1'b0}), .data_bus_in(wr_byte), .data_bus_out(dma2_q),
         .io_read_n_in(!io_rd), .io_read_n_out(), .io_read_n_io(),
         .io_write_n_in(io_we_n), .io_write_n_out(), .io_write_n_io(),
         .end_of_process_n_in(1'b1), .end_of_process_n_out(),
-        .address_in(port[4:1]), .address_out(), .output_highst_address(),
-        .hold_request(), .dma_acknowledge(), .address_enable(), .address_strobe(),
-        .memory_read_n(), .memory_write_n()
+        .address_in(port[4:1]), .address_out(dma2_a16), .output_highst_address(),
+        .hold_request(dma2_hrq), .dma_acknowledge(dma2_ack_n), .address_enable(), .address_strobe(),
+        .memory_read_n(dma2_mr_n), .memory_write_n(dma2_mw_n)
     );
 
     // The floppy's side of a channel 2 transfer: its end, terminal count
@@ -874,7 +913,7 @@ module at_machine #(
         m8_wr_d <= m8_wr;
     // Its memory decode on the address of the cycle (the sub-cycle's byte)
     wire [19:0] m8_addr = {maddr[19:1], two ? second : maddr[0]};
-    ega #(.VGA(1), .ET4000(ET4000)) vga (
+    ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
         .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
         .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
         .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
@@ -1088,21 +1127,26 @@ module at_machine #(
     end
     endgenerate
 
-    // The Sound Blaster Pro: its DMA transfers end a clock after dack falls
-    // (the byte a read took is latched as it ends); the FM through its mixer
+    // The Sound Blaster Pro (or 16): its DMA transfers end a clock after
+    // dack falls (the byte or word a read took is latched as it ends); the
+    // FM through its mixer
     logic [7:0] sb_q;
-    logic       dack1_d, dack1_dd;
+    logic       dack1_d, dack1_dd, dack5_d, dack5_dd;
     logic signed [15:0] sb_l, sb_r;
     always_ff @(posedge clk) begin
         dack1_d <= dma_ack[1];
         dack1_dd <= dack1_d;
+        dack5_d <= dma2_ack[1];
+        dack5_dd <= dack5_d;
     end
-    sb_pro #(.CLK_HZ(14318180.0 * OSC_DIV)) sb (
+    sb_pro #(.CLK_HZ(14318180.0 * OSC_DIV), .SB16(SB16)) sb (
         .clk(clk), .rst(rst), .a(port[3:0]),
         .rd(io_rd && sel_sbd), .wr(io_wr && !io_wr_d && sel_sbd),
         .wdata(wr_byte), .rdata(sb_q), .irq(sb_irq),
         .drq(sb_drq), .dack(dma_ack[1]), .dma_done(dack1_dd && !dack1_d),
         .dma_rdata(dma_rbyte), .dma_wdata(sb_dma_out),
+        .drq16(sb_drq16), .dack16(dma2_ack[1]), .dma16_done(dack5_dd && !dack5_d),
+        .dma16_rdata(dma_rword), .dma16_wdata(sb_dma16_out),
         .fm_l(opl_l), .fm_r(opl_r), .out_l(sb_l), .out_r(sb_r)
     );
 

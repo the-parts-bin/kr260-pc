@@ -296,7 +296,9 @@ module pc_core (
     // machine has (pc-run --memory)
     at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `elsif PC_486
-    at_machine #(.OSC_DIV(4), .CPU(486), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
+    // All its extended memory in DDR, the UltraRAM going to the ET4000's
+    // 1 MB of video memory
+    at_machine #(.OSC_DIV(4), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(15232), .ET4000(1)) machine (
 `else
     at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
 `endif

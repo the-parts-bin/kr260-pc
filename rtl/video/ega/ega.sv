@@ -42,12 +42,26 @@
 // the KEY has been set), the sequencer's 6 and 7, the CRTC's 30h-37h (33h
 // and 35h writable without the KEY, 35h's bits but 4 and 7 under 11h's
 // protection), the attribute controller's 16h, the Video Subsystem Enable
-// at 46E8h instead of 3C3h (CRTC 34h bit 3). 256K of memory for now:
-// segments fold onto it, and CRTC 37h reports 256K.
+// at 46E8h instead of 3C3h (CRTC 34h bit 3). Its 1 MB of memory (128K x 64
+// in UltraRAM: two words of four planes a row): the CPU's accesses get the
+// write or read segment above their 16-bit plane offset (the planes are
+// 256K: its two low bits), or, with chain 4, the linear byte system: plane
+// offset {segment, A15-A2}, plane A1-A0 (the databook's memory sizing sets
+// only TS 4 = 0Ch for it). The display (as 86Box's et4000/svga): eight dot
+// clocks (a common clock chip's: 25.175, 28.322, 32.514, 36, 40, 44.9,
+// 31.5, 37.5 MHz) by CRTC 34h bit 1 and the miscellaneous output's bits
+// 3-2; 18-bit start address (CRTC 33h bits 0-1), offset bit 8 (CRTC 3Fh
+// bit 7), the vertical overflow bits of CRTC 35h; with chain 4 a linear
+// address (plane offset: the row's, plus one a character, two in the
+// high-resolution 256-colour modes); those (256 colours, the attribute
+// controller's 8-bit mode clear) send a byte a dot straight to the DAC,
+// eight a character from one 64-bit row. Not yet: interlace (CRTC 35h
+// bit 7), the horizontal overflow bits of CRTC 3Fh, the high-colour modes.
 
 module ega #(
     parameter bit VGA = 0,
     parameter bit ET4000 = 0,           // (with VGA)
+    parameter real CLK_HZ = 57.272727e6,    // clk (ET4000: its dot clocks)
     parameter logic [3:0] SWITCHES = 4'b1001    // EGA, enhanced colour monitor
 ) (
     input  wire         clk,
@@ -116,6 +130,7 @@ module ega #(
     logic       et_key, et_key_once;
     logic [7:0] et_herc, et_seg, et_seq6, et_seq7, et_atc16;
     logic [7:0] et_crtc [0:7];          // CRTC 30h-37h
+    logic [7:0] et_crtc3f;              // CRTC 3Fh
     // VGA DAC: pel mask, write and read index, the component (0-2) of the
     // entry being written or read, the state (3C7: 0 written 3C8, 3 3C7)
     logic [7:0]  dac_mask, dac_wi, dac_ri;
@@ -188,7 +203,8 @@ module ega #(
             for (int i = 0; i < 8; i++)
                 et_crtc[i] <= 0;
             et_crtc[6] <= 8'h40;        // 36h: 16-bit memory interface
-            et_crtc[7] <= 8'h0d;        // 37h: 256K (2 x 256K x 4, 8 bits)
+            et_crtc[7] <= 8'h0f;        // 37h: 1 MB (8 x 256K x 4, 32 bits)
+            et_crtc3f <= 0;
             dac_mask <= 8'hff;
             dac_wi <= 0;
             dac_ri <= 0;
@@ -271,6 +287,9 @@ module ega #(
                                 {et_crtc[5][7], et_crtc[5][4]} <= {io_wdata[7], io_wdata[4]};
                             else if (et_key || crtc_a[2:0] == 3'd3 || crtc_a[2:0] == 3'd5)
                                 et_crtc[crtc_a[2:0]] <= io_wdata;
+                        end else if (ET4000 && crtc_a == 6'h3f) begin
+                            if (et_key)
+                                et_crtc3f <= io_wdata;
                         end else if (crtc_a < 25) begin
                             if (crtc_protect && crtc_a < 7)
                                 ;
@@ -306,8 +325,10 @@ module ega #(
     // ---------------------------------------------------------------------
     // CPU memory: the mapping
 
-    logic [15:0] cpu_off;               // where the data goes or comes from
-    logic [15:0] latch_off;             // where reads load the latches
+    // Plane offsets: 16 bits, 18 with the ET4000's 256K planes
+    localparam int VA = ET4000 ? 18 : 16;
+    logic [VA-1:0] cpu_off;             // where the data goes or comes from
+    logic [VA-1:0] latch_off;           // where reads load the latches
     always_comb begin
         mem_sel = 0;
         case (mem_map)
@@ -317,15 +338,30 @@ module ega #(
         2'd3: mem_sel = mem_a[19:15] == 5'b10111;       // B8000, 32K
         endcase
         mem_sel = mem_sel && misc[1] && (!VGA || vga_en);
-        cpu_off = mem_map[1] ? {1'b0, mem_a[14:0]} : mem_a[15:0];
+        cpu_off = VA'(mem_map[1] ? {1'b0, mem_a[14:0]} : mem_a[15:0]);
         latch_off = cpu_off;
         if (VGA) begin
+            logic [17:0] c18, l18;
+            logic  [3:0] seg;
             // Writes: odd/even by the sequencer; reads by the graphics
             // controller; chain 4 for both
             if (chain4)
                 cpu_off[1:0] = 0;
             else if (mem_wr ? seq_oe : gc_oe)
                 cpu_off[0] = 0;
+            // ET4000: the segment (the write one for writes, the read one
+            // for reads and the latches)
+            seg = mem_wr ? et_seg[3:0] : et_seg[7:4];
+            c18 = {seg[1:0], 16'(cpu_off)};
+            l18 = {et_seg[5:4], 16'(latch_off)};
+            if (chain4) begin                   // the linear byte system
+                c18 = {seg, mem_a[15:2]};
+                l18 = {et_seg[7:4], mem_a[15:2]};
+            end
+            if (ET4000) begin
+                cpu_off = VA'(c18);
+                latch_off = VA'(l18);
+            end
         end else begin
             if (chain_oe)
                 cpu_off[0] = mem_map == 0 ? mem_a[16] : !misc[5];
@@ -370,20 +406,47 @@ module ega #(
     // ---------------------------------------------------------------------
     // Video RAM
 
-    (* ram_style = "block" *) logic [31:0] vram [0:65535];
     logic [31:0] cpu_q, disp_q;
-    logic [15:0] disp_a;
+    logic [VA-1:0] disp_a;
     logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read
-    wire  [15:0] cpu_ram_a = test_en ? test_a : rd_st == 2'd1 ? latch_off : cpu_off;
-    always_ff @(posedge clk) begin
-        if (mem_wr && mem_sel)
-            for (int p = 0; p < 4; p++)
-                if (wr_en[p])
-                    vram[cpu_ram_a][p*8 +: 8] <= wr_q[p*8 +: 8];
-        cpu_q <= vram[cpu_ram_a];
+    wire  [VA-1:0] cpu_ram_a = test_en ? VA'(test_a) : rd_st == 2'd1 ? latch_off : cpu_off;
+    generate
+    if (ET4000) begin : g_vram_et
+        // 1 MB: 128K rows of two 4-plane words (UltraRAM is 4K x 72)
+        (* ram_style = "ultra" *) logic [63:0] vram [0:131071];
+        logic [63:0] cpu_row, disp_row;
+        logic        cpu_hi, disp_hi;
+        // (UltraRAM: byte writes, no read in a write's cycle)
+        wire [7:0] wr_be = !(mem_wr && mem_sel) ? 8'h00 :
+                           cpu_ram_a[0] ? {wr_en, 4'b0000} : {4'b0000, wr_en};
+        wire [63:0] wr_q2 = {wr_q, wr_q};
+        always_ff @(posedge clk) begin
+            for (int b = 0; b < 8; b++)
+                if (wr_be[b])
+                    vram[cpu_ram_a[17:1]][b*8 +: 8] <= wr_q2[b*8 +: 8];
+            if (wr_be == 0)
+                cpu_row <= vram[cpu_ram_a[17:1]];
+            cpu_hi <= cpu_ram_a[0];
+        end
+        always_ff @(posedge clk) begin
+            disp_row <= vram[disp_a[17:1]];
+            disp_hi <= disp_a[0];
+        end
+        assign cpu_q = cpu_hi ? cpu_row[63:32] : cpu_row[31:0];
+        assign disp_q = disp_hi ? disp_row[63:32] : disp_row[31:0];
+    end else begin : g_vram
+        (* ram_style = "block" *) logic [31:0] vram [0:65535];
+        always_ff @(posedge clk) begin
+            if (mem_wr && mem_sel)
+                for (int p = 0; p < 4; p++)
+                    if (wr_en[p])
+                        vram[cpu_ram_a][p*8 +: 8] <= wr_q[p*8 +: 8];
+            cpu_q <= vram[cpu_ram_a];
+        end
+        always_ff @(posedge clk)
+            disp_q <= vram[disp_a];
     end
-    always_ff @(posedge clk)
-        disp_q <= vram[disp_a];
+    endgenerate
     assign test_q = cpu_q;
 
     // Reads, once per read (a level is fine): the data from cpu_off, then
@@ -438,9 +501,35 @@ module ega #(
     // ---------------------------------------------------------------------
     // Sequencer: dots and characters
 
+    // ET4000: its eight clocks, a phase accumulator on clk
+    function automatic logic [31:0] et_inc(int sel);
+        real mhz;
+        case (sel)
+        0: mhz = 25.175;
+        1: mhz = 28.322;
+        2: mhz = 32.514;
+        3: mhz = 36.0;
+        4: mhz = 40.0;
+        5: mhz = 44.9;
+        6: mhz = 31.5;
+        default: mhz = 37.5;
+        endcase
+        return 32'(longint'(mhz * 1.0e6 / CLK_HZ * 4294967296.0));
+    endfunction
+    localparam logic [31:0] ET_INC [0:7] = '{et_inc(0), et_inc(1), et_inc(2), et_inc(3),
+                                             et_inc(4), et_inc(5), et_inc(6), et_inc(7)};
+    logic [31:0] et_phase, et_step;
+    logic        et_dce;
+    always_ff @(posedge clk) begin
+        et_step <= ET_INC[{et_crtc[4][1], misc[3:2]}];
+        {et_dce, et_phase} <= {1'b0, et_phase} + {1'b0, et_step};
+    end
+
     logic dce;
     always_comb
-        if (VGA)
+        if (ET4000)
+            dce = et_dce;
+        else if (VGA)
             dce = misc[3:2] == 2'b01 ? dce28 : dce25;
         else
             dce = misc[3:2] == 2'b01 ? dce16 : dce14;
@@ -465,27 +554,35 @@ module ega #(
     // ---------------------------------------------------------------------
     // CRTC
 
-    logic [9:0] vt, vde, vrs, svb, lcmp;
+    // (ET4000: bit 10 of each from CRTC 35h)
+    logic [10:0] vt, vde, vrs, svb, lcmp;
     logic [7:0] htot;                   // the last character of a line
     always_comb
         if (VGA) begin
-            vt   = {crtc[7][5], crtc[7][0], crtc[6]};
-            vde  = {crtc[7][6], crtc[7][1], crtc[18]};
-            vrs  = {crtc[7][7], crtc[7][2], crtc[16]};
-            svb  = {crtc[9][5], crtc[7][3], crtc[21]};
-            lcmp = {crtc[9][6], crtc[7][4], crtc[24]};
+            vt   = {ET4000 && et_crtc[5][1], crtc[7][5], crtc[7][0], crtc[6]};
+            vde  = {ET4000 && et_crtc[5][2], crtc[7][6], crtc[7][1], crtc[18]};
+            vrs  = {ET4000 && et_crtc[5][3], crtc[7][7], crtc[7][2], crtc[16]};
+            svb  = {ET4000 && et_crtc[5][0], crtc[9][5], crtc[7][3], crtc[21]};
+            lcmp = {ET4000 && et_crtc[5][4], crtc[9][6], crtc[7][4], crtc[24]};
             htot = crtc[0] + 8'd4;
         end else begin
-            vt   = {1'b0, crtc[7][0], crtc[6]};
-            vde  = {1'b0, crtc[7][1], crtc[18]};
-            vrs  = {1'b0, crtc[7][2], crtc[16]};
-            svb  = {1'b0, crtc[7][3], crtc[21]};
-            lcmp = {1'b0, crtc[7][4], crtc[24]};
+            vt   = {2'b0, crtc[7][0], crtc[6]};
+            vde  = {2'b0, crtc[7][1], crtc[18]};
+            vrs  = {2'b0, crtc[7][2], crtc[16]};
+            svb  = {2'b0, crtc[7][3], crtc[21]};
+            lcmp = {2'b0, crtc[7][4], crtc[24]};
             htot = crtc[0] + 8'd1;
         end
     wire [1:0] hskew = crtc[5][6:5];    // horizontal retrace delay
     wire [1:0] deskew = crtc[3][6:5];   // display enable skew
-    wire [15:0] start_a = {crtc[12], crtc[13]} + (VGA ? 16'(crtc[8][6:5]) : 16'd0);
+    wire [VA-1:0] start_a = VA'({ET4000 ? et_crtc[3][1:0] : 2'b00, crtc[12], crtc[13]}) +
+                            (VGA ? VA'(crtc[8][6:5]) : VA'(0));
+    // A row's memory: twice the offset (ET4000: its bit 8 in CRTC 3Fh)
+    wire [VA-1:0] row_step = VA'({ET4000 && et_crtc3f[7], crtc[19], 1'b0});
+    // ET4000: chain 4, the linear address; with the attribute controller's
+    // 8-bit mode clear, the high-resolution 256 colours (a byte a dot)
+    wire       et_linear = ET4000 && chain4;
+    wire       et_hires8 = ET4000 && shift256 && !ac_mode[6];
     wire [15:0] cursor_a = {crtc[14], crtc[15]};
     wire [7:0] mode_ctl = crtc[23];
     wire       dword = VGA && crtc[20][6];
@@ -495,11 +592,11 @@ module ega #(
     wire [4:0] underline = crtc[20][4:0];
 
     logic [7:0]  hc;                    // character in the line
-    logic [9:0]  vc;                    // scan line
+    logic [10:0] vc;                    // scan line
     logic [4:0]  rs;                    // row scan (line in the character row)
     logic        rs_half;               // scan doubling: the second line
-    logic [15:0] ma_row;                // memory address of the row
-    logic [15:0] sa_latch;              // start address, latched at vertical retrace
+    logic [VA-1:0] ma_row;              // memory address of the row
+    logic [VA-1:0] sa_latch;            // start address, latched at vertical retrace
     logic        hblank, hsync, vblank, vsync, vint;
     logic        split;                 // past the line compare this frame
     logic [4:0]  frame;                 // blink counter
@@ -547,7 +644,7 @@ module ega #(
     } cflags_t;
 
     cflags_t cf [0:4];                  // cf[0] the newest character
-    logic [15:0] fetch_a;
+    logic [VA-1:0] fetch_a;
     logic [4:0]  fetch_rs;
 
     always_ff @(posedge clk) begin
@@ -570,10 +667,10 @@ module ega #(
                 vint <= 0;
             if (cclk) begin
                 logic [7:0]  nhc;
-                logic [9:0]  nvc;
+                logic [10:0] nvc;
                 logic [4:0]  nrs;
                 logic        nhalf;
-                logic [15:0] nrow, ma;
+                logic [VA-1:0] nrow, ma;
                 logic        nhb, nhs, nvb, nvs, line;
                 nhc = hc;
                 nvc = vc;
@@ -601,7 +698,7 @@ module ega #(
                             nhalf = 0;
                             if (rs == max_scan) begin
                                 nrs = 0;
-                                nrow = ma_row + {7'd0, crtc[19], 1'b0};
+                                nrow = ma_row + row_step;
                             end else
                                 nrs = rs + 1'b1;
                         end
@@ -645,16 +742,21 @@ module ega #(
                 vblank <= nvb;
                 vsync <= nvs;
 
-                // This character's fetch
-                ma = nrow + (count4 ? {10'd0, nhc[7:2]} :
-                             mode_ctl[3] ? {9'd0, nhc[7:1]} : {8'd0, nhc});
-                fetch_a <= crtc_addr(ma, nrs);
+                // This character's fetch (ET4000, chain 4: linear)
+                if (et_linear)
+                    ma = nrow + (et_hires8 ? VA'({nhc, 1'b0}) : VA'(nhc));
+                else
+                    ma = nrow + (count4 ? VA'(nhc[7:2]) : mode_ctl[3] ? VA'(nhc[7:1]) : VA'(nhc));
+                if (et_linear)
+                    fetch_a <= ma;
+                else
+                    fetch_a <= VA'({ma >> 16, crtc_addr(ma[15:0], nrs)});   // (the bits above the 16)
                 fetch_rs <= nrs;
                 for (int i = 4; i > 0; i--)
                     cf[i] <= cf[i-1];
                 cf[0].de <= nhc <= crtc[1] && nvc <= vde;
                 cf[0].blank <= nhb || nvb;
-                cf[0].cursor <= !ac_mode[0] && ma == cursor_a + 16'(crtc[11][6:5]) &&
+                cf[0].cursor <= !ac_mode[0] && ma[15:0] == cursor_a + 16'(crtc[11][6:5]) &&
                                 cursor_row(nrs) && frame[3];
             end
         end
@@ -663,10 +765,12 @@ module ega #(
     // ---------------------------------------------------------------------
     // Fetch: the four planes at the character's address, then in text modes
     // the glyph row from plane 2. Character maps: EGA 4 at 16K steps; VGA 8,
-    // the third select bit for the 8K half.
+    // the third select bit for the 8K half. ET4000 high-resolution 256
+    // colours: the four planes at the next address instead (eight bytes).
 
     logic [2:0]  fst;
     logic [31:0] f_planes;
+    logic [31:0] f_next;                // ET4000: the next address's four planes
     logic [7:0]  f_glyph;
     logic [4:0]  f_rs;
     wire  [2:0]  font_a = {VGA && seq[3][5], seq[3][3:2]};
@@ -689,12 +793,16 @@ module ega #(
                 f_planes <= disp_q;
                 f_rs <= fetch_rs;
                 font = disp_q[11] && font_a != font_b ? font_a : font_b;
-                disp_a <= {font[1:0], font[2], disp_q[7:0], fetch_rs};
+                if (et_hires8)
+                    disp_a <= fetch_a + 1'b1;
+                else
+                    disp_a <= VA'({font[1:0], font[2], disp_q[7:0], fetch_rs});
                 fst <= 4;
             end
             3'd4: fst <= 5;
             3'd5: begin
                 f_glyph <= disp_q[23:16];
+                f_next <= disp_q;
                 fst <= 0;
             end
             default: fst <= 0;
@@ -753,6 +861,11 @@ module ega #(
                 for (int i = 0; i < 8; i++)
                     n_dots[i] <= palette(g[7-i] ? fg : bg);
                 n_dots[8] <= palette(d8 ? fg : bg);
+            end else if (et_hires8) begin
+                // ET4000 high resolution: a byte a dot, straight to the DAC
+                for (int i = 0; i < 8; i++)
+                    n_dots[i] <= i < 4 ? f_planes[i*8 +: 8] : f_next[(i - 4)*8 +: 8];
+                n_dots[8] <= f_next[31:24];
             end else if (shift256) begin
                 // VGA 256 colours: a byte per plane, a pixel two dots wide
                 for (int i = 0; i < 8; i++)
@@ -913,7 +1026,8 @@ module ega #(
                     io_rdata = {2'b00, crtc_a};
                 else if (io_a == crtc_base + 5)
                     io_rdata = crtc_a < 25 ? crtc[crtc_a[4:0]] :
-                               ET4000 && crtc_a[5:3] == 3'b110 ? et_crtc[crtc_a[2:0]] : 8'hff;
+                               ET4000 && crtc_a[5:3] == 3'b110 ? et_crtc[crtc_a[2:0]] :
+                               ET4000 && crtc_a == 6'h3f ? et_crtc3f : 8'hff;
                 else
                     io_sel = 0;
             endcase

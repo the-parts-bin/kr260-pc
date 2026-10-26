@@ -6,7 +6,7 @@
 # (serial mouse movement) and print port E9h lines ("e9: ...").
 #
 #   make serial      the COM port (rtl/serial/uart8250.sv) and the serial mouse
-#   make sb          the Sound Blaster Pro (rtl/audio/sb_pro.sv)
+#   make sb          the Sound Blaster Pro and 16 (rtl/audio/sb_pro.sv)
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
@@ -173,9 +173,15 @@ obj/sb/Vtb_sb: $(SB_RTL) sb/tb_sb.sv sb/tb_sb.cpp
 	mkdir -p obj/sb
 	$(VERILATOR) $(VFLAGS) --top-module tb_sb -Mdir obj/sb $(SB_RTL) \
 		sb/tb_sb.sv sb/tb_sb.cpp -o Vtb_sb
+# (the SB16: the same, its expectations)
+obj/sb16/Vtb_sb: $(SB_RTL) sb/tb_sb.sv sb/tb_sb.cpp
+	mkdir -p obj/sb16
+	$(VERILATOR) $(VFLAGS) --top-module tb_sb -GSB16=1 -CFLAGS -DTB_SB16 -Mdir obj/sb16 $(SB_RTL) \
+		sb/tb_sb.sv sb/tb_sb.cpp -o Vtb_sb
 
-sb: obj/sb/Vtb_sb
+sb: obj/sb/Vtb_sb obj/sb16/Vtb_sb
 	obj/sb/Vtb_sb
+	obj/sb16/Vtb_sb
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)

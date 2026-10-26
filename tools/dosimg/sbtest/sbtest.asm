@@ -14,6 +14,9 @@
 ;                       AH=87h): interrupts (1), ticks (2)
 ;   XWRITE xx           the DSP's E2h byte (for A5h, the first after a reset:
 ;                       DD) written by DMA to 2 MB + 100h, read back
+;   HDMA n t            (an SB16: version 4.xx) the buffer as 16-bit samples
+;                       at 11025 Hz on DMA 5 (the second 8237), 0.5 s:
+;                       interrupts (1), ticks (9)
 ;   END
         org 100h
 
@@ -54,6 +57,7 @@ BLOCK   equ 2198                ; auto-init blocks: 0.2 s
         call dsp_rd
         mov ah, al
         call dsp_rd
+        mov [ver], ax
         call hex
         call newline
 
@@ -237,6 +241,57 @@ BLOCK   equ 2198                ; auto-init blocks: 0.2 s
         call hex
         call newline
 
+        ; SB16: 16-bit samples on DMA 5
+        cmp byte [ver + 1], 4
+        jb .no16
+        mov al, 5               ; mask channel 5
+        out 0D4h, al
+        xor al, al
+        out 0D8h, al            ; flip-flop
+        mov al, 49h             ; single, read, channel 5
+        out 0D6h, al
+        mov ax, [buf_seg]       ; word address: (linear / 2) mod 64K
+        mov al, ah
+        shr al, 4               ; the page: linear bits 23-16
+        out 8Bh, al
+        xor bx, bx
+        test al, 1
+        jz .even
+        mov bx, 8000h
+.even:  mov al, bl
+        out 0C4h, al
+        mov al, bh
+        out 0C4h, al
+        mov ax, HWORDS - 1
+        out 0C6h, al
+        mov al, ah
+        out 0C6h, al
+        mov al, 1               ; unmask channel 5
+        out 0D4h, al
+        mov al, 41h             ; 11025 Hz
+        call dsp_wr
+        mov al, 11025 >> 8
+        call dsp_wr
+        mov al, 11025 & 0FFh
+        call dsp_wr
+        mov word [irqs], 0
+        call ticks
+        mov [t0], ax
+        mov al, 0B0h            ; 16-bit, single-cycle
+        call dsp_wr
+        mov al, 10h             ; signed, mono
+        call dsp_wr
+        mov ax, HWORDS - 1
+        call dsp_wr16
+        mov bx, 1
+        mov cx, 30
+        call wait_irqs
+        mov dx, s_hdma
+        call result
+        mov al, 5
+        out 0D4h, al
+.no16:
+
         mov al, 0D3h            ; speaker off
         call dsp_wr
         mov al, 5               ; mask channel 1
@@ -261,7 +316,9 @@ done:   mov dx, s_end
 irq5:   push ax
         push dx
         inc word [cs:irqs]
-        mov dx, 22Eh            ; acknowledge
+        mov dx, 22Eh            ; acknowledge (8-bit)
+        in al, dx
+        inc dx                  ; (SB16: 16-bit)
         in al, dx
         mov al, 20h
         out 20h, al
@@ -485,6 +542,7 @@ hex:    push cx
 
 XBUF    equ 200000h         ; 2 MB: past the UltraRAM's extended memory
 XLEN    equ 1098            ; 0.1 s at 11 kHz
+HWORDS  equ SINGLE / 2      ; SB16: the buffer as words, 0.5 s at 11025 Hz
 
 ; INT 15h AH=87h's descriptors: two empty, source, destination, two empty
         align 8
@@ -502,6 +560,7 @@ t0      dw 0
 buf_seg dw 0
 old_off dw 0
 old_seg dw 0
+ver     dw 0
 s_reset db 'RESET ', 0
 s_none  db 'NONE', 0
 s_ver   db 'VER ', 0
@@ -511,4 +570,5 @@ s_auto  db 'AUTO ', 0
 s_after db 'AFTER ', 0
 s_xread db 'XREAD ', 0
 s_xwrite db 'XWRITE ', 0
+s_hdma  db 'HDMA ', 0
 s_end   db 'END', 0

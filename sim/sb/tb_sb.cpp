@@ -5,6 +5,12 @@
 // byte; the mixer's registers, stereo and the output levels. This file
 // plays the 8237: a request is acknowledged a few clocks later and the
 // byte comes from (or goes to) a buffer.
+//
+// Built with TB_SB16 (and the card's SB16 = 1) instead: the Sound Blaster
+// 16's version, the sample rate, the generic 8- and 16-bit transfers (the
+// 16-bit ones on a second, 16-bit channel played the same way), their
+// interrupts and acknowledges, pause and the end of auto-init, the CT1745
+// mixer's registers and volumes.
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -26,9 +32,26 @@ static size_t mem_pos;
 static std::vector<uint8_t> written;    // what writes gave
 static uint64_t transfers;
 static int dma_state;                   // 0 idle, >0 clocks into a transfer
+// The 16-bit channel
+static std::vector<uint16_t> mem16;
+static size_t mem16_pos;
+static uint64_t transfers16;
+static int dma16_state;
 
 static void tick()
 {
+	t->dma16_done = 0;
+	if (dma16_state == 0 && t->drq16)
+		dma16_state = 1;
+	else if (dma16_state > 0)
+		dma16_state++;
+	t->dack16 = dma16_state >= 4 && dma16_state < 12;
+	if (dma16_state == 12) {
+		t->dma16_rdata = mem16.empty() ? 0 : mem16[mem16_pos++ % mem16.size()];
+		t->dma16_done = 1;
+		transfers16++;
+		dma16_state = 0;
+	}
 	t->dma_done = 0;
 	if (dma_state == 0 && t->drq)
 		dma_state = 1;
@@ -128,6 +151,10 @@ static uint8_t e2_expect(uint8_t v, int n, uint8_t x)
 	return uint8_t(v + tab[n % 4][8]);
 }
 
+#ifdef TB_SB16
+static void sb16_tests();
+#endif
+
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
@@ -136,6 +163,9 @@ int main(int argc, char **argv)
 	ticks(10);
 	t->rst = 0;
 	ticks(10);
+#ifdef TB_SB16
+	sb16_tests();
+#else
 	char what[160];
 
 	// ---- the DSP: reset, version, identification, test register
@@ -322,9 +352,138 @@ int main(int argc, char **argv)
 	wr(0x5, 0x0e);
 	ticks(10);
 	check(L() == 0, "FM volume: left off");
+#endif
 
 	printf("%d failures\n", failures);
 	t->final();
 	t.reset();
 	return failures ? 1 : 0;
 }
+
+#ifdef TB_SB16
+static void mixer(uint8_t i, uint8_t v) { wr(0x4, i); wr(0x5, v); }
+static uint8_t mixer_rd(uint8_t i) { wr(0x4, i); return rd(0x5); }
+static void rate(unsigned hz) { dsp(0x41); dsp(hz >> 8); dsp(hz & 0xff); }
+
+static void sb16_tests()
+{
+	char what[160];
+
+	// ---- the DSP: reset, version 4.05, the speaker on
+	check(dsp_reset(), "reset: AAh");
+	dsp(0xe1);
+	uint8_t v1 = rd(0xa), v2 = rd(0xa);
+	snprintf(what, sizeof what, "version %d.%02d (4.05)", v1, v2);
+	check(v1 == 4 && v2 == 5, what);
+	dsp(0xd8);
+	check(rd(0xa) == 0xff, "the speaker on after reset");
+
+	// ---- the mixer's setup and status registers
+	check(mixer_rd(0x80) == 0x02, "80h: IRQ 5");
+	check(mixer_rd(0x81) == 0x22, "81h: DMA 1 and 5");
+	check(mixer_rd(0x30) == 0xc0 && mixer_rd(0x32) == 0xc0, "master and voice -14 dB after reset");
+
+	// ---- F3: the 16-bit interrupt, in 82h, acknowledged by reading 2xF
+	dsp(0xf3);
+	check(wait_irq(100) >= 0, "F3: interrupt");
+	check((mixer_rd(0x82) & 3) == 2, "82h: the 16-bit one");
+	rd(0xf);
+	ticks(4);
+	check(!t->irq && (mixer_rd(0x82) & 3) == 0, "2xF read: acknowledged");
+
+	// ---- 16-bit single-cycle, mono, signed: 10 samples at 10 kHz
+	mem16 = {0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x7fff, 0x4000, 0x2000};
+	mem16_pos = 0;
+	transfers16 = transfers = 0;
+	rate(10000);
+	uint64_t t0 = clocks;
+	dsp(0xb0);
+	dsp(0x10);
+	dsp(9);
+	dsp(0);
+	long w = wait_irq(us(5000));
+	double el = (clocks - t0) * 1e6 / CLK_HZ;
+	snprintf(what, sizeof what, "B0h: interrupt after %.1f us (10 x 100 us), %llu words, %llu bytes",
+		 el, (unsigned long long)transfers16, (unsigned long long)transfers);
+	check(w >= 0 && el > 990 && el < 1010 && transfers16 == 10 && transfers == 0, what);
+	check((mixer_rd(0x82) & 3) == 2, "the 16-bit interrupt");
+	rd(0xf);
+	ticks(10);
+	snprintf(what, sizeof what, "the last sample on the output (2000h: %d, %d)", L(), R());
+	check(L() > 0 && L() == R(), what);
+
+	// ---- 16-bit auto-init, stereo: blocks of 10 samples, 5 frames
+	mem16 = {0x4000, 0xc000};
+	mem16_pos = 0;
+	transfers16 = 0;
+	t0 = clocks;
+	dsp(0xb6);
+	dsp(0x30);
+	dsp(9);
+	dsp(0);
+	w = wait_irq(us(2000));
+	el = (clocks - t0) * 1e6 / CLK_HZ;
+	rd(0xf);
+	ticks(4);
+	long w2 = wait_irq(us(2000));
+	double el2 = (clocks - t0) * 1e6 / CLK_HZ;
+	rd(0xf);
+	snprintf(what, sizeof what, "B6h stereo: interrupts at %.1f and %.1f us (500, 1000)", el, el2);
+	check(w >= 0 && w2 >= 0 && el > 490 && el < 510 && el2 > 990 && el2 < 1010, what);
+	ticks(10);
+	snprintf(what, sizeof what, "stereo: left %d, right %d", L(), R());
+	check(L() > 0 && R() < 0, what);
+	dsp(0xd5);
+	uint64_t n = transfers16;
+	ticks(us(1000));
+	snprintf(what, sizeof what, "D5: paused (%llu, %llu words)", (unsigned long long)n,
+		 (unsigned long long)transfers16);
+	check(transfers16 <= n + 2, what);
+	dsp(0xd6);
+	dsp(0xd9);
+	w = wait_irq(us(1000));
+	rd(0xf);
+	n = transfers16;
+	ticks(us(1000));
+	snprintf(what, sizeof what, "D6, D9: continues, stops at the block's end (%llu words)",
+		 (unsigned long long)n);
+	check(w >= 0 && n % 10 == 0 && transfers16 == n, what);
+
+	// ---- 8-bit single-cycle, unsigned mono, on the 8-bit channel
+	mem = {0xc0};
+	mem_pos = 0;
+	transfers = transfers16 = 0;
+	t0 = clocks;
+	dsp(0xc0);
+	dsp(0x00);
+	dsp(9);
+	dsp(0);
+	w = wait_irq(us(5000));
+	el = (clocks - t0) * 1e6 / CLK_HZ;
+	snprintf(what, sizeof what, "C0h: interrupt after %.1f us, %llu bytes, %llu words", el,
+		 (unsigned long long)transfers, (unsigned long long)transfers16);
+	check(w >= 0 && el > 990 && el < 1010 && transfers == 10 && transfers16 == 0, what);
+	check((mixer_rd(0x82) & 3) == 1, "the 8-bit interrupt");
+	ack();
+	ticks(10);
+	check(L() > 0 && L() == R(), "C0h: the sample on the output");
+
+	// ---- volumes: the Pro's register maps to the SB16's, 5 bits a side
+	int full = L();
+	mixer(0x22, 0x0f);              // master: left 0, right full
+	check(mixer_rd(0x30) == 0x08 && mixer_rd(0x31) == 0xf8, "22h sets 30h/31h");
+	ticks(10);
+	check(L() == 0 && R() > full, "master: left off, right up");
+	mixer(0x30, 0xf8);
+	mixer(0x31, 0xf8);
+	mixer(0x32, 0xb8);              // voice left 23 of 31: -16 dB
+	mixer(0x33, 0xf8);
+	ticks(10);
+	snprintf(what, sizeof what, "voice 23: %d (-16 dB of %d)", L(), R());
+	check(L() > R() / 8 && L() < R() / 5, what);
+	mixer(0x41, 0x40);              // output gain x2, left
+	ticks(10);
+	snprintf(what, sizeof what, "output gain x2: %d", L());
+	check(L() > R() / 4 && L() < R() / 2, what);
+}
+#endif

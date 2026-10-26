@@ -2,7 +2,7 @@
 //
 //   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
 //                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N[@MS]]
-//                 [--iotrace N] [--warm] [--hd IMG] [--fd0 IMG] [--fd1 IMG]
+//                 [--iotrace N[@ms]] [--warm] [--hd IMG] [--fd0 IMG] [--fd1 IMG]
 //                 [--sw1 HEX] [--wav FILE] [--composite] [--mouse MS]
 //
 // --save MS FILE writes a snapshot of the machine to FILE at the first moment
@@ -162,6 +162,7 @@ int main(int argc, char **argv)
 	double save_at = -1;
 	std::string save_file, restore_file;
 	long trace = 0, iotrace = 0;
+	double iotrace_at = 0;      // --iotrace N@MS: from MS on
 	double trace_at = 0;        // --trace N@MS: from MS on
 	bool warm = false;
 	std::string hd, wav, fd[2];
@@ -215,7 +216,10 @@ int main(int argc, char **argv)
 		} else if (a == "--warm") {
 			warm = true;
 		} else if (a == "--iotrace" && more) {
-			iotrace = atol(argv[++i]);
+			std::string v = argv[++i];
+			size_t at = v.find('@');
+			iotrace = atol(v.c_str());
+			iotrace_at = at == std::string::npos ? 0 : atof(v.c_str() + at + 1);
 		} else if (a == "--trace" && more) {
 			std::string v = argv[++i];
 			size_t at = v.find('@');
@@ -613,7 +617,8 @@ int main(int argc, char **argv)
 
 		bool io = t.dbg_type == 1 || t.dbg_type == 2 || t.dbg_type == 0;
 		const bool tracing = trace > 0 && (trace_at == 0 || m.cycles / CLK_HZ * 1000 >= trace_at);
-		if (t.dbg_cyc && (tracing || (iotrace > 0 && io))) {
+		const bool iotracing = iotrace > 0 && (iotrace_at == 0 || m.cycles / CLK_HZ * 1000 >= iotrace_at);
+		if (t.dbg_cyc && (tracing || (iotracing && io))) {
 			static const char *types[] = { "INTA", "IOR ", "IOW ", "HALT", "CODE", "MEMR", "MEMW", "PASV" };
 			printf("%10.3f us  %s %05x %02x\n", m.cycles / CLK_HZ * 1e6, types[t.dbg_type],
 			       t.dbg_addr, t.dbg_data);
@@ -625,7 +630,7 @@ int main(int argc, char **argv)
 
 		// DMA handshake changes (not the refresh on channel 0)
 		static uint8_t dma_d = 0;
-		if (iotrace > 0 && t.dbg_dma != dma_d && (t.dbg_dma & 0x80 || dma_d & 0x80 || t.dbg_dma & 0x0e)) {
+		if (iotracing && t.dbg_dma != dma_d && (t.dbg_dma & 0x80 || dma_d & 0x80 || t.dbg_dma & 0x0e)) {
 			printf("%10.3f us  DMA drq2 %d hrq %d hlda %d mw_n %d dack %x\n", m.cycles / CLK_HZ * 1e6,
 			       t.dbg_dma >> 7 & 1, t.dbg_dma >> 6 & 1, t.dbg_dma >> 5 & 1,
 			       t.dbg_dma >> 4 & 1, t.dbg_dma & 15);
