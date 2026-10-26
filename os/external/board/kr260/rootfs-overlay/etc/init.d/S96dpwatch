@@ -1,0 +1,121 @@
+#!/bin/sh
+#
+# DisplayPort recovery after a KVM switch. Switching the monitor back to the
+# board leaves it without a signal: the driver sees no hotplug, keeps the
+# link as it was, and a modeset to the same mode does not retrain it.
+#
+# Every 2 s the monitor's link status is read from its DPCD (lane status
+# 202h-203h, alignment 204h; /dev/drm_dp_aux0). With a lane not locked
+# (clock recovery, equalisation, symbol lock) or the lanes not aligned the
+# link is trained again: kr260-ui stopped, a modeset to another mode and
+# back, the framebuffer console blanked and unblanked (the CRTC off and
+# on), kr260-ui started again. If the link is still down at the next check,
+# the DisplayPort driver is unbound and bound again (a full reinit) and the
+# PL's live video switched back on (S80pl); its DMA audio does not come back
+# that way (until a reboot). The PC keeps running. While the link stays
+# down (the monitor on another input) the retries back off to every 10 s.
+#
+
+PIDFILE=/var/run/dpwatch.pid
+AUX=
+
+# 0 when the link is up: the lanes in use (LANE_COUNT_SET, 101h) locked
+dpcd() {
+	dd if=$AUX bs=1 skip=$(($1)) count=$2 2>/dev/null | od -An -tx1
+}
+link_ok() {
+	set -- $(dpcd 0x101 1)
+	[ $# = 1 ] || return 0          # no answer: nothing to judge
+	lanes=$((0x$1 & 0x1f))
+	set -- $(dpcd 0x202 3)
+	[ $# = 3 ] || return 0
+	case $lanes in
+	1) m0=$((0x07)) m1=0 ;;
+	2) m0=$((0x77)) m1=0 ;;
+	*) m0=$((0x77)) m1=$((0x77)) ;;
+	esac
+	[ $((0x$1 & m0)) = $m0 ] && [ $((0x$2 & m1)) = $m1 ] && [ $((0x$3 & 1)) = 1 ]
+}
+
+# A mode on the connected connector (its id and the CRTC's looked up: a
+# rebind may change them)
+setmode() {
+	conn=$(modetest -M zynqmp-dpsub -c 2>/dev/null | awk '$3 == "connected" { print $1; exit }')
+	crtc=$(modetest -M zynqmp-dpsub -p 2>/dev/null | awk '/^CRTCs/ { getline; getline; print $1; exit }')
+	[ -n "$conn" ] && [ -n "$crtc" ] &&
+		timeout 3 modetest -M zynqmp-dpsub -s $conn@$crtc:$1 </dev/null >/dev/null 2>&1
+}
+
+retrain() {
+	logger -t dpwatch "DisplayPort link down: training it again"
+	/etc/init.d/S95ui stop >/dev/null 2>&1
+	setmode 1280x720
+	setmode 1920x1080
+	echo 1 > /sys/class/graphics/fb0/blank
+	sleep 1
+	echo 0 > /sys/class/graphics/fb0/blank
+	sleep 1
+	/etc/init.d/S95ui start >/dev/null 2>&1
+}
+
+DEV=fd4a0000.display
+DRV=/sys/bus/platform/drivers/zynqmp-dpsub
+
+rebind() {
+	logger -t dpwatch "DisplayPort link still down: rebinding the driver"
+	/etc/init.d/S95ui stop >/dev/null 2>&1
+	echo $DEV > $DRV/unbind
+	sleep 1
+	echo $DEV > $DRV/bind
+	sleep 2
+	echo 1 > /sys/bus/platform/devices/$DEV/live_video
+	echo 1 > /sys/class/graphics/fb0/blank
+	echo 0 > /sys/class/graphics/fb0/blank
+	echo 1 > /sys/bus/platform/devices/$DEV/live_audio 2>/dev/null
+	/etc/init.d/S95ui start >/dev/null 2>&1
+}
+
+watch() {
+	wait=2
+	tries=0
+	while sleep 2; do
+		AUX=$(ls /dev/drm_dp_aux* 2>/dev/null | head -1)
+		[ -n "$AUX" ] && [ -c $AUX ] || continue
+		if link_ok; then
+			wait=2
+			tries=0
+			continue
+		fi
+		if [ $tries = 1 ]; then
+			rebind
+		else
+			retrain
+		fi
+		tries=$((tries + 1))
+		sleep $wait
+		[ $wait -ge 10 ] || wait=$((wait * 2))
+	done
+}
+
+case "$1" in
+start)
+	printf "Starting dpwatch: "
+	watch </dev/null >/dev/null 2>&1 &
+	echo $! > $PIDFILE
+	echo "OK"
+	;;
+stop)
+	printf "Stopping dpwatch: "
+	[ -f $PIDFILE ] && kill "$(cat $PIDFILE)" 2>/dev/null
+	rm -f $PIDFILE
+	echo "OK"
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

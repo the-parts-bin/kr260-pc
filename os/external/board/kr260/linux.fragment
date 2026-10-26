@@ -20,3 +20,6 @@ CONFIG_NETWORK_FILESYSTEMS=y
 CONFIG_SMB_SERVER=y
 # Partitioned disk images on loop devices (losetup -P)
 CONFIG_MSDOS_PARTITION=y
+# /dev/drm_dp_aux0: the monitor's DPCD, for dpwatch (S96dpwatch) to see a
+# lost link after a KVM switch
+CONFIG_DRM_DISPLAY_DP_AUX_CHARDEV=y
