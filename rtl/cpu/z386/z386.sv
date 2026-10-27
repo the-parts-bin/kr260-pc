@@ -225,6 +225,8 @@ reg        uc_active;               // Tracks when instruction execution has beg
 reg        fault_suppress_delay_slot;   // Fault handling: suppress delay slot after fault triggers
 
 // i_entry: load entry point into uaddr (e.g. when RNI), set init_cycle (queue NOT popped yet)
+wire       esc_nofpu = !i_bus.has_0f && i_bus.opcode[7:3] == 5'b11011 && !CR0[2] && !CR0[3];
+wire       esc_fnstsw_ax = esc_nofpu && i_bus.opcode == 8'hdf && i_bus.modrm == 8'he0;
 wire       i_entry_raw = (i_rni || i_rni_delay || ~uc_active) && ~halted && !stall && !decq_empty && !q_flush && !init_cycle &&
                          !fault_suppress_delay_slot && !interrupt_entry;
 assign     i_entry = i_entry_raw && !any_fault;
@@ -848,6 +850,16 @@ wire interrupt_pending = nmi_request_active || (intr_pending && EFLAGS[9]);
 // faults (the trap follows when it runs again). The microcode at 93Fh sets
 // DR6.BS and delivers it.
 localparam [11:0] UADDR_SINGLE_STEP = 12'h93F;
+// No coprocessor: with CR0.EM and TS clear, an ESC instruction (D8-DF) runs
+// WAIT's microcode (the TS/MP check, then nothing: no 387 is busy) instead
+// of its own, which drives the 387 protocol and without one wrote a word to
+// a stale address (the previous instruction's) and never stored the
+// operand: Windows 3.1's VMCPD probe (FNSTCW [SI]) overwrote its own RET.
+// FNSTSW AX loads FFFFh, what a 386 without a 387 reads from the open
+// bus; a store leaves memory as it was (the probes, VMCPD's 5A5Ah, DOS/4GW's
+// FFFFh, then see no coprocessor, as on the 386: FFFFh stored)
+localparam [11:0] UADDR_WAIT = 12'h3BD;
+localparam [11:0] UADDR_MOV_IMM = 12'h005;     // MOV reg, imm
 reg  tf_active;
 wire tf_trap_suppress = !i.has_0f && (i.opcode == 8'hCC || i.opcode == 8'hCD ||
                                       (i.opcode == 8'hCE && EFLAGS[11]) || i.opcode == 8'h17 ||
@@ -992,6 +1004,38 @@ always_ff @(posedge clk) begin
 end
 
 // synthesis translate_off
+// Debug (plusargs): +dbgline=HEX, the data cache's writes to that 16-byte
+// line (and its A20 alias) with the registers and the last four
+// instructions started; +dumpaddr=HEX (+dumpcs=HEX), the last 256 control
+// transfers at the first write to that address (from that CS); +dumpcs
+// alone, at the second instruction in that CS; +tracecs=HEX (+tracen=N),
+// each instruction started in that CS. A restored snapshot (sim/xt/tb_xt.cpp
+// --restore) takes the command line's again within 2^22 clocks.
+reg [31:0] DBG_LINE = 0;
+initial if ($value$plusargs("dbgline=%h", DBG_LINE)) $display("dbgline %08x", DBG_LINE);
+// The last four instructions started: CS, EIP, opcode, modrm, prefixes,
+// segment, displacement
+reg [111:0] dbg_hist [0:3];
+always @(posedge clk)
+    if (i_first && {CS, EIP} != dbg_hist[0][111:64]) begin
+        dbg_hist[3] <= dbg_hist[2];
+        dbg_hist[2] <= dbg_hist[1];
+        dbg_hist[1] <= dbg_hist[0];
+        dbg_hist[0] <= {CS, EIP, i.opcode, i.modrm, 4'(i.prefix_count), i.seg, i.displacement, 9'd0};
+    end
+always @(posedge clk) if (reset_n) begin
+    if (DBG_LINE != 0 && dcache_cpu_req && dcache_req_write && dcache_cpu_ready &&
+        (dcache_req_phys_addr_raw[31:4] & 28'hffeffff) == (DBG_LINE[31:4] & 28'hffeffff)) begin
+        $display("LINE dwrite %08x raw=%08x a20m=%0d be=%x data=%08x CS:EIP=%04x:%08x uc=%03x ES=%04x DS=%04x SS=%04x FS=%04x GS=%04x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ESP=%08x",
+                 dcache_req_phys_addr, dcache_req_phys_addr_raw, a20m, dcache_req_be, dcache_req_wdata, CS, EIP, uc_addr,
+                 ES, DS, SS, FS, GS, EAX, EBX, ECX, EDX, ESI, EDI, EBP, ESP);
+        for (int k = 0; k < 4; k++)
+            $display("LINE   before %0d: %04x:%08x op=%02x modrm=%02x pfx=%0d seg=%0d disp=%08x imm=%08x", k,
+                     dbg_hist[k][111:96], dbg_hist[k][95:64], dbg_hist[k][63:56], dbg_hist[k][55:48],
+                     dbg_hist[k][47:44], dbg_hist[k][43:41], dbg_hist[k][40:9], 32'd0);
+    end
+end
+
 // Debug: fault deliveries outside V86 mode, with the decoder's view of the
 // instruction (the first 8 at each place); the last 256 control transfers
 // (to another CS or more than 16 bytes away: from CS:EIP, its opcode, to
@@ -1001,12 +1045,14 @@ reg  [3:0] dbg_fault_rep;
 reg [111:0] dbg_ring [0:255];
 reg  [7:0] dbg_ring_n;
 reg        dbg_ring_dumped;
+reg        dbg_ud_dumped;
 reg [47:0] dbg_prev;
 reg  [7:0] dbg_prev_op;
 always @(posedge clk) begin
     if (!reset_n) begin
         dbg_ring_n <= 0;
         dbg_ring_dumped <= 0;
+        dbg_ud_dumped <= 0;
     end else if (i_first) begin
         if (CS != dbg_prev[47:32] || EIP - dbg_prev[31:0] > 32'd16 && dbg_prev[31:0] - EIP > 32'd16) begin
             dbg_ring[dbg_ring_n] <= {dbg_prev, dbg_prev_op, CS, EIP, EFLAGS[17], 7'd0};
@@ -1022,16 +1068,66 @@ always @(posedge clk) begin
                      i.prefix_count, i.rep_lock, i.data32, i.addr32, i.length, i.immediate);
         dbg_fault_rep <= {CS, EIP} != dbg_fault_at ? 4'd1 : (dbg_fault_rep == 4'd8 ? 4'd8 : dbg_fault_rep + 4'd1);
         dbg_fault_at <= {CS, EIP};
-        if (SIGMA[7:0] == 8'd6 && !dbg_ring_dumped && i.opcode != 8'ha6) begin
-            dbg_ring_dumped <= 1;
-            for (int k = 0; k < 256; k++) begin
-                automatic logic [111:0] e = dbg_ring[8'(dbg_ring_n + k)];
-                $display("JUMP %3d %04x:%08x op=%02x -> %04x:%08x%s", k, e[111:96], e[95:64], e[63:56],
-                         e[55:40], e[39:8], e[7] ? " vm" : "");
-            end
+        if (SIGMA[7:0] == 8'd6 && !dbg_ud_dumped && i.opcode != 8'ha6) begin
+            dbg_ud_dumped <= 1;
+            dbg_ring_dump();
         end
     end
+    // +dumpaddr=XXXXXXXX: also at the first data write to that address (with
+    // +dumpcs, from that CS)
+    if (reset_n && dbg_dump_addr != 0 && !dbg_addr_dumped && (dbg_dump_cs == 0 || CS == dbg_dump_cs) &&
+        dcache_cpu_req && dcache_req_write &&
+        dcache_cpu_ready && dcache_req_phys_addr[31:2] == dbg_dump_addr[31:2]) begin
+        dbg_addr_dumped <= 1;
+        $display("%0t: DUMPADDR %08x be=%x data=%08x CS:EIP=%04x:%08x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ESP=%08x SS=%04x DS=%04x ES=%04x",
+                 $time, dcache_req_phys_addr, dcache_req_be, dcache_req_wdata, CS, EIP, EAX, EBX, ECX, EDX,
+                 ESI, EDI, EBP, ESP, SS, DS, ES);
+        dbg_ring_dump();
+    end
+    // +dumpcs=XXXX: also at the second instruction run in that CS
+    if (reset_n && i_first && dbg_dump_cs != 0 && dbg_dump_addr == 0 && CS == dbg_dump_cs &&
+        dbg_prev[47:32] == dbg_dump_cs &&
+        !dbg_ring_dumped) begin
+        $display("%0t: DUMPCS CS:EIP=%04x:%08x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ESP=%08x SS=%04x DS=%04x ES=%04x",
+                 $time, CS, EIP, EAX, EBX, ECX, EDX, ESI, EDI, EBP, ESP, SS, DS, ES);
+        dbg_ring_dump();
+    end
 end
+reg [15:0] dbg_dump_cs = 0;
+initial void'($value$plusargs("dumpcs=%h", dbg_dump_cs));
+reg [31:0] dbg_dump_addr = 0;
+reg        dbg_addr_dumped = 0;
+initial void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
+// The plusargs again every 2^22 clocks; +tracecs (+tracen, default 100000)
+reg [21:0] dbg_pa_cnt = 0;
+reg [15:0] dbg_trace_cs = 0;
+reg [31:0] dbg_trace_n = 100000;
+always @(posedge clk) begin
+    dbg_pa_cnt <= dbg_pa_cnt + 1'b1;
+    if (dbg_pa_cnt == 0) begin
+        void'($value$plusargs("dbgline=%h", DBG_LINE));
+        void'($value$plusargs("dumpcs=%h", dbg_dump_cs));
+        void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
+        void'($value$plusargs("tracecs=%h", dbg_trace_cs));
+        if ($test$plusargs("tracen="))
+            void'($value$plusargs("tracen=%d", dbg_trace_n));
+    end
+    if (reset_n && i_first && dbg_trace_cs != 0 && CS == dbg_trace_cs && dbg_trace_n != 0 &&
+        {CS, EIP} != dbg_hist[0][111:64]) begin
+        dbg_trace_n <= dbg_trace_n - 1;
+        $display("T %04x:%04x %s%02x %02x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ESP=%08x DS=%04x ES=%04x SS=%04x FL=%04x",
+                 CS, EIP[15:0], i.has_0f ? "0f " : "", i.opcode, i.modrm, EAX, EBX, ECX, EDX, ESI, EDI,
+                 EBP, ESP, DS, ES, SS, EFLAGS[15:0]);
+    end
+end
+task automatic dbg_ring_dump;
+    dbg_ring_dumped <= 1;
+    for (int k = 0; k < 256; k++) begin
+        automatic logic [111:0] e = dbg_ring[8'(dbg_ring_n + k)];
+        $display("JUMP %3d %04x:%08x op=%02x -> %04x:%08x%s", k, e[111:96], e[95:64], e[63:56],
+                 e[55:40], e[39:8], e[7] ? " vm" : "");
+    end
+endtask
 // synthesis translate_on
 
 // CR3 register update
@@ -1669,7 +1765,7 @@ always_comb begin
         uaddr_now = uaddr + 12'd1;
 
     if (i_entry_raw)
-        uaddr_now = i_bus.entry_point;
+        uaddr_now = esc_fnstsw_ax ? UADDR_MOV_IMM : esc_nofpu ? UADDR_WAIT : i_bus.entry_point;
 
     if (uc_exec) begin
         if (uc_reljump_taken)
@@ -1951,6 +2047,13 @@ always_ff @(posedge clk) begin
         jcc_active <= 1'b0;
     end else if (i_pop) begin
         i <= i_bus;
+        if (esc_fnstsw_ax) begin        // as MOV AX, FFFFh
+            i.immediate <= 32'h0000ffff;
+            i.data32 <= 1'b0;
+            i.has_w_bit <= 1'b1;
+            i.has_embedded_register <= 1'b1;
+            i.dst_reg_sel <= 3'd0;
+        end
         // LSS/LFS/LGS (0F B2/B4/B5): put opcode in i.immediate for microcode XOR trick
         if (i_bus.has_0f && (i_bus.opcode == 8'hB2 || i_bus.opcode == 8'hB4 || i_bus.opcode == 8'hB5))
             i.immediate <= {24'h0, i_bus.opcode};

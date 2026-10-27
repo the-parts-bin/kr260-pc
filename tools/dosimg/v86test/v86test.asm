@@ -764,7 +764,10 @@ t_dr:   mov esi, s_dr
         jmp verdict
 
 ; No coprocessor: FNINIT, FNSTSW leave a status that is not 0 (how
-; programs find there is none). On a machine with one (QEMU) this fails.
+; programs find there is none); FNSTCW stores nothing anywhere (Windows
+; 3.1's VMCPD probe: z386 once wrote the address of the instruction before
+; it, here a guard word); FNSTSW AX gives FFFFh (the open bus). On a
+; machine with one (QEMU) this fails.
 t_fpu:  mov esi, s_fpu
         call begin
         mov word [fpu_sw], 5A5Ah
@@ -774,6 +777,23 @@ t_fpu:  mov esi, s_fpu
         or eax, eax
         setnz al
         mov edx, 1
+        call expect
+        mov word [fpu_cw], 5A5Ah
+        mov word [fpu_guard], 0C3C3h
+        fnstcw [fpu_cw]
+        movzx eax, word [fpu_cw]
+        cmp eax, 5A5Ah
+        setne al
+        movzx eax, al
+        xor edx, edx
+        call expect
+        movzx eax, word [fpu_guard]
+        mov edx, 0C3C3h
+        call expect
+        xor eax, eax
+        fnstsw ax
+        and eax, 0FFFFh
+        mov edx, 0FFFFh
         call expect
         EXPECT [nlog], 0
         jmp verdict
@@ -1078,6 +1098,8 @@ ro_seg  resw 1
 pic1m   resb 1
 pic2m   resb 1
 fpu_sw  resw 1
+fpu_cw  resw 1
+fpu_guard resw 1
         alignb 4
 kesp    resd 1
 nlog    resd 1
