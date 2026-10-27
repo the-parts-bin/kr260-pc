@@ -33,6 +33,8 @@ module tb_at #(
     input  wire  [27:0] hd_sectors,
     input  wire  [31:0] fd_media0,
     input  wire  [31:0] fd_media1,
+    input  wire   [3:0] ide_present,    // (hd_sectors: the XT's)
+    input  wire         net_rx,
     output wire         vid_ce,
     output wire         vid_hs,
     output wire         vid_vs,
@@ -60,8 +62,11 @@ module tb_at #(
     output wire   [1:0] blk_dev,
     output wire   [3:0] blk_count,
     output wire  [31:0] blk_lba,
+    output wire         blk_kind,
+    output wire  [63:0] blk_ext,
     input  wire         blk_ack,
     input  wire         blk_err,
+    input  wire  [95:0] blk_resp,
     input  wire   [9:0] blk_addr,
     input  wire         blk_we,
     input  wire  [31:0] blk_wdata,
@@ -71,6 +76,9 @@ module tb_at #(
     wire  [1:0] m_blk_dev;
     wire  [3:0] m_blk_count;
     wire [31:0] m_blk_lba;
+    wire        m_blk_kind;
+    wire [63:0] m_blk_ext;
+    wire [95:0] m_blk_resp;
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
     wire  [3:0] status;
@@ -98,9 +106,10 @@ module tb_at #(
         .sw1(sw1), .ext_kb(16'(EXT_LIMIT_KB)), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .mouse_valid(mouse_valid), .mouse_data(mouse_data), .mouse_ready(mouse_ready), .mouse_ps2(mouse_ps2), .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(vid_ce), .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
-        .hd_sectors(hd_sectors), .fd_media0(fd_media0), .fd_media1(fd_media1),
+        .fd_media0(fd_media0), .fd_media1(fd_media1), .ide_present(ide_present), .net_rx(net_rx),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .ddr_req(ddr_req), .ddr_we(ddr_we), .ddr_line(ddr_line), .ddr_wbe(ddr_wbe),
@@ -164,12 +173,13 @@ module tb_at #(
     blk_mailbox mb (
         .clk(clk), .rst(rst),
         .pending(blk_pending), .req_write(blk_write), .req_dev(blk_dev),
-        .req_count(blk_count), .req_lba(blk_lba), .ack(blk_ack), .ack_err(blk_err),
+        .req_count(blk_count), .req_lba(blk_lba), .req_kind(blk_kind), .req_ext(blk_ext),
+        .ack(blk_ack), .ack_err(blk_err), .resp(blk_resp),
         .h_addr(blk_addr), .h_we(blk_we), .h_wdata(blk_wdata), .h_rdata(blk_rdata),
         .m_clk(clk), .m_rst(rst),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
-        .m_count(m_blk_count), .m_lba(m_blk_lba),
-        .m_done(m_blk_done), .m_err(m_blk_err), .m_idle(m_blk_idle),
+        .m_count(m_blk_count), .m_lba(m_blk_lba), .m_kind(m_blk_kind), .m_ext(m_blk_ext),
+        .m_done(m_blk_done), .m_err(m_blk_err), .m_resp(m_blk_resp), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
     );
 endmodule

@@ -871,8 +871,12 @@ wire nmi_accept_boundary = i_rni_delay && !stall && !page_fault &&
 reg inhibit_interrupts;     // STI shadow: real 386 suppresses interrupt recognition for one instruction after STI
 
 assign mem_op_eligible = core_live && !mem_servicing;   // current RD/WR/IACK uop request
-wire uc_busreq = (uc_is_mem_busop && !mem_is_io) ||
-                 io_busop_rd || io_busop_wr ||
+reg        prot_redirect_prev;      // Protection redirect fired last cycle (suppresses LJUMP + relative jumps in delay slot)
+// A failed protection test blocks the bus operations in its delay slots
+// (as z486): an OUT the I/O bitmap traps went out anyway, and Windows'
+// VDD then made it again (every palette byte twice: a black screen)
+wire uc_busreq = (!prot_redirect_prev &&
+                  ((uc_is_mem_busop && !mem_is_io) || io_busop_rd || io_busop_wr)) ||
                  iack_busop;
 wire mem_req_current = mem_op_eligible && uc_busreq;    // drives paging unit
 
@@ -1009,7 +1013,9 @@ end
 // instructions started; +dumpaddr=HEX (+dumpcs=HEX), the last 256 control
 // transfers at the first write to that address (from that CS); +dumpcs
 // alone, at the second instruction in that CS; +tracecs=HEX (+tracen=N),
-// each instruction started in that CS. A restored snapshot (sim/xt/tb_xt.cpp
+// each instruction started in that CS (+traceip=HEX: only at that offset);
+// +logint=HEX, the INT n instructions
+// with that vector in real and V86 mode, with the registers. A restored snapshot (sim/xt/tb_xt.cpp
 // --restore) takes the command line's again within 2^22 clocks.
 reg [31:0] DBG_LINE = 0;
 initial if ($value$plusargs("dbgline=%h", DBG_LINE)) $display("dbgline %08x", DBG_LINE);
@@ -1101,18 +1107,35 @@ initial void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
 // The plusargs again every 2^22 clocks; +tracecs (+tracen, default 100000)
 reg [21:0] dbg_pa_cnt = 0;
 reg [15:0] dbg_trace_cs = 0;
+reg [8:0]  dbg_log_int = 0;             // [8]: on
+reg [16:0] dbg_trace_ip = 0;            // [16]: on
 reg [31:0] dbg_trace_n = 100000;
+reg [31:0] dbg_tracen_arg = 0;          // the +tracen last applied
 always @(posedge clk) begin
+    automatic logic [31:0] v;
     dbg_pa_cnt <= dbg_pa_cnt + 1'b1;
     if (dbg_pa_cnt == 0) begin
         void'($value$plusargs("dbgline=%h", DBG_LINE));
         void'($value$plusargs("dumpcs=%h", dbg_dump_cs));
         void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
         void'($value$plusargs("tracecs=%h", dbg_trace_cs));
-        if ($test$plusargs("tracen="))
-            void'($value$plusargs("tracen=%d", dbg_trace_n));
+        if ($value$plusargs("traceip=%h", dbg_trace_ip[15:0]))
+            dbg_trace_ip[16] = 1;
+        // (a new +tracen once: the count runs out)
+        if ($value$plusargs("tracen=%d", v) && v != dbg_tracen_arg) begin
+            dbg_tracen_arg = v;
+            dbg_trace_n = v;
+        end
+        if ($value$plusargs("logint=%h", dbg_log_int[7:0]))
+            dbg_log_int[8] = 1;
     end
+    if (reset_n && i_first && dbg_log_int[8] && !i.has_0f && i.opcode == 8'hcd &&
+        i.immediate[7:0] == dbg_log_int[7:0] && (!CR0[0] || EFLAGS[17]) && {CS, EIP} != dbg_hist[0][111:64])
+        $display("INT%02x %04x:%04x%s AX=%04x BX=%04x CX=%04x DX=%04x SI=%04x DI=%04x BP=%04x DS=%04x ES=%04x SS=%04x",
+                 dbg_log_int[7:0], CS, EIP[15:0], EFLAGS[17] ? " vm" : "", EAX[15:0], EBX[15:0], ECX[15:0],
+                 EDX[15:0], ESI[15:0], EDI[15:0], EBP[15:0], DS, ES, SS);
     if (reset_n && i_first && dbg_trace_cs != 0 && CS == dbg_trace_cs && dbg_trace_n != 0 &&
+        (!dbg_trace_ip[16] || EIP[15:0] == dbg_trace_ip[15:0]) &&
         {CS, EIP} != dbg_hist[0][111:64]) begin
         dbg_trace_n <= dbg_trace_n - 1;
         $display("T %04x:%04x %s%02x %02x EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ESP=%08x DS=%04x ES=%04x SS=%04x FL=%04x",
@@ -1517,7 +1540,6 @@ reg  [1:0] instr_bt_sel;            // BT operation selector (eliminates 8-bit c
 reg  [4:0] instr_szext_op;          // Pre-decoded MOVZX/MOVSX/CBW ALU op
 reg        stack_init_pending;      // Cycle after i_pop for stack op - ALU computes new SP
 reg        prot_test_inflight;      // Protection test is in pipeline (waiting for result)
-reg        prot_redirect_prev;      // Protection redirect fired last cycle (suppresses LJUMP + relative jumps in delay slot)
 
 reg [31:0] ea_reg;                  // Early EA registered at i_pop (ALU path / stack-dest EA, e.g. POP [mem]); read via SRC_EA, off the i_first seg/TLB cone
 

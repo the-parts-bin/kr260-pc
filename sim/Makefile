@@ -7,6 +7,7 @@
 #
 #   make serial      the COM port (rtl/serial/uart8250.sv) and the serial mouse
 #   make sb          the Sound Blaster Pro and 16 (rtl/audio/sb_pro.sv)
+#   make net         the NE2000 (rtl/io/ne2000.sv) on pc-run's looped-back wire
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
@@ -118,7 +119,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: serial sb at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: serial sb net at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -182,6 +183,15 @@ obj/sb16/Vtb_sb: $(SB_RTL) sb/tb_sb.sv sb/tb_sb.cpp
 sb: obj/sb/Vtb_sb obj/sb16/Vtb_sb
 	obj/sb/Vtb_sb
 	obj/sb16/Vtb_sb
+
+# The NE2000 (rtl/io/ne2000.sv), its wire pc-run's NetService
+obj/net/Vne2000: $(ROOT)/rtl/io/ne2000.sv net/tb_ne2000.cpp $(ROOT)/sw/pc-run/net.cpp $(ROOT)/sw/pc-run/net.h
+	mkdir -p obj/net
+	$(VERILATOR) $(VFLAGS) --top-module ne2000 -Mdir obj/net -CFLAGS "-std=c++17 -I$(abspath $(ROOT)/sw/pc-run)" \
+		$(ROOT)/rtl/io/ne2000.sv net/tb_ne2000.cpp $(abspath $(ROOT)/sw/pc-run/net.cpp) -o Vne2000
+
+net: obj/net/Vne2000
+	obj/net/Vne2000
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
@@ -485,13 +495,16 @@ OPL3_RTL = $(OPL3_DIR)/opl3_pkg.sv $(filter-out %/opl3_pkg.sv,$(wildcard $(OPL3_
 $(OPL3_DIR)/opl3_pkg.sv:
 	$(ROOT)/scripts/fetch.sh ao486
 
+# The AT harness's IDE drives: pc-run's (sw/pc-run/ide.h)
+TB_AT_CPP := $(abspath $(ROOT)/sw/pc-run/ide.cpp $(ROOT)/sw/pc-run/disk.cpp $(ROOT)/sw/pc-run/net.cpp)
+
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
 	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_pro.sv $(ROOT)/rtl/common/word_ram.sv \
 	$(ROOT)/rtl/mem/ddr_port.sv $(ROOT)/sim/at/axi_mem.sv \
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
-	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
 	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(OPL3_RTL) $(ROOT)/machines/at/at_machine.sv
@@ -510,12 +523,12 @@ out/attest.bin: at/attest.asm
 	nasm -f bin -o $@ $<
 
 AT_MS ?= 20000
-obj/atd/Vtb_at: $(SPK286)/rtl/spk286.sv $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp
+obj/atd/Vtb_at: $(SPK286)/rtl/spk286.sv $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP)
 	mkdir -p obj/atd
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -I$(SPK286)/rtl $(XT_INC) \
-		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/atd \
-		$(filter-out %.svh,$(AT_RTL) $(XT_RTL)) at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/atd \
+		$(filter-out %.svh,$(AT_RTL) $(XT_RTL)) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
 
 at-dos: obj/atd/Vtb_at $(BIOS) $(FONT) $(XUB) $(VGABIOS) $(ROOT)/tools/dosimg/out/freedos.img
 	mkdir -p out/atd
@@ -602,15 +615,15 @@ Z386_RTL = $(Z386)/z386_pkg.sv $(ROOT)/rtl/cpu/z386/z386.sv $(Z386)/decoder.sv $
 	$(ROOT)/machines/at/z386_atbus.sv
 AT_BIOS ?= $(ROOT)/roms/pc/at-ibm5170-15nov85.rom
 AT386_MS ?= 20000
-obj/at386/Vtb_at: $(Z386_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(VERILATOR_NEW)
+obj/at386/Vtb_at: $(Z386_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) | $(VERILATOR_NEW)
 	mkdir -p obj/at386
 	cp $(Z386)/ucode.hex obj/at386/
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
 		-I$(SPK286)/rtl -I$(Z386) $(XT_INC) -GCPU=386 -GCPU_MHZ=16.0 -GDDR_KB=1024 \
-		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at386 \
+		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/at386 \
 		$(Z386)/z386_pkg.sv $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %z386_pkg.sv,$(Z386_RTL)) \
-		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+		at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
 
 at386: obj/at386/Vtb_at $(FONT) $(VGABIOS)
 	mkdir -p out/at386
@@ -628,15 +641,15 @@ AT486_BIOS ?= $(abspath $(ROOT)/roms/pc/at-phoenix-a286-101.rom)
 AT486_MS ?= 20000
 $(Z486)/boards/common/rtl_sources.f:
 	$(ROOT)/scripts/fetch.sh z486
-obj/at486/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(VERILATOR_NEW)
+obj/at486/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) | $(VERILATOR_NEW)
 	mkdir -p obj/at486
 	cp $(Z486_ROMS) obj/at486/
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
 		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GDDR_KB=1024 -GET4000=1 \
-		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at486 \
+		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/at486 \
 		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
-		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at
+		at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
 
 at486: obj/at486/Vtb_at $(FONT) $(VGABIOS) $(XUB_AT)
 	mkdir -p out/at486

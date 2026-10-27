@@ -1,5 +1,6 @@
 ; V86TEST: the 386 features Windows' 386 enhanced mode is built on, one at a
-; time: paging, virtual-8086 mode, the I/O permission bitmap, interrupts
+; time: paging, virtual-8086 mode (16-bit addresses with the registers'
+; upper halves dirty), the I/O permission bitmap, interrupts
 ; and faults from V86 mode and from ring 3, an LDT, single-step traps,
 ; the debug registers, no coprocessor (CR0.EM), BSF/BSR. Runs from plain
 ; DOS (no EMM386: the CPU must be in real mode), sets up its own GDT, IDT,
@@ -355,6 +356,43 @@ v_basic:
 v_basic_hlt:
         hlt
 
+; 16-bit addresses with the registers' upper halves dirty (VMM leaves them
+; so for DOS): only the low 16 bits count
+v_addr16:
+        mov ax, cs
+        mov ds, ax
+        mov es, ax
+        mov esi, 80040000h + a16_src
+        mov ebx, 80040000h
+        mov al, [si]
+        mov ah, [bx+si+1]
+        mov [cs:vr1], ax                ; 'K' 'R'
+        lodsb
+        lodsw
+        mov [cs:vr2], ax                ; 'R' 'N'
+        mov esi, 80040000h + a16_src
+        mov edi, 80040000h + a16_dst
+        mov ecx, 80000004h
+        rep movsb
+        mov edi, 80040000h + a16_src
+        mov al, '.'
+        mov ecx, 80000010h
+        repne scasb
+        mov [cs:vr3], di                ; past the '.'
+        mov esi, 80040000h + a16_src
+        mov edi, 80040000h + a16_dst
+        mov ecx, 80000004h
+        repe cmpsb
+        mov al, [a16_dst + 3]
+        mov ah, cl
+        mov [cs:vr4], ax                ; 'L', 0
+        mov ebx, esp
+        or esp, 80010000h
+        push word 1234h
+        pop dx
+        mov esp, ebx
+        hlt
+
 ; INT n at IOPL 3: through the IDT; a DPL 0 gate: #GP(n*8+2)
 v_int:  int 30h
 v_int_1:
@@ -391,6 +429,9 @@ v_io_2: out dx, al
 v_io_3: out dx, ax
         mov dx, 84h
         out dx, al
+        mov dx, 3C8h                    ; trapped: the DAC's index stays
+        mov al, 5Ah
+v_io_4: out dx, al
         mov word [cs:vr1], 1
         hlt
 
@@ -465,6 +506,7 @@ pm32:   mov ax, KDATA
         jmp .pg
 .pg:    call t_page
         call t_basic
+        call t_addr16
         call t_int
         call t_iopl
         call t_io0
@@ -556,6 +598,20 @@ t_basic:
         EXPECT LOG(0, L_SEG0), 0
         jmp verdict
 
+t_addr16:
+        mov esi, s_addr16
+        call begin
+        mov eax, v_addr16
+        mov edx, IOPL3
+        call enter_v86
+        EXPECT [vr1], 524Bh             ; 'K' 'R'
+        EXPECT [vr2], 4E52h             ; 'R' 'N'
+        EXPECT [vr3], a16_src + 8
+        EXPECT [vr4], 004Ch             ; 'L', CX 0
+        EXPECT [nlog], 1                ; (the HLT)
+        EXPECT LOG(0, L_VEC), 0Dh
+        jmp verdict
+
 t_int:  mov esi, s_int
         call begin
         mov eax, v_int
@@ -601,10 +657,15 @@ t_io0:  mov esi, s_io0
 t_io3:  mov esi, s_io3
         mov edx, IOPL3
 t_io:   call begin
+        push edx
+        mov dx, 3C8h
+        xor al, al
+        out dx, al
+        pop edx
         mov eax, v_io
         call enter_v86
         EXPECT [vr1], 1
-        EXPECT [nlog], 4
+        EXPECT [nlog], 5
         EXPECT LOG(0, L_VEC), 0Dh
         EXPECT LOG(0, L_EIP), v_io_1
         EXPECT LOG(1, L_VEC), 0Dh
@@ -612,6 +673,14 @@ t_io:   call begin
         EXPECT LOG(2, L_VEC), 0Dh
         EXPECT LOG(2, L_EIP), v_io_3
         EXPECT LOG(2, L_ERR), 0
+        EXPECT LOG(3, L_EIP), v_io_4
+        ; a trapped OUT never reaches the bus (Windows' VGA driver: each
+        ; palette byte went out twice, the trap's and the VDD's)
+        mov dx, 3C8h
+        in al, dx
+        movzx eax, al
+        xor edx, edx
+        call expect
         jmp verdict
 
 t_pf:   mov esi, s_pf
@@ -1105,6 +1174,9 @@ s_tf    db 'V86 TF ', 0
 s_dr    db 'DEBUG REGS ', 0
 s_fpu   db 'NO FPU ', 0
 s_bsf   db 'BSF BSR ', 0
+s_addr16 db 'V86 ADDR16 ', 0
+a16_src db 'KRNL386.EXE', 0
+a16_dst times 16 db 0
 s_ok    db 'ok', 0
 s_fail  db 'FAIL ', 0
 s_unexp db 'UNEXPECTED ', 0

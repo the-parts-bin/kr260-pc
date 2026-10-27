@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test windisk win95disk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest windisk win95disk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -121,6 +121,48 @@ $(OUT)/v86test.img: v86test/v86test.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat
 	printf 'E9ECHO BOOTED\r\nV86TEST\r\n' > $(OUT)/v86test/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/v86test/,CONFIG.SYS AUTOEXEC.BAT V86TEST.COM E9ECHO.COM)
+
+# The x87 test (fputest/fputest.asm): the 486's coprocessor and IRQ13; run
+# from AUTOEXEC on a 360K floppy
+fputest: $(OUT)/fputest.img
+
+$(OUT)/fputest.img: fputest/fputest.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/fputest && mkdir -p $(OUT)/fputest
+	nasm -f bin -o $(OUT)/fputest/FPUTEST.COM $<
+	nasm -f bin -o $(OUT)/fputest/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/fputest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nFPUTEST\r\n' > $(OUT)/fputest/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/fputest/,CONFIG.SYS AUTOEXEC.BAT FPUTEST.COM E9ECHO.COM)
+
+# The CD-ROM test (cdtest/cdtest.asm): the 486's ATAPI drive, from AUTOEXEC
+# on a 360K floppy, with a small ISO (mkiso.py) for its disc
+cdtest: $(OUT)/cdtest.img $(OUT)/cdtest.iso
+
+$(OUT)/cdtest.img: cdtest/cdtest.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/cdtest && mkdir -p $(OUT)/cdtest
+	nasm -f bin -o $(OUT)/cdtest/CDTEST.COM $<
+	nasm -f bin -o $(OUT)/cdtest/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/cdtest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nCDTEST\r\n' > $(OUT)/cdtest/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/cdtest/,CONFIG.SYS AUTOEXEC.BAT CDTEST.COM E9ECHO.COM)
+
+$(OUT)/cdtest.iso: mkiso.py $(OUT)/cdtest.img
+	python3 -I mkiso.py $@ --label CDTEST $(OUT)/cdtest/CDTEST.COM $(OUT)/cdtest/E9ECHO.COM
+
+# The NE2000 test (nettest/nettest.asm), from AUTOEXEC on a 360K floppy;
+# the machine's wire loops back (--net loopback)
+nettest: $(OUT)/nettest.img
+
+$(OUT)/nettest.img: nettest/nettest.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/nettest && mkdir -p $(OUT)/nettest
+	nasm -f bin -o $(OUT)/nettest/NETTEST.COM $<
+	nasm -f bin -o $(OUT)/nettest/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/nettest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nNETTEST\r\n' > $(OUT)/nettest/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/nettest/,CONFIG.SYS AUTOEXEC.BAT NETTEST.COM E9ECHO.COM)
 
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \

@@ -519,7 +519,14 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
 - **M6**: z486 runs WfW 3.11 and Windows 95 OSR2 on the board. ET4000 (1 MB,
   the 256-colour modes) and SB16 (16-bit DMA on the second 8237) pass in
   simulation and are built for the board. Next: x87, ATAPI CD-ROM, NE2000;
-  the L2 in UltraRAM yields to the ET4000's memory; a 2D-accelerated card
+  then the mailbox interrupt (below) with the same board build; then ISA
+  Plug and Play for Windows 95 (the SB16 as Creative's PnP card, the NE2000
+  as a PnP clone with an ID Windows 95's own INFs list; one fixed
+  configuration each, active from power-on so DOS drivers work, the
+  activate bit gating the decode; the key, isolation and registers in an
+  isapnp module, the serial IDs and resource data loaded by pc-run; the
+  motherboard devices and the ET4000 stay with Windows' own detection); the
+  L2 in UltraRAM yields to the ET4000's memory; a 2D-accelerated card
   later.
 - **M7**: not started.
 
@@ -536,7 +543,13 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
 - Tests: `make -C sim shell` (Verilator, both raster sources, channels,
   mailbox), `make -C sw/pc-run test` (host unit tests).
 - Not started: DP audio (needs board experiments), interrupt line to the PS
-  (the shell has an `irq` output; pc-run polls for now).
+  (the shell has an `irq` output; pc-run polls for now, every millisecond:
+  each disk, IDE and network event waits up to 1 ms). Queued after the
+  x87/CD-ROM/NE2000 commit, for the next board build: `irq` to
+  `pl_ps_irq0` (GIC SPI 121), the pcshell node's `interrupts`, a mask bit
+  in the shell (the request stays pending until pc-run answers), the UIO
+  driver's IRQ with `irqcontrol`, pc-run waiting on the UIO fd in its
+  `poll()` instead of the 1 ms timeout.
 
 **CPU harness**: `make -C sim cpu8088` runs SingleStepTests at register level
 on any core with an 8088 bus (loader + register dump through I/O ports, see

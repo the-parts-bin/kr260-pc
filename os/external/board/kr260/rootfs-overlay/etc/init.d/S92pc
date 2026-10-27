@@ -66,6 +66,16 @@ start() {
 	[ -n "$PC_MDAFONT" ] && set -- "$@" --mdafont "$PC_MDAFONT"
 	[ -n "$PC_FD0" ] && set -- "$@" --fd0 "$PC_FD0"
 	[ -n "$PC_FD1" ] && set -- "$@" --fd1 "$PC_FD1"
+	# The AT's further IDE drives: PC_IDE="SLOT=hd:IMG SLOT=cd[:ISO] ..."
+	# (SLOT pm ps sm ss: primary master and slave, secondary...; the
+	# primary master is the machine's disk), PC_CD an ISO in a CD-ROM at
+	# the secondary master
+	for d in $PC_IDE; do
+		set -- "$@" --ide "$d"
+	done
+	[ -n "$PC_CD" ] && [ -f "$PC_CD" ] && set -- "$@" --cd "$PC_CD"
+	# The AT's NE2000: PC_NET a TAP device, TAP@BRIDGE to bridge it
+	[ -n "$PC_NET" ] && set -- "$@" --net "$PC_NET"
 	# The machine's hard disk (pc-disk use), unless it is shared
 	hd0=$(machine_hd0 "$id")
 	if [ -n "$hd0" ]; then

@@ -133,7 +133,7 @@ module pc_core (
     output wire  [35:0] vid_pixel_o
 );
     wire        m_rst;
-    wire [31:0] m_cfg0, m_cfg1, m_cfg2, m_cfg3;
+    wire [31:0] m_cfg0, m_cfg1, m_cfg2, m_cfg3, m_cfg4;
     wire  [7:0] m_post;
     wire        m_ld_we, m_ld_font;
     wire [19:0] m_ld_addr;
@@ -149,6 +149,9 @@ module pc_core (
     wire  [1:0] m_blk_dev;
     wire  [3:0] m_blk_count;
     wire [31:0] m_blk_lba;
+    wire        m_blk_kind;             // an IDE event (the AT's ide_chan)
+    wire [63:0] m_blk_ext;
+    wire [95:0] m_blk_resp;
     wire [11:0] m_blk_addr;
     wire  [7:0] m_blk_wdata, m_blk_rdata;
     wire        m_aud_valid;
@@ -228,9 +231,10 @@ module pc_core (
         .m_out_ready(m_out_ready),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
-        .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_cfg2(m_cfg2), .m_cfg3(m_cfg3),
+        .m_rst_o(m_rst), .m_cfg0(m_cfg0), .m_cfg1(m_cfg1), .m_cfg2(m_cfg2), .m_cfg3(m_cfg3), .m_cfg4(m_cfg4),
         .m_post(m_post),
         .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
         .m_peek_addr(m_peek_addr), .m_peek_data(m_peek_data),
@@ -311,9 +315,10 @@ module pc_core (
         .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
-        .hd_sectors(m_cfg1[27:0]), .fd_media0(m_cfg2), .fd_media1(m_cfg3),
+        .fd_media0(m_cfg2), .fd_media1(m_cfg3), .ide_present(m_cfg4[3:0]), .net_rx(m_cfg4[8]),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
+        .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
@@ -323,8 +328,10 @@ module pc_core (
         .dbg_cyc(), .dbg_status(), .dbg_addr(), .dbg_data(), .dbg_bhe_n()
     );
 `else
-    // (no memory in DDR, nothing to peek)
+    // (no memory in DDR, nothing to peek, block requests only)
     assign m_peek_data = 8'hff;
+    assign m_blk_kind = 0;
+    assign m_blk_ext = 0;
     assign m_ddr_req = 0;
     assign m_ddr_we = 0;
     assign m_ddr_line = 0;

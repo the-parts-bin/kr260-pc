@@ -12,6 +12,8 @@
 namespace pc {
 
 constexpr unsigned SECTOR = 512;
+class IdeService;
+class NetService;
 
 // A raw image (IMG/IMA) or a fixed VHD (raw data followed by a 512-byte
 // footer, which is not part of the disk).
@@ -44,6 +46,11 @@ public:
 	void detach(unsigned dev);
 	DiskImage *image(unsigned dev) const { return dev < DEVICES ? images_[dev].get() : nullptr; }
 
+	// The AT's IDE drives: the mailbox's IDE events go to them
+	void set_ide(IdeService *ide) { ide_ = ide; }
+	// The AT's NE2000: the network events go to its wire
+	void set_net(NetService *net) { net_ = net; }
+
 	// Handles the pending request, if there is one; returns whether there
 	// was. Requests for missing devices or sectors fail (BLK_DONE error).
 	bool poll(Regs &regs);
@@ -53,6 +60,10 @@ public:
 
 private:
 	std::array<std::unique_ptr<DiskImage>, DEVICES> images_;
+	IdeService *ide_ = nullptr;
+	NetService *net_ = nullptr;
+	bool poll_ide(Regs &regs);
+	bool poll_net(Regs &regs);
 	uint64_t requests_ = 0, errors_ = 0;
 };
 

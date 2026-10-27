@@ -25,7 +25,8 @@
 // 220h, IRQ5, DMA 1; its FM is the same chip, also at 220h-223h and
 // 228h-229h: with the OPL2 without the Pro's second chip, with the OPL3 as
 // a Pro 2), the disks'
-// sectors through the disk mailbox; DMA to and from DDR as well. Not yet:
+// sectors through the disk mailbox, an NE2000 (340h, IRQ3; its frames
+// through the same mailbox); DMA to and from DDR as well. Not yet:
 // transfers on the 16-bit DMA channels.
 //
 // Memory map (24-bit physical addresses, A20 gated by the 8042): 00000-9FFFF
@@ -82,7 +83,12 @@ module at_machine #(
     parameter bit ET4000 = 0,
     // A Sound Blaster 16 in place of the Pro (rtl/audio/sb_pro.sv), its
     // 16-bit DMA on channel 5 (the second 8237): on the 486
-    parameter bit SB16 = CPU >= 486
+    parameter bit SB16 = CPU >= 486,
+    // The 486's x87 (z486's): its errors on IRQ13, port F0h to go on past
+    // them (the AT's coprocessor logic)
+    parameter bit X87 = CPU >= 486,
+    // An NE2000 (rtl/io/ne2000.sv; 340h, IRQ3), its wire Linux's
+    parameter bit NE2000 = 1
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -129,16 +135,22 @@ module at_machine #(
     output logic [23:0] vid_rgb,
 
     // Disk mailbox, machine side (rtl/io/blk_mailbox.sv), as on the XT
-    input  wire  [27:0] hd_sectors,
     input  wire  [31:0] fd_media0,
     input  wire  [31:0] fd_media1,
+    // The IDE drives present (primary master, slave, secondary master,
+    // slave), which Linux implements (rtl/storage/ide_chan.sv)
+    input  wire   [3:0] ide_present,
+    input  wire         net_rx,         // Linux has received frames for the NE2000
     output logic        m_blk_req,
     output logic        m_blk_write,
     output logic  [1:0] m_blk_dev,
     output logic  [3:0] m_blk_count,
     output logic [31:0] m_blk_lba,
+    output logic        m_blk_kind,
+    output logic [63:0] m_blk_ext,
     input  wire         m_blk_done,
     input  wire         m_blk_err,
+    input  wire  [95:0] m_blk_resp,
     input  wire         m_blk_idle,
     output logic [11:0] m_blk_addr,
     output logic        m_blk_we,
@@ -244,6 +256,8 @@ module at_machine #(
     logic        stall_tick;
     logic        kbc_reset, a20;
     logic        dma_hrq, dma_hlda;
+    // The coprocessor's error (FERR#) and the AT's answer to it (IGNNE#)
+    logic        fpu_ferr, fpu_ignne;
     logic [23:0] dma_waddr;
     logic        dma_mem_we;
     logic  [4:0] cpu_rst_cnt;
@@ -268,15 +282,15 @@ module at_machine #(
         wire [15:0] z_cs;
         wire [31:0] z_eip;
         wire        z_pe, z_vm;
-        // Lines come as bursts of words (no whole-line responses); no x87 yet
-        z486 #(.PROTECT_UMA_ROM(1), .ENABLE_X87(0)) cpu (
+        // Lines come as bursts of words (no whole-line responses)
+        z486 #(.PROTECT_UMA_ROM(1), .ENABLE_X87(X87)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
             .din(z_din), .line_din(128'd0), .dout(z_dout),
             .valid(z_valid), .ready(z_ready), .write(z_write), .io(z_io),
             .resp_valid(z_resp), .line_resp_valid(1'b0),
-            .intr(intr), .nmi(1'b0), .inta(z_inta), .x87_ferr(), .x87_ignne(1'b0),
+            .intr(intr), .nmi(1'b0), .inta(z_inta), .x87_ferr(fpu_ferr), .x87_ignne(fpu_ignne),
             .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
             .a20_enable(a20), .cpu_speed_sel(3'd0),
             .fast_off_req(1'b0), .cache_off_req(1'b0), .x87_off_req(1'b0),
@@ -308,6 +322,7 @@ module at_machine #(
         assign data_oe = bus_write;
         assign bus_lock = 0;
     end else if (CPU == 386) begin : g_386
+        assign fpu_ferr = 1'b0;
         wire [31:2] z_addr;
         wire  [3:0] z_be;
         wire  [7:0] z_burst;
@@ -336,6 +351,7 @@ module at_machine #(
         assign data_oe = bus_write;
         assign bus_lock = 0;
     end else begin : g_286
+        assign fpu_ferr = 1'b0;
         spk286_profiled cpu (
             .clk(clk), .reset(cpu_rst), .ready(ready), .data_in(din),
             .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
@@ -456,15 +472,22 @@ module at_machine #(
     logic       io_rd, io_wr, io_we_n, inta_n;
     logic       mem8;                   // the sub-cycles go to an 8-bit card's memory
     logic       w16;                    // a 16-bit I/O cycle (io16)
+    logic       w16_cd;                 //  the secondary channel's
+    logic       w16_ne;                 //  the NE2000's
     logic [15:0] ide_rdata;             // the disk's data (word cycles take both bytes)
+    logic [15:0] cd_rdata;              // the secondary channel's
+    logic [15:0] ne_rdata;              // the NE2000's
     logic       m8_rd, m8_wr;
     logic [7:0] io_q;                   // the device's byte
 
     // The cycle's length and stall clocks, set as it starts
     wire       start  = bs == B_IDLE && bus_valid && bus_status != ST_HALT;
-    // A word to the IDE data port (1F0h) is one 16-bit cycle: the drive
-    // answers IOCS16 for it; every other I/O goes a byte at a time
-    wire       io16   = is_io && address[15:1] == 15'h00f8 && lo_en && hi_en;
+    // A word to an IDE data port (1F0h, the secondary channel's 170h) or
+    // the NE2000's (350h) is one 16-bit cycle: the card answers IOCS16 for
+    // it; every other I/O goes a byte at a time
+    wire       io16_cd = is_io && address[15:1] == 15'h00b8 && lo_en && hi_en;
+    wire       io16_ne = NE2000 && is_io && address[15:1] == 15'h01a8 && lo_en && hi_en;
+    wire       io16   = is_io && address[15:1] == 15'h00f8 && lo_en && hi_en || io16_cd || io16_ne;
     wire       bus8   = (is_io || is_inta || sel_vga) && !io16;
     wire [4:0] ws     = io16 ? 5'd1 :
                         bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
@@ -508,6 +531,8 @@ module at_machine #(
                     second <= 0;
                     two <= (is_io || sel_vga) && lo_en && hi_en && !io16;
                     w16 <= io16;
+                    w16_cd <= io16_cd;
+                    w16_ne <= io16_ne;
                     mem8 <= sel_vga;
                     if (sel_vga) begin
                         bs <= B_SUB;
@@ -551,7 +576,7 @@ module at_machine #(
                     // The byte read: onto its lane (the word of a 16-bit
                     // cycle on both)
                     if (w16)
-                        rd_word <= ide_rdata;
+                        rd_word <= w16_cd ? cd_rdata : w16_ne ? ne_rdata : ide_rdata;
                     else if (sub_hi)
                         rd_word[15:8] <= io_q;
                     else
@@ -652,6 +677,9 @@ module at_machine #(
     wire sel_hd1  = port[15:3] == 13'h003e;     // 1F0-1F7
     wire sel_hd3  = port == 16'h03f6;           // 3F6 (3F7 is the floppy's)
     wire sel_fdc  = port[15:3] == 13'h007e && !sel_hd3;     // 3F0-3F7
+    wire sel_cd1  = port[15:3] == 13'h002e;     // 170-177: the secondary IDE channel
+    wire sel_cd3  = port == 16'h0376;           // 376
+    wire sel_ne   = NE2000 && port[15:5] == 11'h01a;       // 340-35F: the NE2000
     wire sel_com1 = port[15:3] == 13'h007f;     // 3F8-3FF
     wire sel_sb   = port[15:4] == 12'h022;      // 220-22F: the Sound Blaster
     wire sb_fm    = port[3:2] == 2'b00 || port[3:1] == 3'b100;    // its FM: 2x0-3, 2x8-9
@@ -664,7 +692,9 @@ module at_machine #(
 
     // 8259s
     logic [7:0] pic1_q, pic2_q, irq1v, irq2v;
-    logic       com1_irq, hd_irq, sb_irq;
+    logic       com1_irq, hd_irq, sb_irq, cd_irq, ne_irq;
+
+    logic       fpu_ign, fpu_irq;    // (the coprocessor's error, below)
     logic [2:0] cas;
     logic       pic2_int, pic2_io, pit_irq, kbd_irq, rtc_irq;
     KF8259 pic1 (
@@ -688,8 +718,8 @@ module at_machine #(
         .interrupt_request(irq2v)
     );
     logic fdc_irq, vga_irq;
-    assign irq1v = {1'b0, fdc_irq, sb_irq, com1_irq, 1'b0, pic2_int, kbd_irq, pit_irq};
-    assign irq2v = {1'b0, hd_irq, 1'b0, aux_irq, 2'd0, vga_irq, rtc_irq};
+    assign irq1v = {1'b0, fdc_irq, sb_irq, com1_irq, ne_irq, pic2_int, kbd_irq, pit_irq};
+    assign irq2v = {cd_irq, hd_irq, fpu_irq, aux_irq, 2'd0, vga_irq, rtc_irq};
 
     // 8254
     logic [7:0] pit_q;
@@ -731,6 +761,17 @@ module at_machine #(
             post_code <= 0;
         end
     end
+
+    // The coprocessor's error: FERR# raises IRQ13; a write to port F0h (the
+    // BIOS's INT 75h handler) drops it and asserts IGNNE#, so the next x87
+    // instruction goes on, until the error is cleared (FNCLEX, FNINIT)
+    always_ff @(posedge clk)
+        if (rst || !fpu_ferr)
+            fpu_ign <= 0;
+        else if (io_wr && !io_wr_d && port == 16'h00f0)
+            fpu_ign <= 1;
+    assign fpu_ignne = fpu_ign;
+    assign fpu_irq = fpu_ferr && !fpu_ign;
 
     // MC146818
     logic [7:0] rtc_q, rtc_peek;
@@ -976,19 +1017,22 @@ module at_machine #(
             hd_irq_on <= 0;
     assign hd_irq = ata_irq && hd_irq_on;
 
-    logic  [1:0] c_lock, c_req, c_write, c_done, c_idle, c_we;
-    logic  [1:0] c_dev [2];
-    logic  [3:0] c_count [2];
-    logic [31:0] c_lba [2];
-    logic [11:0] c_addr [2];
-    logic  [7:0] c_wdata [2];
-    ata_disk #(.DEV(2'd2)) hd (
-        .clk(clk), .rst(rst), .sectors(hd_sectors),
+    // The mailbox's clients: the IDE channels, the floppy, the NE2000
+    logic  [3:0] c_lock, c_req, c_write, c_done, c_idle, c_we;
+    logic  [1:0] c_dev [4];
+    logic  [3:0] c_count [4];
+    logic [31:0] c_lba [4];
+    logic [11:0] c_addr [4];
+    logic  [7:0] c_wdata [4];
+    logic  [3:0] c_kind;
+    logic [63:0] c_ext [4];
+    ide_chan #(.CHAN(0)) ide0 (
+        .clk(clk), .rst(rst), .present(ide_present[1:0]),
         .cs1(ide_cs1), .cs3(ide_cs3), .a(ide_a), .rd_n(ide_rd_n), .wr_n(ide_wr_n),
         .wdata(ide_wdata), .rdata(ide_rdata), .irq(ata_irq),
         .m_lock(c_lock[0]), .m_req(c_req[0]), .m_write(c_write[0]), .m_dev(c_dev[0]),
-        .m_count(c_count[0]), .m_lba(c_lba[0]), .m_done(c_done[0]),
-        .m_err(m_blk_err), .m_idle(c_idle[0]), .m_addr(c_addr[0]),
+        .m_count(c_count[0]), .m_lba(c_lba[0]), .m_kind(c_kind[0]), .m_ext(c_ext[0]),
+        .m_done(c_done[0]), .m_idle(c_idle[0]), .m_resp(m_blk_resp), .m_addr(c_addr[0]),
         .m_we(c_we[0]), .m_wdata(c_wdata[0]), .m_rdata(m_blk_rdata)
     );
 
@@ -1029,12 +1073,53 @@ module at_machine #(
         .m_lba(c_lba[1]), .m_done(c_done[1]), .m_err(m_blk_err), .m_idle(c_idle[1]),
         .m_addr(c_addr[1]), .m_we(c_we[1]), .m_wdata(c_wdata[1]), .m_rdata(m_blk_rdata)
     );
-    blk_arb mb_arb (
+    // The secondary channel (170-177, 376, IRQ15)
+    ide_chan #(.CHAN(1)) ide1 (
+        .clk(clk), .rst(rst), .present(ide_present[3:2]),
+        .cs1(sel_cd1 && (io_rd || io_wr)), .cs3(sel_cd3 && (io_rd || io_wr)), .a(port[2:0]),
+        .rd_n(!io_rd), .wr_n(!io_wr), .wdata(w16 ? data_out : {8'h00, wr_byte}),
+        .rdata(cd_rdata), .irq(cd_irq),
+        .m_lock(c_lock[2]), .m_req(c_req[2]), .m_write(c_write[2]), .m_dev(c_dev[2]),
+        .m_count(c_count[2]), .m_lba(c_lba[2]), .m_kind(c_kind[2]), .m_ext(c_ext[2]),
+        .m_done(c_done[2]), .m_idle(c_idle[2]), .m_resp(m_blk_resp), .m_addr(c_addr[2]),
+        .m_we(c_we[2]), .m_wdata(c_wdata[2]), .m_rdata(m_blk_rdata)
+    );
+    assign c_kind[1] = 0;
+    assign c_ext[1] = 0;
+    // The NE2000 (340-34F registers, 350-357 data, 358-35F reset)
+    if (NE2000) begin : g_ne
+        ne2000 ne (
+            .clk(clk), .rst(rst),
+            .cs(sel_ne && (io_rd || io_wr)), .a(port[4:0]), .rd_n(!io_rd), .wr_n(!io_wr),
+            .wide(w16_ne), .wdata(w16 ? data_out : {8'h00, wr_byte}),
+            .rdata(ne_rdata), .irq(ne_irq), .rx_waiting(net_rx),
+            .m_lock(c_lock[3]), .m_req(c_req[3]), .m_write(c_write[3]), .m_dev(c_dev[3]),
+            .m_count(c_count[3]), .m_lba(c_lba[3]), .m_kind(c_kind[3]), .m_ext(c_ext[3]),
+            .m_done(c_done[3]), .m_idle(c_idle[3]), .m_resp(m_blk_resp), .m_addr(c_addr[3]),
+            .m_we(c_we[3]), .m_wdata(c_wdata[3]), .m_rdata(m_blk_rdata)
+        );
+    end else begin : g_no_ne
+        assign ne_rdata = 16'hffff;
+        assign ne_irq = 0;
+        assign c_lock[3] = 0;
+        assign c_req[3] = 0;
+        assign c_write[3] = 0;
+        assign c_dev[3] = 0;
+        assign c_count[3] = 0;
+        assign c_lba[3] = 0;
+        assign c_kind[3] = 0;
+        assign c_ext[3] = 0;
+        assign c_addr[3] = 0;
+        assign c_we[3] = 0;
+        assign c_wdata[3] = 0;
+    end
+    blk_arb #(.N(4)) mb_arb (
         .clk(clk), .rst(rst),
         .c_lock(c_lock), .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
+        .c_kind(c_kind), .c_ext(c_ext),
         .c_done(c_done), .c_idle(c_idle), .c_addr(c_addr), .c_we(c_we), .c_wdata(c_wdata),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev), .m_count(m_blk_count),
-        .m_lba(m_blk_lba), .m_done(m_blk_done), .m_idle(m_blk_idle),
+        .m_lba(m_blk_lba), .m_kind(m_blk_kind), .m_ext(m_blk_ext), .m_done(m_blk_done), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata)
     );
 
@@ -1059,6 +1144,8 @@ module at_machine #(
         else if (sel_vgai && vga_io_sel) io_q = vga_io_q;
         else if (sel_ide)  io_q = ide_q;
         else if (sel_hd1 || sel_hd3) io_q = ide_rdata[7:0];
+        else if (sel_cd1 || sel_cd3) io_q = cd_rdata[7:0];
+        else if (sel_ne)   io_q = ne_rdata[7:0];
         else if (sel_fdc)  io_q = fdc_rq;
         else if (sel_com1) io_q = com1_q;
         else if (sel_opl)  io_q = opl_q;

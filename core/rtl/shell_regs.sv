@@ -36,7 +36,8 @@
 //   0x08C OUT1          channel 0/1 (the read takes it)
 //   0x090 CHAN_STATUS   [7:0] room in IN0  [15:8] room in IN1 (bytes)
 //   0x0A0 BLK_REQ       disk request: [0] pending  [1] write  [3:2] device
-//                       [7:4] sectors (1-8)
+//                       [7:4] sectors (1-8)  [8] an IDE or network event
+//                       (BLK_EXT)
 //   0x0A4 BLK_LBA       its first sector
 //   0x0A8 BLK_DONE      write: request handled, [0] error
 //   0x0B0 MACH_CTRL     [0] machine running (0: held in reset)
@@ -52,6 +53,14 @@
 //   0x0E0 MACH_PEEK_ADDR  machine state to read (AT: 00-3F the CMOS RAM)
 //   0x0E4 MACH_PEEK_DATA  [7:0] its byte (valid a few microseconds after
 //                       the address was written)
+//   0x0E8 MACH_CFG4     machine configuration word 4 (AT: [3:0] the IDE
+//                       drives present: primary master, slave, secondary;
+//                       [8] received frames wait for the NE2000)
+//   0x0F0 BLK_EXT0      an IDE event (rtl/storage/ide_chan.sv): bits 31-0
+//   0x0F4 BLK_EXT1      and 63-32
+//   0x0F8 BLK_RESP0     its response, written before BLK_DONE: bits 31-0,
+//   0x0FC BLK_RESP1     63-32
+//   0x100 BLK_RESP2     and 95-64
 //   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
 //   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
 //   0x0C8 LD_STATUS     [0] load FIFO full
@@ -132,6 +141,9 @@ module shell_regs #(
     input  wire   [1:0] blk_dev,
     input  wire   [3:0] blk_count,
     input  wire  [31:0] blk_lba,
+    input  wire         blk_kind,
+    input  wire  [63:0] blk_ext,
+    output logic [95:0] blk_resp,
     output logic        blk_ack,
     output logic        blk_err,
     output logic  [9:0] blk_addr,
@@ -145,6 +157,7 @@ module shell_regs #(
     output logic [31:0] mach_cfg1,
     output logic [31:0] mach_cfg2,
     output logic [31:0] mach_cfg3,
+    output logic [31:0] mach_cfg4,
     input  wire   [7:0] mach_post,
     output logic        ld_push,
     output logic [20:0] ld_word,        // {font, address}
@@ -187,6 +200,10 @@ module shell_regs #(
             10'h02e: mach_cfg1 <= s_axi_wdata;
             10'h034: mach_cfg2 <= s_axi_wdata;
             10'h035: mach_cfg3 <= s_axi_wdata;
+            10'h03a: mach_cfg4 <= s_axi_wdata;
+            10'h03e: blk_resp[31:0] <= s_axi_wdata;
+            10'h03f: blk_resp[63:32] <= s_axi_wdata;
+            10'h040: blk_resp[95:64] <= s_axi_wdata;
             10'h036: mem_base[31:0] <= s_axi_wdata & ~32'hf;
             10'h037: mem_base[39:32] <= s_axi_wdata[7:0];
             10'h038: mach_peek_addr <= s_axi_wdata[15:0];
@@ -224,6 +241,7 @@ module shell_regs #(
             chan_in_push <= 0;
             blk_ack <= 0;
             blk_err <= 0;
+            blk_resp <= 0;
             ld_push <= 0;
             ld_addr <= 0;
             ld_font <= 0;
@@ -232,6 +250,7 @@ module shell_regs #(
             mach_cfg1 <= 0;
             mach_cfg2 <= 0;
             mach_cfg3 <= 0;
+            mach_cfg4 <= 0;
             cap_en <= 0;
             scan_en <= 0;
             tc_en <= 0;
@@ -312,13 +331,19 @@ module shell_regs #(
                 chan_out_pop[s_axi_araddr[2]] <= chan_out_valid[s_axi_araddr[2]];
             end
             10'h024: s_axi_rdata <= {16'd0, chan_in_free};
-            10'h028: s_axi_rdata <= {24'd0, blk_count, blk_dev, blk_write, blk_pending};
+            10'h028: s_axi_rdata <= {23'd0, blk_kind, blk_count, blk_dev, blk_write, blk_pending};
+            10'h03c: s_axi_rdata <= blk_ext[31:0];
+            10'h03d: s_axi_rdata <= blk_ext[63:32];
+            10'h03e: s_axi_rdata <= blk_resp[31:0];
+            10'h03f: s_axi_rdata <= blk_resp[63:32];
+            10'h040: s_axi_rdata <= blk_resp[95:64];
             10'h029: s_axi_rdata <= blk_lba;
             10'h02c: s_axi_rdata <= {31'd0, mach_run};
             10'h02d: s_axi_rdata <= mach_cfg0;
             10'h02e: s_axi_rdata <= mach_cfg1;
             10'h034: s_axi_rdata <= mach_cfg2;
             10'h035: s_axi_rdata <= mach_cfg3;
+            10'h03a: s_axi_rdata <= mach_cfg4;
             10'h036: s_axi_rdata <= mem_base[31:0];
             10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h038: s_axi_rdata <= {16'd0, mach_peek_addr};

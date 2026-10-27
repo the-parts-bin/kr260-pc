@@ -86,12 +86,13 @@ module tb_xt #(
     blk_mailbox mb (
         .clk(clk), .rst(rst),
         .pending(blk_pending), .req_write(blk_write), .req_dev(blk_dev),
-        .req_count(blk_count), .req_lba(blk_lba), .ack(blk_ack), .ack_err(blk_err),
+        .req_count(blk_count), .req_lba(blk_lba), .req_kind(), .req_ext(),
+        .ack(blk_ack), .ack_err(blk_err), .resp(96'd0),
         .h_addr(blk_addr), .h_we(blk_we), .h_wdata(blk_wdata), .h_rdata(blk_rdata),
         .m_clk(clk), .m_rst(rst),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
-        .m_count(m_blk_count), .m_lba(m_blk_lba),
-        .m_done(m_blk_done), .m_err(m_blk_err), .m_idle(m_blk_idle),
+        .m_count(m_blk_count), .m_lba(m_blk_lba), .m_kind(1'b0), .m_ext(64'd0),
+        .m_done(m_blk_done), .m_err(m_blk_err), .m_resp(), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
     );
 endmodule

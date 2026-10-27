@@ -61,6 +61,8 @@ add_files -norecurse [concat [list \
     $top/rtl/chipset/xt/pic8259x.sv \
     $top/rtl/chipset/xt/xt_kbdx.sv \
     $top/rtl/storage/ata_disk.sv \
+    $top/rtl/storage/ide_chan.sv \
+    $top/rtl/io/ne2000.sv \
     $top/rtl/storage/xtide.sv \
     $top/rtl/serial/uart8250.sv \
     $top/rtl/serial/serial_mouse.sv \

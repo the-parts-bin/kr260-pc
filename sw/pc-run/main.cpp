@@ -5,12 +5,19 @@
 //
 //   pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]
 //          [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]
+//          [--cd ISO] [--ide SLOT=hd:IMG|cd[:ISO]]...
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
 //          [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]
+//          [--net TAP[@BRIDGE]|loopback]
 //   pc-run [--control SOCKET] --send COMMAND
 //
-// Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks.
+// Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks (the
+// XT's: its disk controller asks for sectors). The AT's IDE drives are
+// decided here (ide.h): --ide puts a hard disk or a CD-ROM (an ISO disc, or
+// none yet) at a position: pm, ps, sm, ss (primary master and slave,
+// secondary...). --hd0 is the XT's disk and the AT's primary master, --cd
+// a CD-ROM at the secondary master.
 // --floppies sets the number of drives the machine has (default: as many as
 // images are given, at least 1), so images can be inserted later. Without
 // --rom the machine is not touched (only disks and input are served). On
@@ -23,7 +30,10 @@
 // installed RAM (640K base memory, the first 384K above it lost to the
 // adapter space as on IBM's, the rest extended memory) up to what its
 // bitstream has, and the CMOS RAM to match. --debug FILE appends what the
-// machine writes to port E9h (test programs' output) to FILE.
+// machine writes to port E9h (test programs' output) to FILE. --net gives
+// an AT's NE2000 (net.h) a wire: the TAP device TAP (created if need be and
+// brought up; TAP@BRIDGE also adds it to a bridge Linux has), or loopback
+// (what it sends comes back).
 //
 // --send sends one control command to a running pc-run and prints its
 // answer (exit status 1 on "error" or no connection), for scripts.
@@ -31,7 +41,8 @@
 // Control socket (default /run/pc-run.sock), one command per line:
 //   state                      send all state lines again
 //   insert fd0|fd1 IMG [ro]    insert a floppy image (replacing any)
-//   eject fd0|fd1
+//   insert cd ISO              a CD into the (first) IDE CD-ROM drive
+//   eject fd0|fd1|cd
 //   reset                      cold reset of the machine
 //   monitor rgb|composite      the CGA picture (can change any time)
 //   picture SATURATION HUE     the composite picture's settings
@@ -42,7 +53,7 @@
 //   floppies N                 number of floppy drives
 //   monitor rgb|composite
 //   picture SATURATION HUE
-//   drive fd0|fd1|hd0|hd1 empty | drive DEV ro|rw IMG
+//   drive fd0|fd1|hd0|hd1|cd empty | drive DEV ro|rw IMG
 //   menu 0|1                   1: the menu has the input (the Menu key asks for it
 //                              while a client is connected)
 
@@ -67,6 +78,8 @@
 
 #include "control.h"
 #include "disk.h"
+#include "ide.h"
+#include "net.h"
 #include "input.h"
 #include "cmos.h"
 #include "picture.h"
@@ -134,9 +147,11 @@ void usage()
 	fprintf(stderr,
 		"usage: pc-run [--rom FILE@HEXADDR]... [--font FILE] [--mdafont FILE] [--sw1 HEX]\n"
 		"              [--floppies N] [--fd0 IMG] [--fd1 IMG] [--hd0 IMG] [--hd1 IMG] [--ro]\n"
+		"              [--cd ISO] [--ide pm|ps|sm|ss=hd:IMG|cd[:ISO]]...\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
 		"              [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]\n"
+		"              [--net TAP[@BRIDGE]|loopback]\n"
 		"       pc-run [--control SOCKET] --send COMMAND\n");
 }
 
@@ -234,9 +249,11 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IOLBF, 0);    // logs are usually redirected
 	const char *images[DiskService::DEVICES] = {};
+	struct IdeSpec { IdeKind kind = IdeKind::None; std::string path; };
+	IdeSpec ide_specs[IDE_SLOTS];
 	bool read_only = false, grab = false, use_mouse = true;
 	std::vector<std::pair<std::string, uint32_t>> roms;
-	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path, debug_path, send;
+	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path, debug_path, send, net_if;
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
 	int ext_kb = -1;        // AT: extended memory (-1: the bitstream's)
@@ -270,6 +287,24 @@ int main(int argc, char **argv)
 			}
 		} else if ((a == "--fd0" || a == "--fd1" || a == "--hd0" || a == "--hd1") && has_arg) {
 			images[dev_index(a.substr(2))] = argv[++i];
+			if (a == "--hd0")
+				ide_specs[0] = { IdeKind::Disk, argv[i] };
+		} else if (a == "--cd" && has_arg) {
+			ide_specs[2] = { IdeKind::Cdrom, argv[++i] };
+		} else if (a == "--ide" && has_arg) {
+			// SLOT=hd:IMG | SLOT=cd[:ISO]
+			std::string v = argv[++i];
+			size_t eq = v.find('=');
+			int slot = eq == std::string::npos ? -1 : ide_slot(v.substr(0, eq));
+			std::string what = slot < 0 ? "" : v.substr(eq + 1);
+			if (what.rfind("hd:", 0) == 0) {
+				ide_specs[slot] = { IdeKind::Disk, what.substr(3) };
+			} else if (what == "cd" || what.rfind("cd:", 0) == 0) {
+				ide_specs[slot] = { IdeKind::Cdrom, what.size() > 3 ? what.substr(3) : "" };
+			} else {
+				usage();
+				return 2;
+			}
 		} else if (a == "--ro") {
 			read_only = true;
 		} else if (a == "--grab") {
@@ -296,6 +331,8 @@ int main(int argc, char **argv)
 			control_path = argv[++i];
 		} else if (a == "--cmos" && has_arg) {
 			cmos_path = argv[++i];
+		} else if (a == "--net" && has_arg) {
+			net_if = argv[++i];
 		} else if (a == "--debug" && has_arg) {
 			debug_path = argv[++i];
 		} else if (a == "--send" && has_arg) {
@@ -365,6 +402,40 @@ int main(int argc, char **argv)
 		disks.attach(dev, std::move(img));
 	}
 
+	// The AT's IDE drives
+	IdeService ide;
+	for (unsigned slot = 0; slot < IDE_SLOTS; slot++) {
+		IdeSpec &sp = ide_specs[slot];
+		if (sp.kind == IdeKind::None)
+			continue;
+		std::unique_ptr<DiskImage> img;
+		if (!sp.path.empty()) {
+			img = std::make_unique<DiskImage>();
+			if (!img->open(sp.path, read_only || sp.kind == IdeKind::Cdrom, err)) {
+				fprintf(stderr, "pc-run: %s\n", err.c_str());
+				return 1;
+			}
+		}
+		printf("ide %s: %s %s\n", IDE_SLOT_NAMES[slot], sp.kind == IdeKind::Disk ? "disk" : "cd-rom",
+		       sp.path.empty() ? "(no disc)" : sp.path.c_str());
+		ide.attach(slot, sp.kind, std::move(img));
+	}
+	disks.set_ide(&ide);
+
+	// The NE2000's wire
+	NetService net;
+	if (net_if == "loopback") {
+		net.set_loopback(true);
+	} else if (!net_if.empty()) {
+		if (!net.open_tap(net_if, err)) {
+			fprintf(stderr, "pc-run: %s\n", err.c_str());
+			return 1;
+		}
+		printf("net: %s\n", net_if.c_str());
+	}
+	disks.set_net(&net);
+	uint32_t cfg4 = ide.present();
+
 	// Machine bring-up: reset, ROMs and font, configuration, video from the
 	// machine, run
 	if (!roms.empty()) {
@@ -394,6 +465,7 @@ int main(int argc, char **argv)
 		shell.write(reg::MACH_CFG1, hd0 ? uint32_t(hd0->sectors()) : 0);
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
+		shell.write(reg::MACH_CFG4, cfg4);
 		if (cmos) {
 			cmos->start(shell);
 		} else if (ext_kb >= 0) {
@@ -468,12 +540,39 @@ int main(int argc, char **argv)
 		control.broadcast(drive_state(disks, dev));
 	};
 
+	// The first IDE CD-ROM drive, its state line
+	auto cd_slot = [&]() -> int {
+		for (unsigned s = 0; s < IDE_SLOTS; s++)
+			if (ide.kind(s) == IdeKind::Cdrom)
+				return int(s);
+		return -1;
+	};
+	auto cd_state = [&]() {
+		int s = cd_slot();
+		DiskImage *img = s < 0 ? nullptr : ide.image(unsigned(s));
+		return std::string("drive cd ") + (img ? "ro " + img->path() : "empty");
+	};
+
 	auto command = [&](const std::string &line) -> std::string {
 		std::vector<std::string> w = split_words(line);
 		if (w.empty())
 			return "error empty command";
 		int dev = w.size() >= 2 ? dev_index(w[1]) : -1;
-		if (w[0] == "insert" && (w.size() == 3 || (w.size() == 4 && w[3] == "ro"))) {
+		if ((w[0] == "insert" && w.size() == 3 && w[1] == "cd") ||
+		    (w[0] == "eject" && w.size() == 2 && w[1] == "cd")) {
+			int s = cd_slot();
+			if (s < 0)
+				return "error no CD-ROM drive";
+			std::unique_ptr<DiskImage> img;
+			if (w[0] == "insert") {
+				img = std::make_unique<DiskImage>();
+				if (!img->open(w[2], true, err))
+					return "error " + err;
+			}
+			ide.change_disc(unsigned(s), std::move(img));
+			printf("%s\n", cd_state().c_str());
+			control.broadcast(cd_state());
+		} else if (w[0] == "insert" && (w.size() == 3 || (w.size() == 4 && w[3] == "ro"))) {
 			if (dev < 0 || dev >= 2 || dev >= floppies)
 				return "error no such floppy drive";
 			auto img = std::make_unique<DiskImage>();
@@ -521,6 +620,8 @@ int main(int argc, char **argv)
 		control.send(client, "picture " + std::to_string(saturation) + " " + std::to_string(hue));
 		for (unsigned d = 0; d < DiskService::DEVICES; d++)
 			control.send(client, drive_state(disks, d));
+		if (cd_slot() >= 0)
+			control.send(client, cd_state());
 		control.send(client, menu ? "menu 1" : "menu 0");
 	};
 
@@ -533,9 +634,18 @@ int main(int argc, char **argv)
 		for (const InputDev &d : inputs)
 			pfds.push_back({ d.fd, POLLIN, 0 });
 		control.add_pollfds(pfds);
+		if (net.fd() >= 0)
+			pfds.push_back({ net.fd(), POLLIN, 0 });
 		poll(pfds.data(), pfds.size(), 1);
 
 		while (disks.poll(shell)) {
+		}
+		// Received frames wait for the NE2000
+		net.pump();
+		uint32_t c4 = ide.present() | (net.waiting() ? 0x100 : 0);
+		if (!roms.empty() && c4 != cfg4) {
+			cfg4 = c4;
+			shell.write(reg::MACH_CFG4, cfg4);
 		}
 
 		std::vector<int> joined;

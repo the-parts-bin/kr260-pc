@@ -3,6 +3,7 @@
 //   obj/xt/Vtb_xt --rom FILE@ADDR [--rom ...] --font FILE [--mdafont FILE] [--ms N]
 //                 [--frames DIR] [--every N] [--keys TEXT@MS] [--trace N[@MS]]
 //                 [--iotrace N[@ms]] [--warm] [--hd IMG] [--fd0 IMG] [--fd1 IMG]
+//                 [--cd ISO] [--ide pm|ps|sm|ss=hd:IMG|cd[:ISO]] [--net loopback]
 //                 [--sw1 HEX] [--wav FILE] [--composite] [--mouse MS]
 //
 // --save MS FILE writes a snapshot of the machine to FILE at the first moment
@@ -18,7 +19,11 @@
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
 // the memory test. --hd serves IMG (raw) as the XT-IDE disk and --fd0/--fd1
 // floppy images (160K to 2.88M) through the disk mailbox, as pc-run does on
-// the board.
+// the board. The AT's IDE drives are pc-run's (sw/pc-run/ide.cpp, built in):
+// --hd the primary master, --cd a CD-ROM at the secondary master, --ide any
+// position (not in snapshots: the drives start afresh after --restore).
+// --net loopback gives the AT's NE2000 a wire that sends its frames back
+// (sw/pc-run/net.cpp).
 //
 // Loads the ROMs and the font through the machine's load port, runs N
 // milliseconds of machine time, logs POST codes (port 80h) and the lines
@@ -56,6 +61,10 @@ using Vtb_xt = Vtb_at;
 #include "Vtb_xt.h"
 #endif
 #include "verilated.h"
+#ifdef TB_AT
+#include "ide.h"
+#include "net.h"
+#endif
 #ifdef VM_SAVABLE_SNAPSHOTS
 #include "verilated_save.h"
 #endif
@@ -165,7 +174,9 @@ int main(int argc, char **argv)
 	double iotrace_at = 0;      // --iotrace N@MS: from MS on
 	double trace_at = 0;        // --trace N@MS: from MS on
 	bool warm = false;
-	std::string hd, wav, fd[2];
+	bool net_loop = false;
+	std::string hd, cd, wav, fd[2];
+	std::vector<std::string> ide_args;
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
 	bool composite = false;     // CGA picture as on a TV
 	double ckpt_ms = 0;
@@ -211,6 +222,12 @@ int main(int argc, char **argv)
 			composite = true;
 		} else if ((a == "--fd0" || a == "--fd1") && more) {
 			fd[a[4] - '0'] = argv[++i];
+		} else if (a == "--cd" && more) {
+			cd = argv[++i];
+		} else if (a == "--ide" && more) {
+			ide_args.push_back(argv[++i]);
+		} else if (a == "--net" && more) {
+			net_loop = std::string(argv[++i]) == "loopback";
 		} else if (a == "--hd" && more) {
 			hd = argv[++i];
 		} else if (a == "--warm") {
@@ -242,8 +259,8 @@ int main(int argc, char **argv)
 
 	// Disk images, served through the mailbox: devices 0/1 floppies, 2 hard
 	// disk
-	FILE *disk[3] = {};
-	uint32_t disk_sectors[3] = {};
+	FILE *disk[4] = {};
+	uint32_t disk_sectors[4] = {};
 	auto open_disk = [&](int dev, const std::string &path) {
 		disk[dev] = fopen(path.c_str(), "r+b");
 		if (!disk[dev]) {
@@ -258,6 +275,50 @@ int main(int argc, char **argv)
 		open_disk(2, hd);
 		t.hd_sectors = disk_sectors[2];
 	}
+#ifdef TB_AT
+	// The AT's IDE drives, as pc-run decides them
+	pc::IdeService ide;
+	auto ide_attach = [&](int slot, pc::IdeKind kind, const std::string &path) {
+		std::unique_ptr<pc::DiskImage> img;
+		if (!path.empty()) {
+			img = std::make_unique<pc::DiskImage>();
+			std::string err;
+			if (!img->open(path, kind == pc::IdeKind::Cdrom, err)) {
+				fprintf(stderr, "%s\n", err.c_str());
+				exit(1);
+			}
+		}
+		printf("ide %s: %s %s\n", pc::IDE_SLOT_NAMES[slot], kind == pc::IdeKind::Disk ? "disk" : "cd-rom",
+		       path.c_str());
+		ide.attach(unsigned(slot), kind, std::move(img));
+	};
+	if (!hd.empty())
+		ide_attach(0, pc::IdeKind::Disk, hd);
+	if (!cd.empty())
+		ide_attach(2, pc::IdeKind::Cdrom, cd);
+	for (const std::string &v : ide_args) {
+		size_t eq = v.find('=');
+		int slot = eq == std::string::npos ? -1 : pc::ide_slot(v.substr(0, eq));
+		std::string what = slot < 0 ? "" : v.substr(eq + 1);
+		if (what.rfind("hd:", 0) == 0)
+			ide_attach(slot, pc::IdeKind::Disk, what.substr(3));
+		else if (what == "cd" || what.rfind("cd:", 0) == 0)
+			ide_attach(slot, pc::IdeKind::Cdrom, what.size() > 3 ? what.substr(3) : "");
+		else {
+			fprintf(stderr, "--ide %s: SLOT=hd:IMG or SLOT=cd[:ISO]\n", v.c_str());
+			return 2;
+		}
+	}
+	t.ide_present = ide.present();
+	pc::IdeResponse ide_r;
+	uint8_t ide_buf[pc::IDE_BUF];
+	// The NE2000's wire
+	pc::NetService net;
+	net.set_loopback(net_loop);
+	bool mb_net = false;        // the mailbox's event is a network event
+	unsigned mb_dn = 0;         // words to drain
+	uint32_t net_n = 0;         // its response
+#endif
 	// Floppy geometry from the image size: {present, heads, sectors, cylinders}
 	for (int d = 0; d < 2; d++) {
 		if (fd[d].empty())
@@ -279,7 +340,7 @@ int main(int argc, char **argv)
 	}
 	if (!fd[0].empty())
 		sw1 |= 1 | (fd[1].empty() ? 0 : 0x40);      // drives present, count - 1
-	enum { MB_IDLE, MB_FILL, MB_DRAIN, MB_ACK, MB_WAIT } mb = MB_IDLE;
+	enum { MB_IDLE, MB_FILL, MB_DRAIN, MB_ACK, MB_WAIT, MB_IDE_DRAIN, MB_IDE_FILL } mb = MB_IDLE;
 	std::vector<uint32_t> mb_buf;
 	unsigned mb_i = 0, mb_n = 0;
 	uint32_t mb_lba = 0, mb_dev = 0;
@@ -558,15 +619,59 @@ int main(int argc, char **argv)
 		// Disk mailbox, host side: one buffer word per cycle
 		t.blk_we = 0;
 		t.blk_ack = 0;
+#ifdef TB_AT
+		t.net_rx = net.waiting();
+#endif
 		switch (mb) {
 		case MB_IDLE:
+#ifdef TB_AT
+			// A network event: a transmitted frame needs the buffer first
+			if (t.blk_pending && t.blk_kind && pc::NetEvent::is_net(t.blk_ext)) {
+				pc::NetEvent ev = pc::NetEvent::decode(t.blk_ext);
+				mb_net = true;
+				mb_err = false;
+				mb_i = 0;
+				if (ev.type == pc::NetEvent::Transmit && ev.length) {
+					mb_dn = (ev.length + 3) / 4;
+					t.blk_addr = 0;
+					mb = MB_IDE_DRAIN;
+				} else {
+					net_n = net.handle(ev, ide_buf);
+					mb_n = (net_n + 3) / 4;
+					mb = mb_n ? MB_IDE_FILL : MB_ACK;
+				}
+				if (trace > 0 || iotrace > 0)
+					printf("net: %s %u\n", ev.type == pc::NetEvent::Transmit ? "transmit" : "receive",
+					       ev.type == pc::NetEvent::Transmit ? ev.length : net_n);
+				break;
+			}
+			// An IDE event: data out needs the buffer first
+			if (t.blk_pending && t.blk_kind) {
+				mb_net = false;
+				mb_dn = pc::IDE_BUF / 4;
+				pc::IdeEvent ev = pc::IdeEvent::decode(t.blk_ext);
+				mb_err = false;
+				mb_i = 0;
+				if (ev.type == pc::IdeEvent::Out) {
+					t.blk_addr = 0;
+					mb = MB_IDE_DRAIN;
+				} else {
+					ide_r = ide.handle(ev, ide_buf);
+					mb_n = ide_r.phase == pc::IdeResponse::In ? (ide_r.bytes + 3) / 4 : 0;
+					mb = mb_n ? MB_IDE_FILL : MB_ACK;
+				}
+				if (trace > 0 || iotrace > 0)
+					printf("ide %u.%u: event %d command %02x\n", ev.chan, ev.drive, int(ev.type), ev.command);
+				break;
+			}
+#endif
 			if (t.blk_pending) {
 				mb_n = t.blk_count * 128;
 				mb_lba = t.blk_lba;
 				mb_buf.assign(mb_n, 0);
 				mb_i = 0;
 				mb_dev = t.blk_dev;
-				mb_err = mb_dev > 2 || !disk[mb_dev] || t.blk_count < 1 || t.blk_count > 8 ||
+				mb_err = mb_dev > 3 || !disk[mb_dev] || t.blk_count < 1 || t.blk_count > 8 ||
 					 mb_lba + t.blk_count > disk_sectors[mb_dev];
 				if (mb_err) {
 					mb = MB_ACK;
@@ -592,19 +697,72 @@ int main(int argc, char **argv)
 				mb = MB_ACK;
 			break;
 		case MB_DRAIN:
-			// h_rdata follows blk_addr by a cycle
-			if (mb_i > 0)
-				mb_buf[mb_i - 1] = t.blk_rdata;
-			if (mb_i == mb_n) {
+			// h_rdata follows blk_addr by a cycle (word 0's was set on entry)
+			mb_buf[mb_i] = t.blk_rdata;
+			if (++mb_i == mb_n) {
 				fseek(disk[mb_dev], long(mb_lba) * 512, SEEK_SET);
 				mb_err = fwrite(mb_buf.data(), 4, mb_n, disk[mb_dev]) != mb_n;
 				fflush(disk[mb_dev]);
 				mb = MB_ACK;
 			} else {
-				t.blk_addr = ++mb_i < mb_n ? mb_i : 0;
+				t.blk_addr = mb_i;
 			}
 			break;
+#ifdef TB_AT
+		case MB_IDE_DRAIN:
+			// h_rdata follows blk_addr by a cycle (word 0's was set on entry)
+			{
+				uint32_t v = t.blk_rdata;
+				memcpy(&ide_buf[4 * mb_i], &v, 4);
+			}
+			if (++mb_i == mb_dn && mb_net) {
+				if (trace > 0 || iotrace > 0) {
+					printf("net: sent");
+					for (unsigned k = 0; k < 16; k++)
+						printf(" %02x", ide_buf[k]);
+					printf("\n");
+				}
+				net_n = net.handle(pc::NetEvent::decode(t.blk_ext), ide_buf);
+				mb_n = 0;
+				mb = MB_ACK;
+			} else if (mb_i == mb_dn) {
+				ide_r = ide.handle(pc::IdeEvent::decode(t.blk_ext), ide_buf);
+				if (trace > 0 || iotrace > 0)
+					printf("ide out: %02x %02x %02x %02x %02x %02x -> phase %d bytes %u status %02x\n",
+					       ide_buf[0], ide_buf[1], ide_buf[2], ide_buf[3], ide_buf[4], ide_buf[5],
+					       int(ide_r.phase), ide_r.bytes, ide_r.status);
+				mb_n = ide_r.phase == pc::IdeResponse::In ? (ide_r.bytes + 3) / 4 : 0;
+				mb_i = 0;
+				mb = mb_n ? MB_IDE_FILL : MB_ACK;
+			} else {
+				t.blk_addr = mb_i;
+			}
+			break;
+		case MB_IDE_FILL: {
+			uint32_t v;
+			memcpy(&v, &ide_buf[4 * mb_i], 4);
+			t.blk_we = 1;
+			t.blk_addr = mb_i;
+			t.blk_wdata = v;
+			if (++mb_i == mb_n)
+				mb = MB_ACK;
+			break;
+		}
+#endif
 		case MB_ACK:
+#ifdef TB_AT
+			if (t.blk_kind && mb_net) {
+				t.blk_resp[0] = net_n;
+				t.blk_resp[1] = 0;
+				t.blk_resp[2] = 0;
+			} else if (t.blk_kind) {
+				uint32_t w[3];
+				ide_r.encode(w);
+				t.blk_resp[0] = w[0];
+				t.blk_resp[1] = w[1];
+				t.blk_resp[2] = w[2];
+			}
+#endif
 			t.blk_ack = 1;
 			t.blk_err = mb_err;
 			mb = MB_WAIT;

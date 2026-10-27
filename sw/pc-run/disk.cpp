@@ -1,4 +1,6 @@
 #include "disk.h"
+#include "ide.h"
+#include "net.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -73,11 +75,68 @@ void DiskService::detach(unsigned dev)
 		images_[dev].reset();
 }
 
+// An IDE event: the buffer to the service (data out), its answer back
+bool DiskService::poll_ide(Regs &regs)
+{
+	IdeEvent ev = IdeEvent::decode(uint64_t(regs.read(reg::BLK_EXT1)) << 32 | regs.read(reg::BLK_EXT0));
+	uint8_t buf[IDE_BUF] = {};
+	if (ev.type == IdeEvent::Out)
+		for (unsigned w = 0; w < IDE_BUF / 4; w++) {
+			uint32_t v = regs.read(reg::BLK_BUF + 4 * w);
+			memcpy(&buf[4 * w], &v, 4);
+		}
+	IdeResponse r;
+	if (ide_) {
+		r = ide_->handle(ev, buf);
+	} else {
+		r.status = 0;
+	}
+	if (r.phase == IdeResponse::In)
+		for (unsigned w = 0; w < (r.bytes + 3) / 4; w++) {
+			uint32_t v;
+			memcpy(&v, &buf[4 * w], 4);
+			regs.write(reg::BLK_BUF + 4 * w, v);
+		}
+	uint32_t resp[3];
+	r.encode(resp);
+	regs.write(reg::BLK_RESP0, resp[0]);
+	regs.write(reg::BLK_RESP1, resp[1]);
+	regs.write(reg::BLK_RESP2, resp[2]);
+	regs.write(reg::BLK_DONE, 0);
+	requests_++;
+	return true;
+}
+
+bool DiskService::poll_net(Regs &regs)
+{
+	NetEvent ev = NetEvent::decode(uint64_t(regs.read(reg::BLK_EXT1)) << 32 | regs.read(reg::BLK_EXT0));
+	uint8_t buf[IDE_BUF] = {};
+	if (ev.type == NetEvent::Transmit)
+		for (unsigned w = 0; w < (ev.length + 3) / 4; w++) {
+			uint32_t v = regs.read(reg::BLK_BUF + 4 * w);
+			memcpy(&buf[4 * w], &v, 4);
+		}
+	uint32_t n = net_ ? net_->handle(ev, buf) : 0;
+	for (unsigned w = 0; w < (n + 3) / 4; w++) {
+		uint32_t v;
+		memcpy(&v, &buf[4 * w], 4);
+		regs.write(reg::BLK_BUF + 4 * w, v);
+	}
+	regs.write(reg::BLK_RESP0, n);
+	regs.write(reg::BLK_RESP1, 0);
+	regs.write(reg::BLK_RESP2, 0);
+	regs.write(reg::BLK_DONE, 0);
+	requests_++;
+	return true;
+}
+
 bool DiskService::poll(Regs &regs)
 {
 	uint32_t req = regs.read(reg::BLK_REQ);
 	if (!(req & 1))
 		return false;
+	if (req & 0x100)
+		return NetEvent::is_net(regs.read(reg::BLK_EXT0)) ? poll_net(regs) : poll_ide(regs);
 
 	bool write = req & 2;
 	unsigned dev = req >> 2 & 3, count = req >> 4 & 15;

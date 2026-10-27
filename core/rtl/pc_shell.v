@@ -94,8 +94,11 @@ module pc_shell (
     input  wire   [1:0] m_blk_dev,
     input  wire   [3:0] m_blk_count,
     input  wire  [31:0] m_blk_lba,
+    input  wire         m_blk_kind,
+    input  wire  [63:0] m_blk_ext,
     output wire         m_blk_done,
     output wire         m_blk_err,
+    output wire  [95:0] m_blk_resp,
     output wire         m_blk_idle,
     input  wire  [11:0] m_blk_addr,
     input  wire         m_blk_we,
@@ -111,6 +114,7 @@ module pc_shell (
     output wire  [31:0] m_cfg1,
     output wire  [31:0] m_cfg2,
     output wire  [31:0] m_cfg3,
+    output wire  [31:0] m_cfg4,
     input  wire   [7:0] m_post,
     output wire         m_ld_we,
     output wire         m_ld_font,
@@ -226,7 +230,7 @@ module pc_shell (
     wire [15:0] chan_in_free, chan_out_data;
 
     wire        mach_run, ld_push, ld_full;
-    wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3;
+    wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3, mach_cfg4;
     wire [39:0] mem_base;
     wire [15:0] mach_peek_addr;
     wire  [7:0] mach_peek_data;
@@ -237,6 +241,9 @@ module pc_shell (
     wire  [1:0] blk_dev;
     wire  [3:0] blk_count;
     wire [31:0] blk_lba, blk_wdata, blk_rdata;
+    wire        blk_kind;
+    wire [63:0] blk_ext;
+    wire [95:0] blk_resp;
     wire  [9:0] blk_addr;
     wire        x_ce, x_hs, x_vs, x_blank, x_overflow;
     wire [23:0] x_rgb;
@@ -271,10 +278,11 @@ module pc_shell (
         .chan_in_push(chan_in_push), .chan_in_data(chan_in_data), .chan_in_free(chan_in_free),
         .chan_out_pop(chan_out_pop), .chan_out_valid(chan_out_valid), .chan_out_data(chan_out_data),
         .blk_pending(blk_pending), .blk_write(blk_write), .blk_dev(blk_dev),
-        .blk_count(blk_count), .blk_lba(blk_lba), .blk_ack(blk_ack), .blk_err(blk_err),
+        .blk_count(blk_count), .blk_lba(blk_lba), .blk_kind(blk_kind), .blk_ext(blk_ext),
+        .blk_resp(blk_resp), .blk_ack(blk_ack), .blk_err(blk_err),
         .blk_addr(blk_addr), .blk_we(blk_we), .blk_wdata(blk_wdata), .blk_rdata(blk_rdata),
         .mach_run(mach_run), .mach_cfg0(mach_cfg0), .mach_cfg1(mach_cfg1),
-        .mach_cfg2(mach_cfg2), .mach_cfg3(mach_cfg3),
+        .mach_cfg2(mach_cfg2), .mach_cfg3(mach_cfg3), .mach_cfg4(mach_cfg4),
         .mach_post(mach_post),
         .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full)
     );
@@ -283,8 +291,8 @@ module pc_shell (
     wire m_run;
     cdc_sync run_sync (.clk(m_clk), .d(mach_run && !rst), .q(m_run));
     assign m_rst_o = !m_run;
-    cdc_sync #(.W(128)) cfg_sync (.clk(m_clk), .d({mach_cfg3, mach_cfg2, mach_cfg1, mach_cfg0}),
-                                  .q({m_cfg3, m_cfg2, m_cfg1, m_cfg0}));
+    cdc_sync #(.W(160)) cfg_sync (.clk(m_clk), .d({mach_cfg4, mach_cfg3, mach_cfg2, mach_cfg1, mach_cfg0}),
+                                  .q({m_cfg4, m_cfg3, m_cfg2, m_cfg1, m_cfg0}));
     cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
     // (quasi-static both ways: software waits before reading the byte)
     cdc_sync #(.W(16)) peek_a_sync (.clk(m_clk), .d(mach_peek_addr), .q(m_peek_addr));
@@ -351,12 +359,13 @@ module pc_shell (
     blk_mailbox blk (
         .clk(clk), .rst(rst),
         .pending(blk_pending), .req_write(blk_write), .req_dev(blk_dev),
-        .req_count(blk_count), .req_lba(blk_lba), .ack(blk_ack), .ack_err(blk_err),
+        .req_count(blk_count), .req_lba(blk_lba), .req_kind(blk_kind), .req_ext(blk_ext),
+        .ack(blk_ack), .ack_err(blk_err), .resp(blk_resp),
         .h_addr(blk_addr), .h_we(blk_we), .h_wdata(blk_wdata), .h_rdata(blk_rdata),
         .m_clk(m_clk), .m_rst(m_rst),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev),
-        .m_count(m_blk_count), .m_lba(m_blk_lba),
-        .m_done(m_blk_done), .m_err(m_blk_err), .m_idle(m_blk_idle),
+        .m_count(m_blk_count), .m_lba(m_blk_lba), .m_kind(m_blk_kind), .m_ext(m_blk_ext),
+        .m_done(m_blk_done), .m_err(m_blk_err), .m_resp(m_blk_resp), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
     );
     assign irq = blk_pending;

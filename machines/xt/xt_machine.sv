@@ -980,9 +980,10 @@ module xt_machine #(
     blk_arb mb_arb (
         .clk(clk), .rst(rst),
         .c_lock(c_lock), .c_req(c_req), .c_write(c_write), .c_dev(c_dev), .c_count(c_count), .c_lba(c_lba),
+        .c_kind(2'b00), .c_ext('{64'd0, 64'd0}),
         .c_done(c_done), .c_idle(c_idle), .c_addr(c_addr), .c_we(c_we), .c_wdata(c_wdata),
         .m_req(m_blk_req), .m_write(m_blk_write), .m_dev(m_blk_dev), .m_count(m_blk_count),
-        .m_lba(m_blk_lba), .m_done(m_blk_done), .m_idle(m_blk_idle),
+        .m_lba(m_blk_lba), .m_kind(), .m_ext(), .m_done(m_blk_done), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata)
     );
 

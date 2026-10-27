@@ -13,6 +13,12 @@
 //
 // The 4 KiB buffer is byte-addressed on the machine side (one cycle read
 // latency) and word-addressed on the host side.
+//
+// A request of the other kind (m_kind, BLK_REQ bit 8) is an IDE event
+// (rtl/storage/ide_chan.sv): m_ext describes it (its device, LBA and count
+// unused), and Linux answers with a response (BLK_RESP0-2, written before
+// the acknowledge), which the machine finds on m_resp with m_done. Linux
+// moves the data through the buffer itself.
 `default_nettype none
 
 module blk_mailbox (
@@ -24,8 +30,11 @@ module blk_mailbox (
     output logic  [1:0] req_dev,
     output logic  [3:0] req_count,
     output logic [31:0] req_lba,
+    output logic        req_kind,       // 1: an IDE event
+    output logic [63:0] req_ext,        //  its description
     input  wire         ack,            // pulse: request handled
     input  wire         ack_err,
+    input  wire  [95:0] resp,           // the IDE event's response (at ack)
     input  wire   [9:0] h_addr,         // buffer word
     input  wire         h_we,
     input  wire  [31:0] h_wdata,
@@ -39,8 +48,11 @@ module blk_mailbox (
     input  wire   [1:0] m_dev,
     input  wire   [3:0] m_count,        // sectors, 1..8
     input  wire  [31:0] m_lba,
+    input  wire         m_kind,
+    input  wire  [63:0] m_ext,
     output logic        m_done,
     output logic        m_err,
+    output logic [95:0] m_resp,
     output logic        m_idle,         // m_req may be raised
     input  wire  [11:0] m_addr,         // buffer byte
     input  wire         m_we,
@@ -54,19 +66,21 @@ module blk_mailbox (
     cdc_sync req_sync (.clk(clk), .d(m_req), .q(req_s));
     always_ff @(posedge clk)
         req_h <= req_s && !rst;
-    cdc_sync #(.W(1 + 2 + 4 + 32)) param_sync (
-        .clk(clk), .d({m_write, m_dev, m_count, m_lba}),
-        .q({req_write, req_dev, req_count, req_lba})
+    cdc_sync #(.W(1 + 2 + 4 + 32 + 1 + 64)) param_sync (
+        .clk(clk), .d({m_write, m_dev, m_count, m_lba, m_kind, m_ext}),
+        .q({req_write, req_dev, req_count, req_lba, req_kind, req_ext})
     );
 
     logic acked;            // host domain: held until the machine drops m_req
     logic err_h;
+    logic [95:0] resp_h;
     assign pending = req_h && !acked;
 
     always_ff @(posedge clk) begin
         if (ack && pending) begin
             acked <= 1;
             err_h <= ack_err;
+            resp_h <= resp;
         end else if (!req_h) begin
             acked <= 0;
         end
@@ -76,15 +90,18 @@ module blk_mailbox (
         end
     end
 
-    // Acknowledge into the machine domain
-    logic acked_m, acked_m_d;
+    // Acknowledge into the machine domain (m_done a cycle after it arrived:
+    // the error and response, set with it, have settled by then)
+    logic acked_m, acked_m_d, acked_m_dd;
     cdc_sync ack_sync (.clk(m_clk), .d(acked), .q(acked_m));
     cdc_sync err_sync (.clk(m_clk), .d(err_h), .q(m_err));
+    cdc_sync #(.W(96)) resp_sync (.clk(m_clk), .d(resp_h), .q(m_resp));
     always_ff @(posedge m_clk) begin
         acked_m_d <= acked_m;
-        m_done <= acked_m && !acked_m_d && !m_rst;
+        acked_m_dd <= acked_m_d;
+        m_done <= acked_m_d && !acked_m_dd && !m_rst;
     end
-    assign m_idle = !acked_m && !m_req;
+    assign m_idle = !acked_m && !acked_m_d && !m_req;
 
     // Sector buffer: four byte lanes of 1024 x 8 (so each maps onto a block
     // RAM without needing byte write enables)
