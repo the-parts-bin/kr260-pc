@@ -502,6 +502,27 @@ roms/              .gitignored; user-supplied (IBM and vendor ROMs)
 
 ## 7. Status
 
+Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
+
+- **M0, M1**: done (below).
+- **M2**: the cycle-exact XT (own 8088, lockstep against XTCE-Blue) runs on
+  the board; 8088 MPH plays.
+- **M3**: EGA and VGA, register-exact against MartyPC, on the XT and AT.
+- **M4**: SPK286 in the AT chipset: DOS, Windows 3.0 standard mode, Sound
+  Blaster Pro. A PS/2 mouse is wired but parked (the Phoenix BIOS has no
+  pointing device support).
+- **M5**: z386 with caches, memory in DDR, SB Pro and OPL3. Windows for
+  Workgroups' 386 enhanced mode: two z386 bugs found through it and fixed
+  (no-coprocessor ESC handling, BSF); it initialises in simulation, the
+  board is next. Second Reality, Unreal, DOS extenders not tried yet. The
+  ET4000 moved to M6.
+- **M6**: z486 runs WfW 3.11 and Windows 95 OSR2 on the board. ET4000 (1 MB,
+  the 256-colour modes) and SB16 (16-bit DMA on the second 8237) pass in
+  simulation and are built for the board. Next: x87, ATAPI CD-ROM, NE2000;
+  the L2 in UltraRAM yields to the ET4000's memory; a 2D-accelerated card
+  later.
+- **M7**: not started.
+
 **M0 (platform shell)**, built and simulated, not yet run on the board:
 
 - Virtual monitor: raster capture into triple-buffered DDR frames, scaled
