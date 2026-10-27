@@ -607,7 +607,7 @@ obj/at386/Vtb_at: $(Z386_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp | $(V
 	cp $(Z386)/ucode.hex obj/at386/
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
-		-I$(SPK286)/rtl -I$(Z386) $(XT_INC) -GCPU=386 -GCPU_MHZ=16.0 \
+		-I$(SPK286)/rtl -I$(Z386) $(XT_INC) -GCPU=386 -GCPU_MHZ=16.0 -GDDR_KB=1024 \
 		-CFLAGS "-std=c++23 -DTB_AT" $(TB_SNAP) --top-module tb_at -Mdir obj/at386 \
 		$(Z386)/z386_pkg.sv $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %z386_pkg.sv,$(Z386_RTL)) \
 		at/tb_at.sv xt/tb_xt.cpp -o Vtb_at

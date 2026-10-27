@@ -1,10 +1,10 @@
 ; V86TEST: the 386 features Windows' 386 enhanced mode is built on, one at a
 ; time: paging, virtual-8086 mode, the I/O permission bitmap, interrupts
 ; and faults from V86 mode and from ring 3, an LDT, single-step traps,
-; the debug registers, no coprocessor (CR0.EM). Runs from plain DOS (no
-; EMM386: the CPU must be in real mode), sets up its own GDT, IDT, TSS and
-; page tables below 1 MB, and goes back to DOS after. One line a test, to
-; port E9h and then the screen:
+; the debug registers, no coprocessor (CR0.EM), BSF/BSR. Runs from plain
+; DOS (no EMM386: the CPU must be in real mode), sets up its own GDT, IDT,
+; TSS and page tables below 1 MB, and goes back to DOS after. One line a
+; test, to port E9h and then the screen:
 ;   NAME ok
 ;   NAME FAIL n got want    check n of the test saw got, not want
 ;   NAME UNEXPECTED v e eip an exception the test did not expect (vector,
@@ -477,6 +477,7 @@ pm32:   mov ax, KDATA
         call t_tf
         call t_dr
         call t_fpu
+        call t_bsf
         mov esi, s_end
         call puts
         call newline
@@ -798,6 +799,28 @@ t_fpu:  mov esi, s_fpu
         EXPECT [nlog], 0
         jmp verdict
 
+; BSF with bit 0 set: 0, whatever the last BSF left (z386 answered with
+; it: Windows' VMM indexed a table with it); BSR likewise
+t_bsf:  mov esi, s_bsf
+        call begin
+        mov ebx, 20h
+        bsf ebx, ebx                    ; leaves 5 behind
+        mov ecx, 4347h
+        mov edi, 80010C14h
+        bsf edi, ecx
+        mov eax, edi
+        xor edx, edx
+        call expect
+        mov ebx, 20h
+        bsf ebx, ebx
+        mov ecx, 4347h
+        bsr edi, ecx
+        mov eax, edi
+        mov edx, 14
+        call expect
+        EXPECT [nlog], 0
+        jmp verdict
+
 ; Into V86 mode at EAX with the EFLAGS bits in EDX; back when it ends
 enter_v86:
         mov [kesp], esp
@@ -1081,6 +1104,7 @@ s_em    db 'V86 EM ', 0
 s_tf    db 'V86 TF ', 0
 s_dr    db 'DEBUG REGS ', 0
 s_fpu   db 'NO FPU ', 0
+s_bsf   db 'BSF BSR ', 0
 s_ok    db 'ok', 0
 s_fail  db 'FAIL ', 0
 s_unexp db 'UNEXPECTED ', 0

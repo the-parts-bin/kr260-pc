@@ -2810,8 +2810,10 @@ always_ff @(posedge clk) begin
             div_r_nonneg <= 1'b1;
         end
 
-        // CLZF (BSR/BSF): Copy TMPC to SRCREG as the final bit position result
-        if (uc_aluop == ALUJMP_CLZF && i.has_0f && (i.opcode == 8'hBC || i.opcode == 8'hBD)) begin
+        // CLZF (BSR): Copy TMPC to SRCREG as the final bit position result.
+        // (Not BSF: its microcode writes the result itself, 0 when bit 0 is
+        // set, where TMPC is whatever the last BSF/BSR left: Windows' VMM)
+        if (uc_aluop == ALUJMP_CLZF && i.has_0f && i.opcode == 8'hBD) begin
             write_gpr(i.src_reg_sel, TMPC, op_size);
         end
 
