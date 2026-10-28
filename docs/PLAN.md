@@ -526,8 +526,18 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   activate bit gating the decode; the key, isolation and registers in an
   isapnp module, the serial IDs and resource data loaded by pc-run; the
   motherboard devices and the ET4000 stay with Windows' own detection); the
-  L2 in UltraRAM yields to the ET4000's memory; a 2D-accelerated card
-  later.
+  RTC from Linux's clock (below); the L2 in UltraRAM yields to the ET4000's
+  memory; a 2D-accelerated card later.
+- **The RTC's time** (built, not yet on the board): the board has no battery-backed clock, so the
+  emulated PC's RTC should come from Linux at every machine start. Today
+  pc-run sets it only with a CMOS file (`PC_CMOS=yes`), and Linux itself
+  starts at 1970: the image has no NTP (BusyBox ntpd off) and no time zone
+  data. To do: NTP on the board (BusyBox ntpd, or chrony), S92pc waiting
+  briefly for the first sync before the machine starts (DOS and Windows
+  read the RTC once, at boot); pc-run setting the RTC on every start, with
+  or without a CMOS file; time zone data and a setting for the board's zone;
+  `--rtc local|utc` (PC_RTC; default local, as DOS and Windows keep it,
+  utc for a guest that wants it).
 - **M7**: not started.
 
 **M0 (platform shell)**, built and simulated, not yet run on the board:
@@ -544,12 +554,12 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   mailbox), `make -C sw/pc-run test` (host unit tests).
 - Not started: DP audio (needs board experiments), interrupt line to the PS
   (the shell has an `irq` output; pc-run polls for now, every millisecond:
-  each disk, IDE and network event waits up to 1 ms). Queued after the
-  x87/CD-ROM/NE2000 commit, for the next board build: `irq` to
-  `pl_ps_irq0` (GIC SPI 121), the pcshell node's `interrupts`, a mask bit
-  in the shell (the request stays pending until pc-run answers), the UIO
-  driver's IRQ with `irqcontrol`, pc-run waiting on the UIO fd in its
-  `poll()` instead of the 1 ms timeout.
+  each disk, IDE and network event waits up to 1 ms). Now built, not yet
+  run on the board: the shell's IRQ_ENABLE (a disk request, a byte from the
+  machine) drives `pl_ps_irq0` (GIC SPI 89, the pcshell node in
+  core.dtso), the UIO driver masks it in its handler and unmasks it on
+  pc-run's write, pc-run waits for it in `poll()` (the 1 ms timeout stays
+  as a fallback); an old bitstream or driver falls back to polling.
 
 **CPU harness**: `make -C sim cpu8088` runs SingleStepTests at register level
 on any core with an 8088 bus (loader + register dump through I/O ports, see

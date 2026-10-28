@@ -36,5 +36,8 @@
 		reg = <0x0 0x80020000 0x0 0x2000>;
 		memory-region = <&pc_pool>;
 		buffer-size = <0x0 0x8000000>;	/* 128 MiB */
+		/* pl_ps_irq0[0]: GIC SPI 89 (IRQ 121), level */
+		interrupt-parent = <&gic>;
+		interrupts = <0 89 4>;
 	};
 };

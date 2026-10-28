@@ -39,6 +39,7 @@ enum : uint32_t {
 	REG_CAP_OVERRUNS = 0x038, REG_OUT_FRAMES = 0x048, REG_OUT_UNDERRUNS = 0x04c,
 	REG_IN0 = 0x080, REG_OUT0 = 0x088, REG_CHAN_STATUS = 0x090,
 	REG_BLK_REQ = 0x0a0, REG_BLK_LBA = 0x0a4, REG_BLK_DONE = 0x0a8, REG_BLK_BUF = 0x1000,
+	REG_IRQ_ENABLE = 0x104,
 };
 
 struct Burst {
@@ -322,6 +323,8 @@ int test_disk(Harness &h)
 {
 	std::vector<uint8_t> disk(512 * 256);
 	int requests = 0, bad = 0;
+	// The interrupt for disk requests (IRQ_ENABLE [0])
+	h.write(REG_IRQ_ENABLE, 1);
 	for (int i = 0; i < 200000 && !h.blk_pass() && !h.blk_fail(); i++) {
 		uint32_t req = h.read(REG_BLK_REQ);
 		if (!(req & 1))

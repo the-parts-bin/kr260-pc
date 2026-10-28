@@ -1,0 +1,2 @@
+# NTP client (S45ntp)
+CONFIG_NTPD=y

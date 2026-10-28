@@ -39,6 +39,12 @@ PC_FD0=
 PC_FD1=
 PC_HD0=/data/pc/images/freedos.img
 
+# An AT's clock (RTC), set from Linux's at each start: local time (as DOS
+# and Windows keep it) or utc; the zone, if not the image's (a name under
+# /usr/share/zoneinfo, e.g. Europe/London)
+PC_RTC=local
+PC_TZ=
+
 # More pc-run options, e.g. --mouse none
 PC_OPTS=
 EOF
@@ -95,6 +101,9 @@ start() {
 		set -- "$@" --cmos "$DIR/cmos/$id.bin"
 	fi
 	[ -n "$PC_MEMORY" ] && set -- "$@" --memory "$PC_MEMORY"
+	# Its clock: local time or UTC, in the board's zone or PC_TZ's
+	set -- "$@" --rtc "${PC_RTC:-local}"
+	[ -n "$PC_TZ" ] && export TZ=":/usr/share/zoneinfo/$PC_TZ"
 	# Port E9h output of test programs (pc-test)
 	set -- "$@" --debug /run/pc-debug.log
 	# shellcheck disable=SC2086
@@ -103,8 +112,14 @@ start() {
 	printf 'Starting pc-run (%s): ' "$id"
 	echo "machine $id: $PC_NAME" > "$LOG"
 	echo "pc-run $*" >> "$LOG"
+	# Started once Linux has the time from NTP (S45ntp; the clock starts in
+	# 1970), or after PC_NTP_WAIT seconds without it (the guest reads the
+	# RTC once, at boot)
 	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
-		-c 'exec "$0" "$@" >> '"$LOG"' 2>&1' "$DAEMON" "$@" && echo OK || echo FAIL
+		-c 'i=0; while [ "$(date +%Y)" -lt 2021 ] && [ $i -lt '"${PC_NTP_WAIT:-20}"' ]; do
+			sleep 1; i=$((i + 1)); done
+		[ "$(date +%Y)" -lt 2021 ] && echo "no time from NTP: the clock says $(date)" >> '"$LOG"'
+		exec "$0" "$@" >> '"$LOG"' 2>&1' "$DAEMON" "$@" && echo OK || echo FAIL
 }
 
 stop() {

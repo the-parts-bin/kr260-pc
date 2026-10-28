@@ -116,7 +116,10 @@ module pc_core (
     output wire         m_axis_aud_tvalid,
     input  wire         m_axis_aud_tready,
 
-    // Interrupt to the PS: a disk request is pending
+    // Interrupt to the PS: a disk request, a byte from the machine
+    // (shell_regs IRQ_ENABLE): pl_ps_irq0[0], GIC SPI 89
+    (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT" *)
+    (* X_INTERFACE_PARAMETER = "SENSITIVITY LEVEL_HIGH" *)
     output wire         irq,
 
     // Video: the output timing source (video_pattern) in, DP live video out

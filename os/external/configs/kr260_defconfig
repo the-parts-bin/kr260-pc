@@ -66,3 +66,8 @@ BR2_PACKAGE_PCSHELL_KMOD=y
 BR2_PACKAGE_PCCTL=y
 BR2_PACKAGE_PC_RUN=y
 BR2_PACKAGE_PC_ROMS=y
+# The time: BusyBox's ntpd (S45ntp) sets Linux's clock (the board has no
+# battery-backed one), pc-run the emulated RTC from it, in the board's zone
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_KR260_PATH)/board/kr260/busybox.fragment"
+BR2_TARGET_TZ_INFO=y
+BR2_TARGET_LOCALTIME="Europe/Zurich"

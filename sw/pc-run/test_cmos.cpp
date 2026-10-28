@@ -3,6 +3,8 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <unistd.h>
 
 #include "cmos.h"
@@ -129,6 +131,17 @@ int main()
 		assert(shell.ram[0x17] == 0x00 && shell.ram[0x18] == 0x04);
 	}
 	unlink(path);
+
+	// Local time or UTC (--rtc): two hours apart in a zone at UTC+2 (binary,
+	// 24-hour; the two reads a second apart at most)
+	setenv("TZ", "XXX-2", 1);
+	tzset();
+	std::vector<uint8_t> lt(CMOS_BYTES, 0), ut(CMOS_BYTES, 0);
+	lt[0x0b] = ut[0x0b] = 0x06;
+	cmos_set_now(ut, true);
+	cmos_set_now(lt, false);
+	int diff = (lt[0x04] * 60 + lt[0x02] - (ut[0x04] * 60 + ut[0x02]) + 24 * 60) % (24 * 60);
+	assert(diff == 120 || diff == 121);
 	printf("test_cmos: ok\n");
 	return 0;
 }

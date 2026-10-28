@@ -61,6 +61,11 @@
 //   0x0F8 BLK_RESP0     its response, written before BLK_DONE: bits 31-0,
 //   0x0FC BLK_RESP1     63-32
 //   0x100 BLK_RESP2     and 95-64
+//   0x104 IRQ_ENABLE    the interrupt to the PS (irq) for: [0] a disk
+//                       request pending (BLK_REQ [0])  [1] a byte from the
+//                       machine (OUT0/OUT1 valid); a level, the OR of the
+//                       enabled sources
+//   0x108 IRQ_STATUS    the sources, enabled or not
 //   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
 //   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
 //   0x0C8 LD_STATUS     [0] load FIFO full
@@ -162,9 +167,16 @@ module shell_regs #(
     output logic        ld_push,
     output logic [20:0] ld_word,        // {font, address}
     output logic  [7:0] ld_byte,
-    input  wire         ld_full
+    input  wire         ld_full,
+
+    // Interrupt to the PS
+    output logic        irq
 );
     logic [19:0] ld_addr;
+    logic  [1:0] irq_en;
+    wire   [1:0] irq_src = {|chan_out_valid, blk_pending};
+    always_ff @(posedge clk)
+        irq <= |(irq_src & irq_en) && !rst;
     logic        ld_font;
     logic [31:0] scratch;
 
@@ -201,6 +213,7 @@ module shell_regs #(
             10'h034: mach_cfg2 <= s_axi_wdata;
             10'h035: mach_cfg3 <= s_axi_wdata;
             10'h03a: mach_cfg4 <= s_axi_wdata;
+            10'h041: irq_en <= s_axi_wdata[1:0];
             10'h03e: blk_resp[31:0] <= s_axi_wdata;
             10'h03f: blk_resp[63:32] <= s_axi_wdata;
             10'h040: blk_resp[95:64] <= s_axi_wdata;
@@ -251,6 +264,7 @@ module shell_regs #(
             mach_cfg2 <= 0;
             mach_cfg3 <= 0;
             mach_cfg4 <= 0;
+            irq_en <= 0;
             cap_en <= 0;
             scan_en <= 0;
             tc_en <= 0;
@@ -344,6 +358,8 @@ module shell_regs #(
             10'h034: s_axi_rdata <= mach_cfg2;
             10'h035: s_axi_rdata <= mach_cfg3;
             10'h03a: s_axi_rdata <= mach_cfg4;
+            10'h041: s_axi_rdata <= {30'd0, irq_en};
+            10'h042: s_axi_rdata <= {30'd0, irq_src};
             10'h036: s_axi_rdata <= mem_base[31:0];
             10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h038: s_axi_rdata <= {16'd0, mach_peek_addr};

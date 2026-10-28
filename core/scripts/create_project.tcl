@@ -202,6 +202,7 @@ set_property -dict [list \
     CONFIG.PSU__USE__VIDEO 1 \
     CONFIG.PSU__USE__AUDIO 1 \
     CONFIG.PSU__CRF_APB__DP_VIDEO_REF_CTRL__FREQMHZ 148.5 \
+    CONFIG.PSU__USE__IRQ0 1 \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ 100 \
 ] [get_bd_cells zynq_ps]
@@ -269,6 +270,9 @@ set_property -dict [list \
 connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins mclk/clk_in1]
 connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins shell/m_clk] [get_bd_pins zynq_ps/saxihp0_fpd_aclk]
 connect_bd_net [get_bd_pins rst_pl/peripheral_aresetn] [get_bd_pins shell/resetn]
+# The shell's interrupt (disk mailbox, byte channels): pl_ps_irq0[0], GIC SPI
+# 89 (the pcshell node in core/dts/core.dtso)
+connect_bd_net [get_bd_pins shell/irq] [get_bd_pins zynq_ps/pl_ps_irq0]
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Master /zynq_ps/M_AXI_HPM0_LPD Slave /shell/s_axi \
     Clk_master /zynq_ps/pl_clk0 Clk_slave /zynq_ps/pl_clk0 Clk_xbar /zynq_ps/pl_clk0 \

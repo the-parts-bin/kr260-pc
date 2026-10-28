@@ -24,6 +24,8 @@ void cmos_write(Regs &regs, const std::vector<uint8_t> &cmos);
 // Sets the time and date bytes (0-9, century 32h) to t, in the format
 // register B selects (BCD or binary, 24 or 12 hours)
 void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t);
+// ... to Linux's clock now, in UTC or local time
+void cmos_set_now(std::vector<uint8_t> &cmos, bool utc);
 
 // Sets the extended memory size (17h-18h, and 30h-31h, which the BIOS's
 // count sets) and the checksum over 10h-2Dh (2Eh-2Fh)
@@ -42,9 +44,10 @@ bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8
 class CmosKeeper {
 public:
 	// ext_kb, floppies: the extended memory and the diskette drives to set
-	// at each start (-1: as they are)
-	explicit CmosKeeper(std::string path, int ext_kb = -1, int floppies = -1)
-		: path_(std::move(path)), ext_kb_(ext_kb), floppies_(floppies) {}
+	// at each start (-1: as they are); utc: the clock in UTC (else local
+	// time, as DOS and Windows keep it)
+	explicit CmosKeeper(std::string path, int ext_kb = -1, int floppies = -1, bool utc = false)
+		: path_(std::move(path)), ext_kb_(ext_kb), floppies_(floppies), utc_(utc) {}
 
 	// At bring-up (machine in reset): the file's contents if there is one,
 	// else what the machine has (its defaults), with the time of day and
@@ -59,6 +62,7 @@ private:
 	std::string path_;
 	int ext_kb_;
 	int floppies_;
+	bool utc_;
 	std::vector<uint8_t> saved_;
 };
 

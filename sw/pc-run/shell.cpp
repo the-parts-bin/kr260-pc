@@ -32,6 +32,8 @@ UioShell::~UioShell()
 		munmap((void *)regs_, regs_size_);
 	if (buf_)
 		munmap(buf_, buf_size_);
+	if (fd_ >= 0)
+		::close(fd_);
 }
 
 bool UioShell::open(std::string &err)
@@ -67,7 +69,7 @@ bool UioShell::open(std::string &err)
 		return false;
 	}
 
-	int fd = ::open(("/dev/" + uio).c_str(), O_RDWR);
+	int fd = ::open(("/dev/" + uio).c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		err = "/dev/" + uio + ": " + strerror(errno);
 		return false;
@@ -75,7 +77,7 @@ bool UioShell::open(std::string &err)
 	long page = sysconf(_SC_PAGESIZE);
 	void *r = mmap(nullptr, regs_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	void *b = mmap(nullptr, buf_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, page);
-	::close(fd);
+	fd_ = fd;
 	if (r == MAP_FAILED || b == MAP_FAILED) {
 		err = std::string("mmap: ") + strerror(errno);
 		return false;
@@ -87,7 +89,23 @@ bool UioShell::open(std::string &err)
 		err = "unexpected shell ID";
 		return false;
 	}
+	// The interrupt, if the driver has one (writing 1 unmasks it)
+	uint32_t one = 1;
+	irq_ = ::write(fd_, &one, sizeof one) == sizeof one;
 	return true;
+}
+
+bool UioShell::irq_take()
+{
+	uint32_t count;
+	return irq_ && ::read(fd_, &count, sizeof count) == sizeof count;
+}
+
+void UioShell::irq_arm()
+{
+	uint32_t one = 1;
+	if (irq_ && ::write(fd_, &one, sizeof one) != sizeof one)
+		irq_ = false;
 }
 
 }  // namespace pc

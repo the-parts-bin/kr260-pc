@@ -1,0 +1,46 @@
+#!/bin/sh
+#
+# Linux's clock from NTP (BusyBox ntpd): the board has no battery-backed
+# clock, so it starts in 1970 until the first answer. pc-run sets the
+# emulated PC's RTC from it; S92pc waits for that answer (a year past 2020)
+# before starting the machine.
+#
+# The servers: /data/ntp.servers (one name per line) if there is one, else
+# pool.ntp.org.
+#
+
+PIDFILE=/var/run/ntpd.pid
+
+servers() {
+	if [ -f /data/ntp.servers ]; then
+		grep -v '^[[:space:]]*\(#\|$\)' /data/ntp.servers
+	else
+		echo pool.ntp.org
+	fi
+}
+
+case "$1" in
+start)
+	printf "Starting ntpd: "
+	set --
+	for s in $(servers); do
+		set -- "$@" -p "$s"
+	done
+	start-stop-daemon -S -q -b -m -p $PIDFILE -x /usr/sbin/ntpd -- -n "$@"
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+	;;
+stop)
+	printf "Stopping ntpd: "
+	start-stop-daemon -K -q -p $PIDFILE
+	rm -f $PIDFILE
+	echo "OK"
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

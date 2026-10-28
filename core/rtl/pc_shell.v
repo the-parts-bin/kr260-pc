@@ -179,7 +179,8 @@ module pc_shell (
     output wire         m_axis_aud_tvalid,
     input  wire         m_axis_aud_tready,
 
-    // Interrupt to the PS: a disk request is pending
+    // Interrupt to the PS: a disk request, a byte from the machine
+    // (shell_regs IRQ_ENABLE)
     output wire         irq,
 
     // Video: the output timing source (video_pattern) in, DP live video out
@@ -284,7 +285,8 @@ module pc_shell (
         .mach_run(mach_run), .mach_cfg0(mach_cfg0), .mach_cfg1(mach_cfg1),
         .mach_cfg2(mach_cfg2), .mach_cfg3(mach_cfg3), .mach_cfg4(mach_cfg4),
         .mach_post(mach_post),
-        .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full)
+        .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full),
+        .irq(irq)
     );
 
     // Machine control into the machine's clock domain
@@ -368,7 +370,6 @@ module pc_shell (
         .m_done(m_blk_done), .m_err(m_blk_err), .m_resp(m_blk_resp), .m_idle(m_blk_idle),
         .m_addr(m_blk_addr), .m_we(m_blk_we), .m_wdata(m_blk_wdata), .m_rdata(m_blk_rdata)
     );
-    assign irq = blk_pending;
 
     genvar ch;
     generate

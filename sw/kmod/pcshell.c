@@ -10,9 +10,15 @@
  * The buffer's physical address is in /sys/class/uio/uioN/maps/map1/addr;
  * software programs it into the shell (FB_BASE) before enabling DMA. On
  * removal the driver stops the shell's DMA before freeing the buffer.
+ *
+ * The shell's interrupt (a disk request, a byte from the machine; the
+ * sources in its IRQ_ENABLE register) is a level: the handler masks it, and
+ * a read() of /dev/uioN returns; software handles what is pending and
+ * write()s 1 to unmask it.
  */
 
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/mm.h>
@@ -31,6 +37,8 @@ struct pcshell {
 	struct device *dev;
 	struct uio_info info;
 	void __iomem *regs;
+	spinlock_t lock;
+	unsigned long masked;	/* bit 0: the interrupt is masked */
 	void *buf;
 	dma_addr_t buf_dma;
 	size_t buf_size;
@@ -64,6 +72,34 @@ static int pcshell_mmap(struct uio_info *info, struct vm_area_struct *vma)
 	}
 }
 
+static irqreturn_t pcshell_irq(int irq, struct uio_info *info)
+{
+	struct pcshell *pc = info->priv;
+
+	spin_lock(&pc->lock);
+	if (!__test_and_set_bit(0, &pc->masked))
+		disable_irq_nosync(irq);
+	spin_unlock(&pc->lock);
+	return IRQ_HANDLED;
+}
+
+static int pcshell_irqcontrol(struct uio_info *info, s32 on)
+{
+	struct pcshell *pc = info->priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pc->lock, flags);
+	if (on) {
+		if (__test_and_clear_bit(0, &pc->masked))
+			enable_irq(info->irq);
+	} else {
+		if (!__test_and_set_bit(0, &pc->masked))
+			disable_irq_nosync(info->irq);
+	}
+	spin_unlock_irqrestore(&pc->lock, flags);
+	return 0;
+}
+
 static void pcshell_stop_dma(struct pcshell *pc)
 {
 	/* Lets in-flight bursts finish (they take microseconds) */
@@ -78,12 +114,13 @@ static int pcshell_probe(struct platform_device *pdev)
 	struct pcshell *pc;
 	u64 size = SZ_64M;
 	u32 id;
-	int ret;
+	int irq, ret;
 
 	pc = devm_kzalloc(dev, sizeof(*pc), GFP_KERNEL);
 	if (!pc)
 		return -ENOMEM;
 	pc->dev = dev;
+	spin_lock_init(&pc->lock);
 
 	pc->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(pc->regs))
@@ -114,7 +151,15 @@ static int pcshell_probe(struct platform_device *pdev)
 
 	pc->info.name = "pcshell";
 	pc->info.version = "1";
-	pc->info.irq = UIO_IRQ_NONE;
+	/* The interrupt, if the device tree gives one (else software polls) */
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq > 0) {
+		pc->info.irq = irq;
+		pc->info.handler = pcshell_irq;
+		pc->info.irqcontrol = pcshell_irqcontrol;
+	} else {
+		pc->info.irq = UIO_IRQ_NONE;
+	}
 	pc->info.mmap = pcshell_mmap;
 	pc->info.priv = pc;
 	pc->info.mem[0].name = "regs";
@@ -131,9 +176,9 @@ static int pcshell_probe(struct platform_device *pdev)
 		goto err_buf;
 
 	platform_set_drvdata(pdev, pc);
-	dev_info(dev, "shell v%u, %zu MiB buffer at %pad\n",
+	dev_info(dev, "shell v%u, %zu MiB buffer at %pad, irq %ld\n",
 		 readl(pc->regs + PCSHELL_REG_VERSION), pc->buf_size >> 20,
-		 &pc->buf_dma);
+		 &pc->buf_dma, pc->info.irq);
 	return 0;
 
 err_buf:

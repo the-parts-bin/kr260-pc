@@ -20,6 +20,7 @@ enum : uint32_t {
 	MACH_CFG4 = 0x0e8,				// AT: [3:0] the IDE drives present
 	BLK_EXT0 = 0x0f0, BLK_EXT1 = 0x0f4,		// an IDE event
 	BLK_RESP0 = 0x0f8, BLK_RESP1 = 0x0fc, BLK_RESP2 = 0x100,	// its response
+	IRQ_ENABLE = 0x104, IRQ_STATUS = 0x108,	// the interrupt's sources
 	LD_ADDR = 0x0c0, LD_DATA = 0x0c4, LD_STATUS = 0x0c8,
 	BLK_BUF = 0x1000,   // 4 KiB sector buffer
 };
@@ -43,11 +44,20 @@ public:
 	void write(uint32_t off, uint32_t v) override { regs_[off / 4] = v; }
 
 	uint8_t *buffer() const { return buf_; }
+
+	// The shell's interrupt (UIO; IRQ_ENABLE picks its sources): its fd for
+	// poll() (-1: none, poll the registers), taking it (true if it fired)
+	// and unmasking it again once everything pending is handled
+	int irq_fd() const { return irq_ ? fd_ : -1; }
+	bool irq_take();
+	void irq_arm();
 	uint64_t buffer_phys() const { return buf_phys_; }
 	uint64_t buffer_size() const { return buf_size_; }
 
 private:
 	volatile uint32_t *regs_ = nullptr;
+	int fd_ = -1;
+	bool irq_ = false;
 	uint8_t *buf_ = nullptr;
 	uint64_t regs_size_ = 0, buf_phys_ = 0, buf_size_ = 0;
 };

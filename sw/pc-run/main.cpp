@@ -9,7 +9,7 @@
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
 //          [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]
-//          [--net TAP[@BRIDGE]|loopback]
+//          [--net TAP[@BRIDGE]|loopback] [--rtc local|utc]
 //   pc-run [--control SOCKET] --send COMMAND
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks (the
@@ -33,7 +33,9 @@
 // machine writes to port E9h (test programs' output) to FILE. --net gives
 // an AT's NE2000 (net.h) a wire: the TAP device TAP (created if need be and
 // brought up; TAP@BRIDGE also adds it to a bridge Linux has), or loopback
-// (what it sends comes back).
+// (what it sends comes back). --rtc sets whether an AT's clock, set from
+// Linux's at each start, keeps local time (the default, as DOS and Windows
+// do) or UTC.
 //
 // --send sends one control command to a running pc-run and prints its
 // answer (exit status 1 on "error" or no connection), for scripts.
@@ -151,7 +153,7 @@ void usage()
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
 		"              [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]\n"
-		"              [--net TAP[@BRIDGE]|loopback]\n"
+		"              [--net TAP[@BRIDGE]|loopback] [--rtc local|utc]\n"
 		"       pc-run [--control SOCKET] --send COMMAND\n");
 }
 
@@ -257,6 +259,7 @@ int main(int argc, char **argv)
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
 	int ext_kb = -1;        // AT: extended memory (-1: the bitstream's)
+	bool rtc_utc = false;   // AT: the clock in UTC (else local time)
 	bool composite = false;
 	int saturation = 100, hue = 0;
 	Scancodes kbd = Scancodes::XT83;
@@ -331,6 +334,13 @@ int main(int argc, char **argv)
 			control_path = argv[++i];
 		} else if (a == "--cmos" && has_arg) {
 			cmos_path = argv[++i];
+		} else if (a == "--rtc" && has_arg) {
+			std::string v = argv[++i];
+			if (v != "local" && v != "utc") {
+				usage();
+				return 2;
+			}
+			rtc_utc = v == "utc";
 		} else if (a == "--net" && has_arg) {
 			net_if = argv[++i];
 		} else if (a == "--debug" && has_arg) {
@@ -368,7 +378,7 @@ int main(int argc, char **argv)
 
 	std::unique_ptr<CmosKeeper> cmos;
 	if (!cmos_path.empty())
-		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies);
+		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies, rtc_utc);
 	// MACH_CFG0: the XT's switches and monitor, the AT's mouse port (bit 9:
 	// PS/2) and extended memory (0: all the bitstream has)
 	auto cfg0 = [&] {
@@ -472,6 +482,7 @@ int main(int argc, char **argv)
 			std::vector<uint8_t> c = cmos_read(shell);
 			cmos_set_memory(c, ext_kb);
 			cmos_set_floppies(c, floppies);
+			cmos_set_now(c, rtc_utc);
 			cmos_write(shell, c);
 		}
 		shell.write(reg::CTRL, 0);
@@ -628,15 +639,23 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
+	// The shell's interrupt wakes the loop for a disk request or a byte from
+	// the machine (without one, the registers are polled each millisecond)
+	shell.write(reg::IRQ_ENABLE, 3);
+	if (shell.irq_fd() >= 0)
+		printf("shell interrupt\n");
+
 	while (!quit) {
-		// No interrupt yet: poll the mailbox at least every millisecond
 		std::vector<pollfd> pfds;
+		if (shell.irq_fd() >= 0)
+			pfds.push_back({ shell.irq_fd(), POLLIN, 0 });
 		for (const InputDev &d : inputs)
 			pfds.push_back({ d.fd, POLLIN, 0 });
 		control.add_pollfds(pfds);
 		if (net.fd() >= 0)
 			pfds.push_back({ net.fd(), POLLIN, 0 });
 		poll(pfds.data(), pfds.size(), 1);
+		bool irq = shell.irq_take();
 
 		while (disks.poll(shell)) {
 		}
@@ -764,6 +783,9 @@ int main(int argc, char **argv)
 		}
 		if (debugged)
 			fflush(debug);
+		// Everything pending handled: the interrupt again
+		if (irq)
+			shell.irq_arm();
 	}
 
 	if (!roms.empty()) {

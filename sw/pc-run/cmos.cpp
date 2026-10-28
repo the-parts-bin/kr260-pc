@@ -46,6 +46,17 @@ void cmos_set_time(std::vector<uint8_t> &cmos, const std::tm &t)
 	cmos[0x32] = enc((t.tm_year + 1900) / 100);
 }
 
+void cmos_set_now(std::vector<uint8_t> &cmos, bool utc)
+{
+	std::time_t now = std::time(nullptr);
+	std::tm t;
+	if (utc)
+		gmtime_r(&now, &t);
+	else
+		localtime_r(&now, &t);
+	cmos_set_time(cmos, t);
+}
+
 namespace {
 
 // The checksum over 10h-2Dh (2Eh high byte, 2Fh low byte)
@@ -107,10 +118,7 @@ void CmosKeeper::start(Regs &regs)
 		cmos = cmos_read(regs);         // the machine's defaults
 	else
 		printf("cmos: %s\n", path_.c_str());
-	std::time_t now = std::time(nullptr);
-	std::tm t;
-	localtime_r(&now, &t);
-	cmos_set_time(cmos, t);
+	cmos_set_now(cmos, utc_);
 	if (ext_kb_ >= 0)
 		cmos_set_memory(cmos, unsigned(ext_kb_));
 	if (floppies_ >= 0)
