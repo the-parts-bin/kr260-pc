@@ -12,6 +12,7 @@
 // interrupts and acknowledges, pause and the end of auto-init, the CT1745
 // mixer's registers and volumes.
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -151,6 +152,24 @@ static uint8_t e2_expect(uint8_t v, int n, uint8_t x)
 	return uint8_t(v + tab[n % 4][8]);
 }
 
+// E3h: the copyright string, then a 0 (Windows 95's SB16.VXD checks it)
+static void check_copyright()
+{
+	dsp(0xe3);
+	std::string got;
+	for (int n = 0; n < 64; n++) {
+		int wait = 0;
+		while (!(rd(0xe) & 0x80) && wait < 100)
+			wait++;
+		uint8_t c = rd(0xa);
+		if (c == 0)
+			break;
+		got += char(c);
+	}
+	check(got == "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.", "E3: the copyright string");
+	check(!(rd(0xe) & 0x80), "queue empty after it");
+}
+
 #ifdef TB_SB16
 static void sb16_tests();
 #endif
@@ -188,6 +207,7 @@ int main(int argc, char **argv)
 	dsp(0xd8);
 	check(rd(0xa) == 0xff, "D1: speaker on");
 	check(!(rd(0xe) & 0x80), "queue empty");
+	check_copyright();
 
 	// ---- the interrupt: F2, acknowledged by reading 2xE
 	dsp(0xf2);
@@ -377,6 +397,7 @@ static void sb16_tests()
 	check(v1 == 4 && v2 == 5, what);
 	dsp(0xd8);
 	check(rd(0xa) == 0xff, "the speaker on after reset");
+	check_copyright();
 
 	// ---- the mixer's setup and status registers
 	check(mixer_rd(0x80) == 0x02, "80h: IRQ 5");

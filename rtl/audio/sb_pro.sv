@@ -2,7 +2,7 @@
 // DSP's reset, commands and data ports, 8-bit DMA playback (single-cycle,
 // auto-init, high speed) at the time constant's rate, direct output, the
 // silence block, pause/continue, the speaker switch, the identification
-// and test commands, and the Pro's mixer (voice, FM and master volume,
+// and test commands (the copyright string, E3h, too), and the Pro's mixer (voice, FM and master volume,
 // stereo output). The FM chip is outside (the card's 2x0-2x3/2x8-2x9 decode
 // to it); its samples come in on fm_l/fm_r (an OPL2 gives both the same)
 // and leave mixed.
@@ -205,6 +205,14 @@ module sb_pro #(
         return r + 8'(t[n][8]);
     endfunction
 
+    // E3h: the copyright string, 0-terminated, into the queue as it empties
+    // (Windows 95's SB16.VXD checks it: without it Device Manager's code 24)
+    localparam int CR_LEN = 44;
+    localparam logic [8*CR_LEN-1:0] CR_TEXT = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
+    logic       cr_on;
+    logic [5:0] cr_i;
+    wire  [7:0] cr_byte = cr_i < 6'(CR_LEN) ? CR_TEXT[8 * (CR_LEN - 1 - int'(cr_i)) +: 8] : 8'h00;
+
     task automatic push(input logic [7:0] b);
         if (q_n != 4) begin
             q[q_wr[1:0]] <= b;
@@ -264,6 +272,13 @@ module sb_pro #(
             irq8 <= 0;
         if (SB16 && rd_end && a == 4'hf)
             irq16 <= 0;
+        // ---- the copyright string, a byte whenever there is room
+        if (cr_on && q_n != 4 && !wr) begin
+            push(cr_byte);
+            cr_i <= cr_i + 1'b1;
+            if (cr_i == 6'(CR_LEN))
+                cr_on <= 0;
+        end
 
         // ---- writes
         if (wr) begin
@@ -304,6 +319,7 @@ module sb_pro #(
                         // The DSP's reset: transfers stop, the queue holds AAh
                         resetting <= 0;
                         hs_lock <= 0;
+                        cr_on <= 0;
                         xf_on <= 0;
                         xf_want <= 0;
                         e2_pending <= 0;
@@ -382,6 +398,10 @@ module sb_pro #(
                                 e2_value <= e2_next(e2_value, e2_count, wdata);
                                 e2_count <= e2_count + 1'b1;
                                 e2_pending <= 1;
+                            end
+                            8'he3: begin
+                                cr_on <= 1;
+                                cr_i <= 0;
                             end
                             8'he4: test_reg <= wdata;
                             8'he8: push(test_reg);
@@ -469,6 +489,7 @@ module sb_pro #(
             q_rd <= 0;
             q_wr <= 0;
             q_last <= 8'hff;
+            cr_on <= 0;
             xf_on <= 0;
             xf_want <= 0;
             xf16 <= 0;
