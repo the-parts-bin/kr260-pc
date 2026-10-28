@@ -60,9 +60,13 @@ module isapnp #(
     // A card is there if it has a description (a vendor ID); active as
     // register 30h says (a reset sets it: the power-up state, so an old host
     // that loads no description keeps the card)
+    // Each card's serial identifier also in registers (isolation reads a
+    // bit of every card's at once), the rest read through one port: a block
+    // RAM
+    logic [71:0]  ident [N];
     logic [N-1:0] present;
     for (genvar c = 0; c < N; c++) begin : g_present
-        assign present[c] = mem[at(c, 0)] != 0 || mem[at(c, 1)] != 0;
+        assign present[c] = ident[c][15:0] != 0;
     end
 
     // ---------------------------------------------------------------------
@@ -85,9 +89,7 @@ module isapnp #(
 
     // A card's serial identifier bit (byte 0 first, each from bit 0)
     function automatic logic id_bit(input int c, input logic [6:0] b);
-        logic [7:0] byte_;
-        byte_ = mem[at(c, int'(b[6:3]))];
-        return byte_[b[2:0]];
+        return ident[c][b];
     endfunction
 
     // During isolation: some card still isolating drives this bit (a 1)
@@ -103,19 +105,30 @@ module isapnp #(
     // Reads
 
     wire at_read = keyed && port[15:10] == 0 && port[9:0] == rd_port;
+
+    // The read port: the resource data's next byte or a configuration
+    // register, a clock after the address (an I/O read lasts many)
+    logic [$clog2(N * 512)-1:0] raddr;
+    logic [7:0] q;
+    always_comb
+        raddr = areg == 8'h04 ? $clog2(N * 512)'(at(int'(cfg_card), int'(res_ptr)))
+                              : $clog2(N * 512)'(at(int'(cfg_card), 'h1b0 + int'(areg) - 'h30));
+    always_ff @(posedge clk)
+        q <= mem[raddr];
+
     always_comb begin
         rdata = 8'h00;
         sel = at_read;
         case (areg)
         8'h01: rdata = drive ? (iso_phase ? 8'haa : 8'h55) : 8'hff;
-        8'h04: rdata = cfg_any ? mem[at(int'(cfg_card), int'(res_ptr))] : 8'h00;
+        8'h04: rdata = cfg_any ? q : 8'h00;
         8'h05: rdata = 8'h01;                       // resource data ready
         8'h06: rdata = cfg_any ? csn[cfg_card] : 8'h00;
         8'h07: rdata = ldn;
         8'h30: rdata = cfg_any && ldn == 0 ? {7'd0, active[cfg_card]} : 8'h00;
         default:
             if (areg >= 8'h30 && areg < 8'h80 && cfg_any && ldn == 0)
-                rdata = mem[at(int'(cfg_card), 'h1b0 + int'(areg) - 'h30)];
+                rdata = q;
         endcase
     end
 
@@ -130,9 +143,21 @@ module isapnp #(
     // A configuration register's place in the card's description
     wire [$clog2(N * 512)-1:0] cfg_widx = $clog2(N * 512)'(at(int'(cfg_card), 'h1b0 + int'(areg) - 'h30));
 
-    always_ff @(posedge clk) begin
-        if (ld_we && 32'(ld_addr) < N * 512)
+    // The memory's one write port: the loader's (the machine held in reset)
+    // or a configuration register's
+    wire cfg_we = wr && port == 16'h0a79 && keyed && areg >= 8'h30 && areg < 8'h80 &&
+                  areg != 8'h30 && cfg_any && ldn == 0;
+    wire ld_ok  = ld_we && 32'(ld_addr) < N * 512;
+    always_ff @(posedge clk)
+        if (ld_ok)
             mem[ld_addr[$clog2(N * 512)-1:0]] <= ld_data;
+        else if (cfg_we)
+            mem[cfg_widx] <= wdata;
+
+    always_ff @(posedge clk) begin
+        for (int c = 0; c < N; c++)
+            if (ld_we && 32'(ld_addr) >= c * 512 && 32'(ld_addr) < c * 512 + 9)
+                ident[c][8 * (32'(ld_addr) - c * 512) +: 8] <= ld_data;
 
         // ADDRESS: the key while waiting for it, else the register
         if (wr && port == 16'h0279) begin
@@ -198,9 +223,7 @@ module isapnp #(
                     end
             8'h07: ldn <= wdata;
             8'h30: if (cfg_any && ldn == 0) active[cfg_card] <= wdata[0];
-            default:
-                if (areg >= 8'h30 && areg < 8'h80 && cfg_any && ldn == 0)
-                    mem[cfg_widx] <= wdata;
+            default: ;                              // (30h-7Fh: the memory's port)
             endcase
         end
 

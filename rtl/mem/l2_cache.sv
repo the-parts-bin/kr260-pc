@@ -50,7 +50,7 @@ module l2_cache #(
     // Storage: per way the data and a tag word {valid, dirty, tag}; per set
     // the way to replace next
 
-    logic [127:0]  data0 [SETS], data1 [SETS];
+    (* ram_style = "block" *) logic [127:0] data0 [SETS], data1 [SETS];
     logic [TW+1:0] tag0 [SETS], tag1 [SETS];
     logic          lru [SETS];
 
