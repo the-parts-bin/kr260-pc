@@ -470,6 +470,10 @@ v_tf_1: mov word [cs:vr2], 2
         hlt
 
 ; ---- Ring 3, 16-bit protected mode, code and data in the LDT
+; (t_r3irq: the timer's interrupt comes before the first instruction)
+r3i:    mov ax, UDATA
+        mov ds, ax
+        hlt                             ; #GP: the end
 r3:     mov ax, UDATA
         mov ds, ax
         mov word [vr1], 3333h
@@ -520,6 +524,10 @@ pm32:   mov ax, KDATA
         call t_dr
         call t_fpu
         call t_bsf
+        call t_seg
+        call t_xchg
+        call t_r3irq
+        call t_iretgp
         mov esi, s_end
         call puts
         call newline
@@ -870,6 +878,162 @@ t_fpu:  mov esi, s_fpu
 
 ; BSF with bit 0 set: 0, whatever the last BSF left (z386 answered with
 ; it: Windows' VMM indexed a table with it); BSR likewise
+; A segment load that faults right after other segment loads: #GP reports
+; its own EIP (z386 reported the previous load's: Windows' VMM, restoring a
+; VM's DS, ES, FS, GS, cleared the wrong saved selector and retried for
+; ever with interrupts off). Register forms, then memory forms (VMM's).
+t_seg:  mov esi, s_seg
+        call begin
+        mov ax, KDATA
+        mov bx, 0FFF8h                  ; past the GDT
+        mov ds, ax
+        mov es, ax
+v_seg_1:
+        mov fs, bx                      ; #GP, skipped
+        mov [seg_sel], ax
+        mov word [seg_bad], 0FFF8h
+        mov eax, seg_sel
+        mov ecx, seg_bad
+        mov ds, [eax]
+        mov es, [eax]
+v_seg_2:
+        mov fs, [ecx]                   ; #GP, skipped
+        mov ax, KDATA
+        mov fs, ax
+        EXPECT [nlog], 2
+        EXPECT LOG(0, L_VEC), 0Dh
+        EXPECT LOG(0, L_EIP), v_seg_1
+        EXPECT LOG(1, L_VEC), 0Dh
+        EXPECT LOG(1, L_EIP), v_seg_2
+        jmp verdict
+
+; XCHG ESP, [mem] (Windows' VMM swaps its stack with a VM's saved client
+; pointer this way, out and back): ESP and the memory trade values
+t_xchg: mov esi, s_xchg
+        call begin
+        mov eax, esp
+        mov [xchg_old], eax
+        sub eax, 40h                    ; another place on this stack
+        mov [xchg_mem], eax
+        xchg esp, [xchg_mem]
+        mov [xchg_got], esp
+        xchg esp, [xchg_mem]            ; and back
+        mov eax, [xchg_got]
+        mov edx, [xchg_old]
+        sub edx, 40h
+        call expect                     ; ESP took the memory's value
+        mov eax, [xchg_mem]
+        mov edx, [xchg_old]
+        sub edx, 40h
+        call expect                     ; the memory has it again
+        mov eax, esp
+        mov edx, [xchg_old]
+        call expect                     ; and ESP its own
+        ; The other order (XCHG [mem], ESP)
+        mov eax, esp
+        sub eax, 80h
+        mov [xchg_mem], eax
+        xchg [xchg_mem], esp
+        mov [xchg_got], esp
+        xchg [xchg_mem], esp
+        mov eax, [xchg_got]
+        mov edx, [xchg_old]
+        sub edx, 80h
+        call expect
+        mov eax, esp
+        mov edx, [xchg_old]
+        call expect
+        jmp verdict
+
+; An interrupt taken right after an IRET to 16-bit ring-3 code (pending
+; while ring 0 had interrupts off): the frame through the 32-bit gate is 5
+; doublewords on the ring-0 stack (z386 pushed one of them as a word, so
+; Windows' VMM found its stack two bytes off and froze)
+t_r3irq:
+        mov esi, s_r3irq
+        call begin
+        mov dword [irq_eip], 0
+        mov dword [irq_esp], 0
+        cli
+        in al, 21h                      ; the timer only
+        mov [irq_mask], al
+        mov al, 0FEh
+        out 21h, al
+        mov ecx, 10000000
+.w:     mov al, 0Ah                     ; its request pending (IRR)
+        out 20h, al
+        in al, 20h
+        test al, 1
+        jnz .p
+        dec ecx
+        jnz .w
+.p:     mov dword [irq_arm], 1
+        call .go
+        mov al, [irq_mask]
+        out 21h, al
+        EXPECT [irq_eip], r3i
+        EXPECT [irq_cs], UCODE
+        movzx eax, word [irq_esp]       ; SP (ESP's upper half on a 16-bit
+        mov edx, r3_stack_top           ; stack keeps ring 0's, as on Intel's)
+        call expect
+        EXPECT [irq_ss], UDATA
+        jmp verdict
+.go:    mov [kesp], esp
+        push dword UDATA
+        push dword r3_stack_top
+        push dword 202h                 ; IF
+        push dword UCODE
+        push dword r3i
+        iretd
+
+; An IRETD to ring 3 that faults (#GP: its CS past the GDT) leaves ESP as
+; it was before it, so the fault's frame goes where the IRET's was (z386
+; left ESP 10 bytes up: Windows' VMM, whose return to a VM's client faults
+; on purpose when a selector is bad, found its stack two bytes off)
+t_iretgp:
+        mov esi, s_iretgp
+        call begin
+        mov [iret_esp], esp
+        push dword UDATA                ; SS
+        push dword r3_stack_top         ; ESP
+        push dword 2                    ; EFLAGS
+        push dword 0FFF8h | 3           ; CS: past the GDT
+        push dword r3i                  ; EIP
+        iretd                           ; #GP, skipped
+        add esp, 20
+        mov eax, esp
+        mov edx, [iret_esp]
+        call expect
+        ; A good CS and a bad SS (checked later: more of the frame read)
+        push dword 0FFF8h | 3           ; SS: past the GDT
+        push dword r3_stack_top
+        push dword 2
+        push dword UCODE
+        push dword r3i
+        iretd                           ; #GP, skipped
+        add esp, 20
+        mov eax, esp
+        mov edx, [iret_esp]
+        call expect
+        push dword UDATA & ~3           ; SS: RPL 0 for CPL 3
+        push dword r3_stack_top
+        push dword 2
+        push dword UCODE
+        push dword r3i
+        iretd                           ; #GP, skipped
+        add esp, 20
+        mov eax, esp
+        mov edx, [iret_esp]
+        call expect
+        EXPECT [nlog], 3
+        EXPECT LOG(0, L_VEC), 0Dh
+        EXPECT LOG(0, L_ERR), 0FFF8h
+        EXPECT LOG(1, L_VEC), 0Dh
+        EXPECT LOG(1, L_ERR), 0FFF8h
+        EXPECT LOG(2, L_VEC), 0Dh
+        EXPECT LOG(2, L_ERR), UDATA & ~3
+        jmp verdict
+
 t_bsf:  mov esi, s_bsf
         call begin
         mov ebx, 20h
@@ -1036,6 +1200,18 @@ handler: push gs
         inc dword [irqs]                ; an IRQ
         mov ecx, [ebp + F_EFL]
         mov [irq_efl], ecx
+        cmp dword [irq_arm], 0          ; (t_r3irq: its frame)
+        je .na
+        mov dword [irq_arm], 0
+        mov ecx, [ebp + F_EIP]
+        mov [irq_eip], ecx
+        mov ecx, [ebp + F_CS]
+        mov [irq_cs], ecx
+        mov ecx, [ebp + F_EFL + 4]      ; ring 3's ESP and SS
+        mov [irq_esp], ecx
+        mov ecx, [ebp + F_EFL + 8]
+        mov [irq_ss], ecx
+.na:
         cmp eax, 28h
         mov al, 20h
         jb .m
@@ -1174,6 +1350,22 @@ s_tf    db 'V86 TF ', 0
 s_dr    db 'DEBUG REGS ', 0
 s_fpu   db 'NO FPU ', 0
 s_bsf   db 'BSF BSR ', 0
+s_seg   db 'SEG FAULT EIP ', 0
+s_xchg  db 'XCHG ESP ', 0
+s_r3irq db 'RING3 IRQ FRAME ', 0
+s_iretgp db 'IRET FAULT ESP ', 0
+iret_esp dd 0
+irq_arm dd 0
+irq_eip dd 0
+irq_cs  dd 0
+irq_esp dd 0
+irq_ss  dd 0
+irq_mask db 0
+xchg_old dd 0
+xchg_mem dd 0
+xchg_got dd 0
+seg_sel dw 0
+seg_bad dw 0
 s_addr16 db 'V86 ADDR16 ', 0
 a16_src db 'KRNL386.EXE', 0
 a16_dst times 16 db 0

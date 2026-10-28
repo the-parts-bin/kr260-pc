@@ -825,6 +825,8 @@ wire [31:0] mem_wdata = (uc_buscode == BUSOP_WR_OPR) ? OPR_R :
 
 wire        any_fault = gp_fault_trigger || div_overflow || page_fault;
 reg         any_fault_r;  // Registered any_fault: used for deferred SIGMA/TMPeSP writes
+reg         instr_started;  // the current instruction's microcode began (i_first)
+reg  [1:0]  cpl_start;      // CS[1:0] as it began (a fault restores it)
 always_ff @(posedge clk) any_fault_r <= any_fault;
 wire [2:0]  pg_fault_code;        // Page fault error code
 wire [31:0] pg_cr2_out;           // Faulting address for CR2
@@ -1706,6 +1708,17 @@ reg conform_dpl_s1;
 reg [1:0] conform_dpl_value_s1;
 reg write_rpl_s1, write_rpl_s2;
 reg cpl_transition;
+reg cpl_pending;                // COPY_STACK_DPL done, the CPL not yet in CS
+reg [1:0] cpl_pending_val;
+// The instruction completes (as interrupts are recognized): the CPL goes in.
+// It faults (a hardware fault; a protection test's redirect to a fault
+// routine: #GP 85D, #NP 870, #SS 86A, #TS 7E5; the #GP fall-through at
+// 5D1): the CPL stays. Other redirects (tests passed 5D5, ...) carry on.
+wire prot_redirect_taken;
+wire cpl_fault_now = any_fault || (uc_exec && uc_addr == 12'h5D1) ||
+                     (prot_redirect_taken && (prot_jump_addr == 12'h85D || prot_jump_addr == 12'h870 ||
+                                              prot_jump_addr == 12'h86A || prot_jump_addr == 12'h7E5));
+wire cpl_commit_now = cpl_pending && i_rni_delay && !stall && !page_fault && !cpl_fault_now;
 
 reg        arpl_m_flag_s1, arpl_m_flag_s2;
 assign     prot_cpl = cpl_transition ? SLCTR[1:0] : cpl;
@@ -1720,6 +1733,7 @@ always_ff @(posedge clk) begin
         write_rpl_s1 <= 0;
         write_rpl_s2 <= 0;
         cpl_transition <= 0;
+        cpl_pending <= 0;
         arpl_rpl_latch <= 2'b00;
         arpl_m_flag_s1 <= 0;
         arpl_m_flag_s2 <= 0;
@@ -1762,12 +1776,21 @@ always_ff @(posedge clk) begin
             cpl_transition <= 1;  // RETF/IRETD outer-level redirect
         if (write_rpl_s2)
             cpl_transition <= 1;  // WRITE_RPL
-        if (copy_stack_dpl_s2)
-            cpl_transition <= 0;  // COPY_STACK_DPL
+        // The new CPL waits for the instruction's end (COPY_STACK_DPL marks
+        // it); the checks meanwhile use it (prot_cpl). A fault or another
+        // redirect before the end abandons it.
+        if (copy_stack_dpl_s2 && cpl_transition) begin
+            cpl_pending <= 1;
+            cpl_pending_val <= copy_dpl_s2;
+        end
+        if (cpl_commit_now || (cpl_pending && cpl_fault_now)) begin
+            cpl_pending <= 0;
+            cpl_transition <= 0;
+        end
     end
 end
 
-wire prot_redirect_taken = uc_exec && prot_result_now && prot_jump_valid;
+assign prot_redirect_taken = uc_exec && prot_result_now && prot_jump_valid;
 wire uc_jump_taken = uc_reljump_taken || prot_redirect_taken || (uc_exec && (
     (uc_aluop == ALUJMP_LJMPP && pe && !vm) ||
     (uc_aluop == ALUJMP_LJMPNP && (pe && (cpl != 2'b00))) ||
@@ -2839,9 +2862,13 @@ always_ff @(posedge clk) begin
             write_gpr(i.src_reg_sel, TMPC, op_size);
         end
 
-        // COPY_STACK_DPL: commit DPL to CS[1:0] when cpl_transition is active
-        if (copy_stack_dpl_s2 && cpl_transition)
-            CS[1:0] <= copy_dpl_s2;
+        // COPY_STACK_DPL: the new CPL, into CS[1:0] when the instruction
+        // completes (an IRETD or RETF to an outer level checks the new SS
+        // after it: one that faults there leaves the CPL as it was; Windows'
+        // VMM returns to a VM's client that way and expects the #GP, and ran
+        // on at CPL 3 in ring 0's code)
+        if (cpl_commit_now)
+            CS[1:0] <= cpl_pending_val;
 
         // WRITE_RPL: write new CPL into SLCTR[1:0] from loaded CS descriptor's DPL
         if (write_rpl_s2)
@@ -2857,7 +2884,18 @@ always_ff @(posedge clk) begin
     end
     if (i_first)
         TMPeSP <= ESP;  // there's no TMPeSP read use at entry points
-    if (any_fault_r)    // Deferred fault save: capture ESP one cycle after fault fires.
+    // Deferred fault save: ESP one cycle after a fault, but only for one
+    // before the instruction started; once it has, TMPeSP is its starting
+    // ESP, which a fault restores (as z486 keeps it): an IRETD to ring 3
+    // that faulted had popped 10 bytes, and the fault's frame went 10 bytes
+    // up (Windows' VMM found its stack two bytes off and froze)
+    if (i_first) begin
+        instr_started <= 1'b1;
+        cpl_start <= CS[1:0];
+    end
+    else if (i_pop)
+        instr_started <= 1'b0;
+    if (any_fault_r && !instr_started)
         TMPeSP <= ESP;
 end
 
