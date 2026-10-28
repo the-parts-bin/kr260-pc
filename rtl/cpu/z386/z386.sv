@@ -1031,6 +1031,26 @@ always @(posedge clk)
         dbg_hist[1] <= dbg_hist[0];
         dbg_hist[0] <= {CS, EIP, i.opcode, i.modrm, 4'(i.prefix_count), i.seg, i.displacement, 9'd0};
     end
+// +readip=HEX: the data reads (physical address, data) of each instruction
+// started at that offset, the first 64 times
+reg [31:0] DBG_READIP = 0;
+reg        dbg_rd_on = 0;
+reg  [6:0] dbg_rd_n = 0;
+initial if ($value$plusargs("readip=%h", DBG_READIP)) $display("readip %08x", DBG_READIP);
+always @(posedge clk) if (reset_n && DBG_READIP != 0) begin
+    if (i_first) begin
+        dbg_rd_on <= EIP == DBG_READIP && !dbg_rd_n[6];
+        if (EIP == DBG_READIP && !dbg_rd_n[6] && !dbg_rd_on) begin
+            dbg_rd_n <= dbg_rd_n + 1'b1;
+            $display("%0t: READIP %04x:%08x op=%02x ESP=%08x SS=%04x EFLAGS=%08x CPL=%0d",
+                     $time, CS, EIP, i.opcode, ESP, SS, EFLAGS, prot_cpl);
+        end
+    end
+    if (dbg_rd_on && dcache_read_accept)
+        $display("READIP  rd %08x be=%x", dcache_req_phys_addr, dcache_req_be);
+    if (dbg_rd_on && dcache_read_done)
+        $display("READIP  -> %08x", dcache_rdata);
+end
 always @(posedge clk) if (reset_n) begin
     if (DBG_LINE != 0 && dcache_cpu_req && dcache_req_write && dcache_cpu_ready &&
         (dcache_req_phys_addr_raw[31:4] & 28'hffeffff) == (DBG_LINE[31:4] & 28'hffeffff)) begin
@@ -1118,6 +1138,7 @@ always @(posedge clk) begin
     dbg_pa_cnt <= dbg_pa_cnt + 1'b1;
     if (dbg_pa_cnt == 0) begin
         void'($value$plusargs("dbgline=%h", DBG_LINE));
+        void'($value$plusargs("readip=%h", DBG_READIP));
         void'($value$plusargs("dumpcs=%h", dbg_dump_cs));
         void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
         void'($value$plusargs("tracecs=%h", dbg_trace_cs));

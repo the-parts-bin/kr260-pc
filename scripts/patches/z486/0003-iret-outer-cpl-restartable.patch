@@ -1,0 +1,350 @@
+An IRETD or RETF to an outer level puts the new CPL in CS[1:0] at
+COPY_STACK_DPL, before it checks the new SS. One that faults there (Windows'
+VMM returns to a VM's client that way and expects the #GP) ran its fault
+handler at the outer CPL in ring 0's code; V86TEST's IRET FAULT ESP hung.
+The CPL now goes in as the instruction completes, the protection unit's
+checks using it meanwhile; a fault (a hardware one, or a protection test's
+redirect to #GP/#NP/#SS/#TS) abandons it. As rtl/cpu/z386 (0f5209a).
+
+tests/programs/iret_outer_gp: the three cases (a bad CS, a bad SS, an SS
+with RPL 0); a bad CS faults before COPY_STACK_DPL, and the transition goes
+too (the #GP went in through the TSS's stack, as from ring 3).
+
+diff --git a/protection.sv b/protection.sv
+index a2cc8f6..4c7b856 100644
+--- a/protection.sv
++++ b/protection.sv
+@@ -30,6 +30,7 @@ module protection_unit
+     input        [1:0]  cpl,              // Current Privilege Level
+     input        [1:0]  transition_rpl,   // Selector RPL when an outer-level transition begins
+     input               pe_mode,          // Protected mode enabled (CR0.PE)
++    input               cpl_release,      // the transition's CPL committed (or abandoned)
+ 
+     // CR0 flags for FPU tests (multiplexed into state vector)
+     input               cr0_et,           // CR0.ET (1=387, 0=287)
+@@ -1390,9 +1391,12 @@ always_ff @(posedge clk) begin
+             cpl_transition_r <= 1'b1;
+             pending_cpl_r <= desc_raw_hi_r[14:13];
+         end
+-        if (copy_stack_dpl_s2)
+-            cpl_transition_r <= 1'b0;
++        // COPY_STACK_DPL no longer ends the transition: the CPL goes into
++        // CS[1:0] at the instruction's end (z486.sv), and the checks use
++        // it until then
+     end
++    if (reset_n && cpl_release)
++        cpl_transition_r <= 1'b0;
+ end
+ 
+ // Protection register and command-pipeline ownership. These registers form a
+diff --git a/tests/programs/iret_outer_gp.asm b/tests/programs/iret_outer_gp.asm
+new file mode 100644
+index 0000000..54b2dfb
+--- /dev/null
++++ b/tests/programs/iret_outer_gp.asm
+@@ -0,0 +1,211 @@
++; iret_outer_gp.asm - an IRETD to ring 3 that faults is restartable
++;
++; Windows' VMM returns to a VM's client with an IRETD whose selectors may be
++; bad and expects the #GP: its handler finds the frame where the IRETD's was
++; and runs at CPL 0. Three IRETDs fault: a CS past the GDT, an SS past the
++; GDT (more of the frame read), an SS with RPL 0. Each time the #GP frame
++; sits right under the IRETD's (ESP as it was before it), its CS has RPL 0,
++; the error code is the bad selector; the handler skips the IRETD.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code
++; (case << 8 | check, the value seen << 16).
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++SEL_CODE0   equ 0x08
++SEL_DATA0   equ 0x10
++SEL_CODE3   equ 0x18    ; 16-bit code, DPL 3
++SEL_DATA3   equ 0x20
++SEL_TSS     equ 0x28
++
++SEL_CODE3_RPL3 equ (SEL_CODE3 | 3)
++SEL_DATA3_RPL3 equ (SEL_DATA3 | 3)
++SEL_BAD        equ (0xFFF8 | 3)
++
++STACK0_TOP  equ 0x3000
++STACK3_TOP  equ 0x4000
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword SEL_CODE0:pm_entry
++
++BITS 32
++pm_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, STACK0_TOP
++
++    mov ax, SEL_TSS
++    ltr ax
++
++    ; 1: CS past the GDT
++    mov dword [case_no], 1
++    mov dword [want_err], SEL_BAD & ~3
++    mov [iret_esp], esp
++    push dword SEL_DATA3_RPL3
++    push dword STACK3_TOP
++    push dword 0x00000002
++    push dword SEL_BAD
++    push dword ring3_entry
++    iretd
++    call after
++
++    ; 2: SS past the GDT
++    mov dword [case_no], 2
++    mov dword [want_err], SEL_BAD & ~3
++    mov [iret_esp], esp
++    push dword SEL_BAD
++    push dword STACK3_TOP
++    push dword 0x00000002
++    push dword SEL_CODE3_RPL3
++    push dword ring3_entry
++    iretd
++    call after
++
++    ; 3: SS with RPL 0 for CPL 3
++    mov dword [case_no], 3
++    mov dword [want_err], SEL_DATA3
++    mov [iret_esp], esp
++    push dword SEL_DATA3
++    push dword STACK3_TOP
++    push dword 0x00000002
++    push dword SEL_CODE3_RPL3
++    push dword ring3_entry
++    iretd
++    call after
++
++    cmp dword [gp_count], 3
++    mov eax, [gp_count]
++    mov bl, 0x40
++    jne fail
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++; Back from the handler: the IRETD's frame still on the stack
++after:
++    mov eax, esp
++    add eax, 4 + 20             ; the return address, the frame
++    mov bl, 0x10
++    cmp eax, [iret_esp]
++    jne fail
++    ret 20
++
++BITS 16
++ring3_entry:
++    out 0x81, al                ; never reached
++    jmp $
++
++BITS 32
++;------------------------------------------------------------------
++; #GP: frame [esp]=err, +4 EIP, +8 CS, +12 EFLAGS (same level)
++;------------------------------------------------------------------
++isr_gp:
++    mov bl, 0x01                ; the frame right under the IRETD's
++    lea eax, [esp + 16 + 20]
++    cmp eax, [iret_esp]
++    jne fail
++    mov bl, 0x02                ; at CPL 0
++    mov eax, [esp + 8]
++    cmp eax, SEL_CODE0
++    jne fail
++    mov bl, 0x03                ; the selector
++    mov eax, [esp]
++    cmp eax, [want_err]
++    jne fail
++    mov bl, 0x04                ; at the IRETD
++    mov eax, [esp + 4]
++    cmp byte [eax], 0xCF
++    jne fail
++    mov ax, ss                  ; SS unchanged
++    mov bl, 0x05
++    cmp ax, SEL_DATA0
++    jne fail
++    inc dword [gp_count]
++    inc dword [esp + 4]         ; skip the IRETD
++    add esp, 4
++    iretd
++
++; BL the check, EAX the value seen
++fail:
++    shl eax, 16
++    mov ah, [case_no]
++    mov al, bl
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++;==================================================================
++; Data
++;==================================================================
++align 4
++gp_count:   dd 0
++case_no:    dd 0
++want_err:   dd 0
++iret_esp:   dd 0
++
++align 8
++gdt:
++    dq 0x0000000000000000
++    ; 0x08: ring0 32-bit code, base 0x10000
++    dq 0x00CF9B010000FFFF
++    ; 0x10: ring0 32-bit data, base 0x10000
++    dq 0x00CF93010000FFFF
++    ; 0x18: ring3 16-bit code, base 0x10000, limit 0xFFFF
++    dq 0x0000FB010000FFFF
++    ; 0x20: ring3 data, base 0x10000 (DPL=3)
++    dq 0x00CFF3010000FFFF
++    ; 0x28: available 386 TSS (type 9), base = tss386+0x10000, limit 0x67
++    dw 0x0067
++    dw tss386
++    db 0x01
++    db 0x89
++    db 0x00
++    db 0x00
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++
++; IDT: vector 0x0D = 386 interrupt gate, DPL0, ring0 handler
++align 8
++idt:
++    times 0x0D dq 0
++    dw isr_gp                   ; offset [15:0]
++    dw SEL_CODE0
++    db 0
++    db 10001110b                ; P=1 DPL=0 type=E (386 int gate)
++    dw 0                        ; offset [31:16]
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++; 386 TSS: ESP0 at +4, SS0 at +8
++align 4
++tss386:
++    dd 0
++    dd STACK0_TOP               ; +4  ESP0
++    dd SEL_DATA0                ; +8  SS0
++    times 23 dd 0
++tss386_end:
+diff --git a/tests/programs/iret_outer_gp.json b/tests/programs/iret_outer_gp.json
+new file mode 100644
+index 0000000..fa8b819
+--- /dev/null
++++ b/tests/programs/iret_outer_gp.json
+@@ -0,0 +1,16 @@
++{
++  "asm": "iret_outer_gp.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": []
++}
+diff --git a/z486.sv b/z486.sv
+index 3eb3753..c129d35 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -598,6 +598,18 @@ wire [31:0] pf_spec_store_linear;
+ wire        pf_spec_global_kill;
+ wire        prot_redirect_prev;
+ wire        prot_redirect_taken;
++// The CPL of an IRETD or RETF to an outer level (COPY_STACK_DPL) waits for
++// the instruction's end: one that faults on the new SS after it leaves the
++// CPL as it was (Windows' VMM returns to a VM's client that way and expects
++// the #GP). A fault (a hardware one, or a protection test's redirect to #GP
++// 85D, #NP 870, #SS 86A, #TS 7E5, the #GP fall-through at 5D1) abandons it,
++// and the transition with it, before COPY_STACK_DPL too (a bad CS: the
++// fault went in as from the outer level, through the TSS's stack).
++logic       cpl_pending;
++logic [1:0] cpl_pending_val;
++wire        cpl_fault_now;
++wire        cpl_commit_now;
++wire        cpl_release;
+ 
+ // Empty D2 may launch directly from D1. Otherwise the resident D2 skeleton
+ // supplies a registered entry address when the current instruction ends.
+@@ -2279,6 +2291,7 @@ protection_unit protection_unit_inst (
+ 
+     .cpl(cpl),
+     .transition_rpl(SLCTR[1:0]),
++    .cpl_release(cpl_release),
+     .pe_mode(pe),
+     .cr0_et(CR0[4]),
+     .cr0_ts(CR0[3]),
+@@ -2851,9 +2864,6 @@ always_ff @(posedge clk) begin
+             default: ; // No write
+         endcase
+ 
+-        // COPY_STACK_DPL: commit the transition DPL to CS[1:0].
+-        if (prot_transition.copy_stack_dpl && prot_transition.active)
+-            CS[1:0] <= prot_transition.copy_dpl;
+ 
+         // WRITE_RPL: write new CPL into SLCTR[1:0] from loaded CS descriptor's DPL
+         if (prot_transition.write_rpl)
+@@ -2861,6 +2871,10 @@ always_ff @(posedge clk) begin
+ 
+         end
+ 
++        // COPY_STACK_DPL's CPL, into CS[1:0] as the instruction completes
++        if (cpl_commit_now)
++            CS[1:0] <= cpl_pending_val;
++
+         // Breakpoint status at a #DB boundary (no uop runs then).
+         if (dbg_dr6_set != 4'h0)
+             DR6[3:0] <= DR6[3:0] | dbg_dr6_set;
+@@ -3169,6 +3183,19 @@ x87_unit #(.ENABLE_X87(ENABLE_X87)) x87 (
+ // Miscellaneous control modules
+ //=============================================================================
+ 
++assign cpl_fault_now = any_fault || (uc_exec && uc_addr == 12'h5D1) ||
++                       (prot_redirect_taken && (prot_jump_addr == 12'h85D || prot_jump_addr == 12'h870 ||
++                                                prot_jump_addr == 12'h86A || prot_jump_addr == 12'h7E5));
++assign cpl_commit_now = cpl_pending && i_rni_delay && !stall && !page_fault && !cpl_fault_now;
++assign cpl_release = cpl_commit_now || ((cpl_pending || prot_transition.active) && cpl_fault_now);
++always_ff @(posedge clk)
++    if (!reset_n || cpl_release)
++        cpl_pending <= 1'b0;
++    else if (prot_transition.copy_stack_dpl && prot_transition.active) begin
++        cpl_pending <= 1'b1;
++        cpl_pending_val <= prot_transition.copy_dpl;
++    end
++
+ wire nmi_accept_boundary = i_rni_delay && !stall && !page_fault &&
+                            nmi_request_active && !single_step;
+ 
