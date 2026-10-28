@@ -100,7 +100,11 @@ module at_machine #(
     // ISA Plug and Play (rtl/io/isapnp.sv) for the SB16 and the NE2000: their
     // descriptions from the host (load port 4000h), their activate bits
     // gating their decode
-    parameter bit PNP = SB16
+    parameter bit PNP = SB16,
+    // A second-level cache (rtl/mem/l2_cache.sv: two ways, write-back) in
+    // front of the memory in DDR, as on 386 and 486 boards: L2_SETS x 2 x 16
+    // bytes (0: none)
+    parameter int L2_SETS = CPU >= 386 ? 4096 : 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -461,19 +465,42 @@ module at_machine #(
     wire [23:0] ddr_off = maddr - DDR_START;
     // The port is the CPU's, or the DMA's while it has the bus (the CPU's
     // bus cycles are then idle): a byte a cycle (below)
+    // The machine's side of the DDR port: through the second-level cache
+    logic        c_ddr_req, c_ddr_we, c_ddr_done;
+    logic [25:4] c_ddr_line;
+    logic [15:0] c_ddr_wbe;
+    logic [127:0] c_ddr_wdata, c_ddr_rdata;
+    if (L2_SETS != 0) begin : g_l2
+        l2_cache #(.AW(26), .SETS(L2_SETS)) l2 (
+            .clk(clk), .rst(rst), .flush(1'b0),
+            .req(c_ddr_req), .we(c_ddr_we), .line(c_ddr_line), .wbe(c_ddr_wbe),
+            .wdata(c_ddr_wdata), .done(c_ddr_done), .rdata(c_ddr_rdata),
+            .m_req(ddr_req), .m_we(ddr_we), .m_line(ddr_line), .m_wbe(ddr_wbe),
+            .m_wdata(ddr_wdata), .m_done(ddr_done), .m_rdata(ddr_rdata),
+            .busy()
+        );
+    end else begin : g_no_l2
+        assign ddr_req = c_ddr_req;
+        assign ddr_we = c_ddr_we;
+        assign ddr_line = c_ddr_line;
+        assign ddr_wbe = c_ddr_wbe;
+        assign ddr_wdata = c_ddr_wdata;
+        assign c_ddr_done = ddr_done;
+        assign c_ddr_rdata = ddr_rdata;
+    end
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
     logic        wide;                  // the bus cycle is a local-bus doubleword
     logic [23:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
     logic [15:0] dma_ddr_wword;
     logic        dma_ddr_word;
-    assign ddr_req = bus_ddr_req || dma_ddr_req;
-    assign ddr_we = dma_hlda ? dma_ddr_we : bus_write;
-    assign ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
-    assign ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
+    assign c_ddr_req = bus_ddr_req || dma_ddr_req;
+    assign c_ddr_we = dma_hlda ? dma_ddr_we : bus_write;
+    assign c_ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
+    assign c_ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
                      wide ? 16'(bus_be) << {ddr_off[3:2], 2'b00} :
                      16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
-    assign ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
+    assign c_ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
                        wide ? {4{data_out32}} : {8{data_out}};
 
     // =====================================================================
@@ -626,10 +653,10 @@ module at_machine #(
                     end
                 end
             B_DDR:                      // until the line is read or written
-                if (ddr_done) begin
+                if (c_ddr_done) begin
                     bus_ddr_req <= 0;
-                    rd_word <= ddr_rdata[16 * ddr_off[3:1] +: 16];
-                    din32 <= ddr_rdata[32 * ddr_off[3:2] +: 32];
+                    rd_word <= c_ddr_rdata[16 * ddr_off[3:1] +: 16];
+                    din32 <= c_ddr_rdata[32 * ddr_off[3:2] +: 32];
                     bs <= wide ? B_WT : B_TIME;
                 end
             // The doubleword's words: written in its first two clocks, read
@@ -1002,12 +1029,12 @@ module at_machine #(
             dma_ddr_wbyte <= dma_dev_byte;
             dma_ddr_wword <= dma_dev_word;
             dma_ddr_word <= dma_own2;
-        end else if (dma_ddr_busy && ddr_done) begin
+        end else if (dma_ddr_busy && c_ddr_done) begin
             dma_ddr_req <= 0;
             dma_ddr_busy <= 0;
             dma_ddr_done <= 1;
-            dma_ddr_rbyte <= ddr_rdata[8 * dma_ddr_off[3:0] +: 8];
-            dma_ddr_rword <= ddr_rdata[8 * dma_ddr_off[3:0] +: 16];
+            dma_ddr_rbyte <= c_ddr_rdata[8 * dma_ddr_off[3:0] +: 8];
+            dma_ddr_rword <= c_ddr_rdata[8 * dma_ddr_off[3:0] +: 16];
         end
     end
 

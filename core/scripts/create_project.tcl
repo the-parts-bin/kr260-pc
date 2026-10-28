@@ -37,6 +37,7 @@ add_files -norecurse [concat [list \
     $top/rtl/common/async_fifo.sv \
     $top/rtl/common/byte_ram.sv \
     $top/rtl/mem/ddr_port.sv \
+    $top/rtl/mem/l2_cache.sv \
     $top/rtl/io/host_chan.sv \
     $top/rtl/io/blk_mailbox.sv \
     $top/rtl/video/monitor/raster_cdc.sv \

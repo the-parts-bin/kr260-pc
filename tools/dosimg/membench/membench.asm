@@ -4,6 +4,8 @@
 ;   MOVS n      32 KB copied with REP MOVSD (4x the 486's cache: memory)
 ;   READ n      32 KB summed with LODSD (reads only)
 ;   ALU n       a register loop of 1000 iterations (the CPU alone)
+;   XMOVE n     32 KB copied from 2 MB to 2.5 MB by the BIOS (INT 15h
+;               AH=87h: extended memory, DDR on the 386 and 486)
         org 100h
         cpu 386
 
@@ -27,6 +29,9 @@ TICKS   equ 4
         call bench
         mov si, t_alu
         mov dx, s_alu
+        call bench
+        mov si, t_xmove
+        mov dx, s_xmove
         call bench
 
         mov dx, s_end
@@ -105,6 +110,18 @@ t_alu:  mov cx, 1000
         jnz .a
         ret
 
+; INT 15h AH=87h: the BIOS's block move between the descriptors below
+t_xmove:
+        push es
+        push ds
+        pop es
+        mov si, xgdt
+        mov cx, 16384                   ; words
+        mov ah, 87h
+        int 15h
+        pop es
+        ret
+
 hex32:  push eax
         shr eax, 16
         call hex
@@ -168,4 +185,13 @@ s_title db 'MEMBENCH', 0
 s_movs  db 'MOVS ', 0
 s_read  db 'READ ', 0
 s_alu   db 'ALU ', 0
+s_xmove db 'XMOVE ', 0
+; The block move's descriptors: dummy, GDT (the BIOS's), source at 2 MB,
+; destination at 2.5 MB, the BIOS's code and stack
+xgdt    dq 0, 0
+        dw 0FFFFh, 0000h
+        db 20h, 93h, 0, 0
+        dw 0FFFFh, 0000h
+        db 28h, 93h, 0, 0
+        dq 0, 0
 s_end   db 'END', 0
