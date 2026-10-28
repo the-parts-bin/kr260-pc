@@ -522,7 +522,7 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   then the mailbox interrupt (below) with the same board build; the 386's
   and 486's memory on a 32-bit local bus (done in simulation, docs/M6.md
   status 12); then ISA
-  Plug and Play for Windows 95 (the SB16 as Creative's PnP card, the NE2000
+  Plug and Play for Windows 95 (done in simulation, docs/M6.md) (the SB16 as Creative's PnP card, the NE2000
   as a PnP clone with an ID Windows 95's own INFs list; one fixed
   configuration each, active from power-on so DOS drivers work, the
   activate bit gating the decode; the key, isolation and registers in an

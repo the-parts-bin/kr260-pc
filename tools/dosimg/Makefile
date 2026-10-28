@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench windisk win95disk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -176,6 +176,19 @@ $(OUT)/membench.img: membench/membench.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/
 	printf 'E9ECHO BOOTED\r\nMEMBENCH\r\n' > $(OUT)/membench/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/membench/,CONFIG.SYS AUTOEXEC.BAT MEMBENCH.COM E9ECHO.COM)
+
+# The Plug and Play test (pnptest/pnptest.asm), from AUTOEXEC on a 360K
+# floppy: the 486's cards (pc-run --pnp, or the testbench's --pnp)
+pnptest: $(OUT)/pnptest.img
+
+$(OUT)/pnptest.img: pnptest/pnptest.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/pnptest && mkdir -p $(OUT)/pnptest
+	nasm -f bin -o $(OUT)/pnptest/PNPTEST.COM $<
+	nasm -f bin -o $(OUT)/pnptest/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/pnptest/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nPNPTEST\r\n' > $(OUT)/pnptest/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/pnptest/,CONFIG.SYS AUTOEXEC.BAT PNPTEST.COM E9ECHO.COM)
 
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \

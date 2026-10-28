@@ -96,7 +96,11 @@ module at_machine #(
     parameter bit LOCAL_BUS = CPU >= 386,
     parameter real LB_MHZ = 33.0,
     parameter int LB_FIRST = 3,
-    parameter int LB_NEXT = 2
+    parameter int LB_NEXT = 2,
+    // ISA Plug and Play (rtl/io/isapnp.sv) for the SB16 and the NE2000: their
+    // descriptions from the host (load port 4000h), their activate bits
+    // gating their decode
+    parameter bit PNP = SB16
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -342,6 +346,9 @@ module at_machine #(
         wire  [7:0] z_burst;
         wire [31:0] z_dout, z_din;
         wire        z_valid, z_ready, z_write, z_io, z_inta, z_resp;
+        wire [15:0] z_cs;
+        wire [31:0] z_eip;
+        wire        z_pe, z_vm;
         z386 #(.PROTECT_UMA_ROM(1)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .din(z_din), .dout(z_dout),
@@ -349,8 +356,19 @@ module at_machine #(
             .intr(intr), .nmi(1'b0), .inta(z_inta),
             .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
             .a20m(!a20), .single_step(1'b0), .shutdown(cpu_shutdown),
-            .dbg_CS(), .dbg_EIP(), .dbg_CS_base(), .dbg_pe(), .dbg_vm()
+            .dbg_CS(z_cs), .dbg_EIP(z_eip), .dbg_CS_base(), .dbg_pe(z_pe), .dbg_vm(z_vm)
         );
+        // synthesis translate_off
+        // Where the CPU is, every 2^20 clocks (about 18 ms), as on the 486
+        logic [19:0] z_sample;
+        always_ff @(posedge clk) begin
+            z_sample <= z_sample + 1'b1;
+            if (z_sample == 0)
+                $display("CPU CS:EIP=%04x:%08x pe=%0d vm=%0d bus: valid=%0d ready=%0d addr=%08x be=%x io=%0d wr=%0d inta=%0d burst=%0d",
+                         z_cs, z_eip, z_pe, z_vm, z_valid, z_ready, {z_addr, 2'b00}, z_be, z_io,
+                         z_write, z_inta, z_burst);
+        end
+        // synthesis translate_on
         z386_atbus #(.WIDE(LOCAL_BUS)) bridge (
             .clk(clk), .rst(cpu_rst),
             .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
@@ -753,13 +771,19 @@ module at_machine #(
     wire sel_fdc  = port[15:3] == 13'h007e && !sel_hd3;     // 3F0-3F7
     wire sel_cd1  = port[15:3] == 13'h002e;     // 170-177: the secondary IDE channel
     wire sel_cd3  = port == 16'h0376;           // 376
-    wire sel_ne   = NE2000 && port[15:5] == 11'h01a;       // 340-35F: the NE2000
+    // ISA Plug and Play: a card a software has deactivated decodes nothing
+    logic [1:0] pnp_active;
+    wire  [1:0] pnp_on = PNP ? pnp_active : 2'b11;
+    wire sel_ne   = NE2000 && pnp_on[1] && port[15:5] == 11'h01a;       // 340-35F: the NE2000
     wire sel_com1 = port[15:3] == 13'h007f;     // 3F8-3FF
-    wire sel_sb   = port[15:4] == 12'h022;      // 220-22F: the Sound Blaster
+    wire sel_sb   = pnp_on[0] && port[15:4] == 12'h022;      // 220-22F: the Sound Blaster
     wire sb_fm    = port[3:2] == 2'b00 || port[3:1] == 3'b100;    // its FM: 2x0-3, 2x8-9
     wire sel_sbd  = sel_sb && !sb_fm;           // its DSP and mixer
-    wire sel_opl  = (OPL3 ? port[15:2] == 14'h00e2 : port[15:1] == 15'h01c4) ||  // 388-38B / 388-389
+    wire sel_opl  = pnp_on[0] && (OPL3 ? port[15:2] == 14'h00e2 : port[15:1] == 15'h01c4) ||  // 388-38B / 388-389
                     sel_sb && sb_fm;                                            // the SB's
+    // Plug and Play: 279h and A79h (writes), its READ_DATA port
+    logic       sel_pnp;
+    logic [7:0] pnp_q;
     wire opl_wr   = sel_opl && !(!OPL3 && sel_sb && port[1]);  // (OPL2: not the Pro's right chip)
     // The OPL3's address: its bank in A1 (2x8-9 is bank 0)
     wire [1:0] opl_a = {port[1] && !(sel_sb && port[3]), port[0]};
@@ -834,6 +858,21 @@ module at_machine #(
             nmi_mask <= 1;
             post_code <= 0;
         end
+    end
+
+    if (PNP) begin : g_pnp
+        isapnp #(.N(2)) pnp (
+            .clk(clk), .rst(rst),
+            .port(port), .wr(io_wr && !io_wr_d), .wdata(wr_byte), .rd(io_rd),
+            .sel(sel_pnp), .rdata(pnp_q),
+            .ld_we(ld_we && ld_font && ld_addr[23:12] == 12'h004), .ld_addr(ld_addr[11:0]),
+            .ld_data(ld_data),
+            .active(pnp_active)
+        );
+    end else begin : g_no_pnp
+        assign sel_pnp = 0;
+        assign pnp_q = 8'hff;
+        assign pnp_active = 2'b11;
     end
 
     // The coprocessor's error: FERR# raises IRQ13; a write to port F0h (the
@@ -1220,6 +1259,7 @@ module at_machine #(
         else if (sel_hd1 || sel_hd3) io_q = ide_rdata[7:0];
         else if (sel_cd1 || sel_cd3) io_q = cd_rdata[7:0];
         else if (sel_ne)   io_q = ne_rdata[7:0];
+        else if (sel_pnp)  io_q = pnp_q;
         else if (sel_fdc)  io_q = fdc_rq;
         else if (sel_com1) io_q = com1_q;
         else if (sel_opl)  io_q = opl_q;

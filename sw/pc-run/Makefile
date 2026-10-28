@@ -10,10 +10,10 @@ CXXFLAGS += -std=c++17 -Wall -Wextra
 
 all: pc-run
 
-pc-run: main.cpp shell.cpp disk.cpp ide.cpp net.cpp input.cpp control.cpp picture.cpp cmos.cpp \
-		shell.h disk.h ide.h net.h input.h control.h picture.h cmos.h
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.cpp shell.cpp disk.cpp ide.cpp net.cpp input.cpp \
-		control.cpp picture.cpp cmos.cpp
+pc-run: main.cpp shell.cpp disk.cpp ide.cpp net.cpp isapnp.cpp input.cpp control.cpp picture.cpp \
+		cmos.cpp shell.h disk.h ide.h net.h isapnp.h input.h control.h picture.h cmos.h
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.cpp shell.cpp disk.cpp ide.cpp net.cpp isapnp.cpp \
+		input.cpp control.cpp picture.cpp cmos.cpp
 
 install: pc-run
 	install -D -m 0755 pc-run $(DESTDIR)/usr/bin/pc-run

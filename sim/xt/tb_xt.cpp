@@ -24,7 +24,8 @@
 // --hd the primary master, --cd a CD-ROM at the secondary master, --ide any
 // position (not in snapshots: the drives start afresh after --restore).
 // --net loopback gives the AT's NE2000 a wire that sends its frames back
-// (sw/pc-run/net.cpp).
+// (sw/pc-run/net.cpp); --pnp describes the 486's cards to its Plug and Play
+// logic as pc-run does (sw/pc-run/isapnp.cpp).
 //
 // Loads the ROMs and the font through the machine's load port, runs N
 // milliseconds of machine time, logs POST codes (port 80h) and the lines
@@ -64,6 +65,7 @@ using Vtb_xt = Vtb_at;
 #include "verilated.h"
 #ifdef TB_AT
 #include "ide.h"
+#include "isapnp.h"
 #include "net.h"
 #endif
 #ifdef VM_SAVABLE_SNAPSHOTS
@@ -176,6 +178,7 @@ int main(int argc, char **argv)
 	double trace_at = 0;        // --trace N@MS: from MS on
 	bool warm = false;
 	bool net_loop = false;
+	bool pnp = false;
 	std::string hd, cd, wav, fd[2];
 	std::vector<std::string> ide_args;
 	int sw1 = 0x2c;    // no 8087, 640K, CGA 80x25, no floppy drives
@@ -227,6 +230,8 @@ int main(int argc, char **argv)
 			cd = argv[++i];
 		} else if (a == "--ide" && more) {
 			ide_args.push_back(argv[++i]);
+		} else if (a == "--pnp") {
+			pnp = true;
 		} else if (a == "--net" && more) {
 			net_loop = std::string(argv[++i]) == "loopback";
 		} else if (a == "--hd" && more) {
@@ -410,6 +415,20 @@ int main(int argc, char **argv)
 			m.tick();
 		}
 	}
+#ifdef TB_AT
+	// The 486's Plug and Play cards, as pc-run --pnp describes them
+	if (pnp)
+		for (size_t c = 0; c < pc::pnp_cards_at().size(); c++) {
+			std::vector<uint8_t> d = pc::pnp_cards_at()[c].describe();
+			for (size_t i = 0; i < d.size(); i++) {
+				t.ld_we = 1;
+				t.ld_font = 1;
+				t.ld_addr = uint32_t(pc::PNP_LOAD + c * pc::PNP_CARD_BYTES + i);
+				t.ld_data = d[i];
+				m.tick();
+			}
+		}
+#endif
 	if (warm) {
 		const uint8_t flag[] = { 0x34, 0x12 };
 		for (int i = 0; i < 2; i++) {

@@ -8,6 +8,7 @@
 #   make serial      the COM port (rtl/serial/uart8250.sv) and the serial mouse
 #   make sb          the Sound Blaster Pro and 16 (rtl/audio/sb_pro.sv)
 #   make net         the NE2000 (rtl/io/ne2000.sv) on pc-run's looped-back wire
+#   make pnp         ISA Plug and Play (rtl/io/isapnp.sv) with pc-run's cards
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
@@ -119,7 +120,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: serial sb net at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: serial sb net pnp at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -192,6 +193,15 @@ obj/net/Vne2000: $(ROOT)/rtl/io/ne2000.sv net/tb_ne2000.cpp $(ROOT)/sw/pc-run/ne
 
 net: obj/net/Vne2000
 	obj/net/Vne2000
+
+# ISA Plug and Play (rtl/io/isapnp.sv) with the cards pc-run describes
+obj/pnp/Visapnp: $(ROOT)/rtl/io/isapnp.sv pnp/tb_isapnp.cpp $(ROOT)/sw/pc-run/isapnp.cpp $(ROOT)/sw/pc-run/isapnp.h
+	mkdir -p obj/pnp
+	$(VERILATOR) $(VFLAGS) --top-module isapnp -Mdir obj/pnp -CFLAGS "-std=c++17 -I$(abspath $(ROOT)/sw/pc-run)" \
+		$(ROOT)/rtl/io/isapnp.sv pnp/tb_isapnp.cpp $(abspath $(ROOT)/sw/pc-run/isapnp.cpp) -o Visapnp
+
+pnp: obj/pnp/Visapnp
+	obj/pnp/Visapnp
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
@@ -496,7 +506,7 @@ $(OPL3_DIR)/opl3_pkg.sv:
 	$(ROOT)/scripts/fetch.sh ao486
 
 # The AT harness's IDE drives: pc-run's (sw/pc-run/ide.h)
-TB_AT_CPP := $(abspath $(ROOT)/sw/pc-run/ide.cpp $(ROOT)/sw/pc-run/disk.cpp $(ROOT)/sw/pc-run/net.cpp)
+TB_AT_CPP := $(abspath $(ROOT)/sw/pc-run/ide.cpp $(ROOT)/sw/pc-run/disk.cpp $(ROOT)/sw/pc-run/net.cpp $(ROOT)/sw/pc-run/isapnp.cpp)
 
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
 	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_pro.sv $(ROOT)/rtl/common/word_ram.sv \
@@ -504,7 +514,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
-	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
 	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(OPL3_RTL) $(ROOT)/machines/at/at_machine.sv

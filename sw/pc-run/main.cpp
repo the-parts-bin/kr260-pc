@@ -9,7 +9,7 @@
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
 //          [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]
-//          [--net TAP[@BRIDGE]|loopback] [--rtc local|utc]
+//          [--net TAP[@BRIDGE]|loopback] [--rtc local|utc] [--pnp]
 //   pc-run [--control SOCKET] --send COMMAND
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks (the
@@ -35,7 +35,9 @@
 // brought up; TAP@BRIDGE also adds it to a bridge Linux has), or loopback
 // (what it sends comes back). --rtc sets whether an AT's clock, set from
 // Linux's at each start, keeps local time (the default, as DOS and Windows
-// do) or UTC.
+// do) or UTC. --pnp describes the 486's Sound Blaster 16 and NE2000 to its
+// ISA Plug and Play logic (isapnp.h; machines with PNP only: elsewhere that
+// part of the load port is not its).
 //
 // --send sends one control command to a running pc-run and prints its
 // answer (exit status 1 on "error" or no connection), for scripts.
@@ -81,6 +83,7 @@
 #include "control.h"
 #include "disk.h"
 #include "ide.h"
+#include "isapnp.h"
 #include "net.h"
 #include "input.h"
 #include "cmos.h"
@@ -153,7 +156,7 @@ void usage()
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
 		"              [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]\n"
-		"              [--net TAP[@BRIDGE]|loopback] [--rtc local|utc]\n"
+		"              [--net TAP[@BRIDGE]|loopback] [--rtc local|utc] [--pnp]\n"
 		"       pc-run [--control SOCKET] --send COMMAND\n");
 }
 
@@ -260,6 +263,7 @@ int main(int argc, char **argv)
 	int floppies = -1;
 	int ext_kb = -1;        // AT: extended memory (-1: the bitstream's)
 	bool rtc_utc = false;   // AT: the clock in UTC (else local time)
+	bool pnp = false;       // the 486's Plug and Play cards
 	bool composite = false;
 	int saturation = 100, hue = 0;
 	Scancodes kbd = Scancodes::XT83;
@@ -334,6 +338,8 @@ int main(int argc, char **argv)
 			control_path = argv[++i];
 		} else if (a == "--cmos" && has_arg) {
 			cmos_path = argv[++i];
+		} else if (a == "--pnp") {
+			pnp = true;
 		} else if (a == "--rtc" && has_arg) {
 			std::string v = argv[++i];
 			if (v != "local" && v != "utc") {
@@ -465,6 +471,13 @@ int main(int argc, char **argv)
 			if (!read_file(path, d))
 				return 1;
 			load(shell, base, true, d);
+		}
+		// The 486's Plug and Play cards (isapnp.h)
+		if (pnp) {
+			std::vector<PnpCard> cards = pnp_cards_at();
+			for (size_t c = 0; c < cards.size(); c++)
+				load(shell, PNP_LOAD + uint32_t(c) * PNP_CARD_BYTES, true, cards[c].describe());
+			printf("pnp: %zu cards\n", cards.size());
 		}
 		DiskImage *hd0 = disks.image(2);
 		// XT switches: diskette drives present, number of drives - 1
