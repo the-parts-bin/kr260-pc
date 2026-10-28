@@ -519,7 +519,9 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
 - **M6**: z486 runs WfW 3.11 and Windows 95 OSR2 on the board. ET4000 (1 MB,
   the 256-colour modes) and SB16 (16-bit DMA on the second 8237) pass in
   simulation and are built for the board. Next: x87, ATAPI CD-ROM, NE2000;
-  then the mailbox interrupt (below) with the same board build; then ISA
+  then the mailbox interrupt (below) with the same board build; the 386's
+  and 486's memory on a 32-bit local bus (done in simulation, docs/M6.md
+  status 12); then ISA
   Plug and Play for Windows 95 (the SB16 as Creative's PnP card, the NE2000
   as a PnP clone with an ID Windows 95's own INFs list; one fixed
   configuration each, active from power-on so DOS drivers work, the

@@ -11,7 +11,8 @@ module tb_at #(
     parameter int EXT_KB = 1024,
     parameter int DDR_KB = 14208,       // to FE0000 (BIOSes leave the top 128K to the ROM), in a model of the DDR (axi_mem)
     parameter int EXT_LIMIT_KB = 0,     // extended memory the machine has (0: EXT_KB + DDR_KB)
-    parameter bit ET4000 = 0            // the VGA with the ET4000's extensions
+    parameter bit ET4000 = 0,           // the VGA with the ET4000's extensions
+    parameter bit LOCAL_BUS = CPU >= 386    // the 386's and 486's memory on the local bus
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -99,7 +100,7 @@ module tb_at #(
         rst_q <= rst;
 
     at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
-                 .DDR_KB(DDR_KB), .ET4000(ET4000)) m (
+                 .DDR_KB(DDR_KB), .ET4000(ET4000), .LOCAL_BUS(LOCAL_BUS)) m (
         .clk(clk), .rst(rst_q),
         .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .peek_addr(16'd0), .peek_data(),

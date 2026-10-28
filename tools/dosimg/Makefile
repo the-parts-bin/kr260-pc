@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest windisk win95disk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench windisk win95disk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -163,6 +163,19 @@ $(OUT)/nettest.img: nettest/nettest.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat
 	printf 'E9ECHO BOOTED\r\nNETTEST\r\n' > $(OUT)/nettest/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/nettest/,CONFIG.SYS AUTOEXEC.BAT NETTEST.COM E9ECHO.COM)
+
+# The memory benchmark (membench/membench.asm), from AUTOEXEC on a 360K
+# floppy: counts in 4 ticks, to compare memory paths and machines
+membench: $(OUT)/membench.img
+
+$(OUT)/membench.img: membench/membench.asm e9echo/e9echo.asm mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS
+	rm -rf $(OUT)/membench && mkdir -p $(OUT)/membench
+	nasm -f bin -o $(OUT)/membench/MEMBENCH.COM $<
+	nasm -f bin -o $(OUT)/membench/E9ECHO.COM e9echo/e9echo.asm
+	printf 'SHELL=COMMAND.COM /P\r\n' > $(OUT)/membench/CONFIG.SYS
+	printf 'E9ECHO BOOTED\r\nMEMBENCH\r\n' > $(OUT)/membench/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --floppy 360 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
+		$(OUT)/fd/COMMAND.COM $(addprefix $(OUT)/membench/,CONFIG.SYS AUTOEXEC.BAT MEMBENCH.COM E9ECHO.COM)
 
 $(OUT)/xtdev.img: mkdosimg.py stage-xtdev.sh $(OUT)/mbr.bin $(OUT)/fat16.bin $(OUT)/fd/KERNEL.SYS \
 		$(addprefix $(CACHE)/sources/,$(XTDEV_SOURCES)) $(VGATEST) e9echo/e9echo.asm \

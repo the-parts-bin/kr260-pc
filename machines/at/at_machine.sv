@@ -88,7 +88,15 @@ module at_machine #(
     // them (the AT's coprocessor logic)
     parameter bit X87 = CPU >= 486,
     // An NE2000 (rtl/io/ne2000.sv; 340h, IRQ3), its wire Linux's
-    parameter bit NE2000 = 1
+    parameter bit NE2000 = 1,
+    // The 386's and 486's memory on their own 32-bit local bus, as on a
+    // 386DX or 486 board (not the AT's 16-bit bus): LB_MHZ the bus clock, a
+    // doubleword taking LB_FIRST of its clocks, a burst's later ones
+    // LB_NEXT (a board with a second-level cache: 3-2-2-2)
+    parameter bit LOCAL_BUS = CPU >= 386,
+    parameter real LB_MHZ = 33.0,
+    parameter int LB_FIRST = 3,
+    parameter int LB_NEXT = 2
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -250,6 +258,10 @@ module at_machine #(
     logic [23:0] address;
     logic [15:0] data_out, din;
     logic        data_oe, bus_valid, bus_write, bus_bhe_n, bus_lock, ready;
+    // A whole memory doubleword on the local bus (the bridge's WIDE)
+    logic        bus_wide, bus_next, wide_ack;
+    logic  [3:0] bus_be;
+    logic [31:0] data_out32, din32;
     logic  [3:0] bus_status;
     logic        intr;
     logic  [3:0] queue_count;
@@ -308,14 +320,16 @@ module at_machine #(
                          z_cs, z_eip, z_pe, z_vm, z_valid, z_ready, {z_addr, 2'b00}, z_be, z_io, z_write, z_inta, z_burst);
         end
         // synthesis translate_on
-        z386_atbus bridge (
+        z386_atbus #(.WIDE(LOCAL_BUS)) bridge (
             .clk(clk), .rst(cpu_rst),
             .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
             .z_valid(z_valid), .z_write(z_write), .z_io(z_io), .z_inta(z_inta),
             .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
             .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
             .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
-            .hold_request(dma_hrq), .hlda(dma_hlda)
+            .hold_request(dma_hrq), .hlda(dma_hlda),
+            .bus_wide(bus_wide), .bus_be(bus_be), .data_out32(data_out32), .bus_next(bus_next),
+            .wide_ack(wide_ack), .din32(din32)
         );
         assign halted = 0;
         assign queue_count = 4'd1;
@@ -337,14 +351,16 @@ module at_machine #(
             .a20m(!a20), .single_step(1'b0), .shutdown(cpu_shutdown),
             .dbg_CS(), .dbg_EIP(), .dbg_CS_base(), .dbg_pe(), .dbg_vm()
         );
-        z386_atbus bridge (
+        z386_atbus #(.WIDE(LOCAL_BUS)) bridge (
             .clk(clk), .rst(cpu_rst),
             .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
             .z_valid(z_valid), .z_write(z_write), .z_io(z_io), .z_inta(z_inta),
             .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
             .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
             .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
-            .hold_request(dma_hrq), .hlda(dma_hlda)
+            .hold_request(dma_hrq), .hlda(dma_hlda),
+            .bus_wide(bus_wide), .bus_be(bus_be), .data_out32(data_out32), .bus_next(bus_next),
+            .wide_ack(wide_ack), .din32(din32)
         );
         assign halted = 0;
         assign queue_count = 4'd1;      // no stalls to charge
@@ -352,6 +368,10 @@ module at_machine #(
         assign bus_lock = 0;
     end else begin : g_286
         assign fpu_ferr = 1'b0;
+        assign bus_wide = 0;
+        assign bus_be = 0;
+        assign data_out32 = 0;
+        assign bus_next = 0;
         spk286_profiled cpu (
             .clk(clk), .reset(cpu_rst), .ready(ready), .data_in(din),
             .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
@@ -424,6 +444,7 @@ module at_machine #(
     // The port is the CPU's, or the DMA's while it has the bus (the CPU's
     // bus cycles are then idle): a byte a cycle (below)
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
+    logic        wide;                  // the bus cycle is a local-bus doubleword
     logic [23:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
     logic [15:0] dma_ddr_wword;
@@ -432,9 +453,10 @@ module at_machine #(
     assign ddr_we = dma_hlda ? dma_ddr_we : bus_write;
     assign ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
     assign ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
+                     wide ? 16'(bus_be) << {ddr_off[3:2], 2'b00} :
                      16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
     assign ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
-                       {8{data_out}};
+                       wide ? {4{data_out32}} : {8{data_out}};
 
     // =====================================================================
     // Memory: 16-bit words in UltraRAM (word_ram)
@@ -447,7 +469,10 @@ module at_machine #(
     logic  [7:0] dma_wbyte, dma_rbyte;
     logic [15:0] dma_wword, dma_rword;  // the second 8237's (16-bit) transfers
     logic        dma_wword_en;          // the write is a word
-    wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : maddr;
+    // (a local-bus doubleword: its low word, then its high one)
+    logic        w_ram, w_hi;
+    wire  [23:0] cpu_ra = w_ram ? {maddr[23:2], w_hi, 1'b0} : maddr;
+    wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : cpu_ra;
     wire  [23:0] ram_o = ram_offset(ram_a);
     wire  [$clog2(WORDS)-1:0] ram_w = ram_o[$clog2(WORDS):1];
 
@@ -455,7 +480,9 @@ module at_machine #(
     // The bus: 16-bit memory cycles, or byte sub-cycles to the 8-bit
     // devices (and the 8259s for INTA)
 
-    typedef enum logic [2:0] { B_IDLE, B_MEM, B_DDR, B_SUB, B_TIME, B_DONE } bstate_t;
+    // B_W: a local-bus doubleword in UltraRAM (its two words), B_WT: the
+    // rest of its local bus clocks
+    typedef enum logic [2:0] { B_IDLE, B_MEM, B_DDR, B_SUB, B_TIME, B_DONE, B_W, B_WT } bstate_t;
     bstate_t     bs;
     logic  [4:0] cnt;
     logic  [4:0] bus_ticks, stall_ticks; // the cycle's clocks left; of them, CPU stalls
@@ -464,6 +491,15 @@ module at_machine #(
     logic        two;                   // a word: two sub-cycles
     logic [15:0] rd_word;
     logic        wr_now;                // a memory write happens now
+    logic  [1:0] w_cnt;                 // B_W's clock
+    logic  [3:0] lb_left;               // its local bus clocks left
+
+    // The local bus clock (LB_MHZ)
+    localparam logic [31:0] LB_INC = 32'(longint'(LB_MHZ * 1e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] lb_phase;
+    logic        lb_tick;
+    always_ff @(posedge clk)
+        {lb_tick, lb_phase} <= {1'b0, lb_phase} + {1'b0, LB_INC};
 
     // The current sub-cycle: port, byte lane, strobes
     wire        sub_hi  = two ? second : address[0];
@@ -513,8 +549,11 @@ module at_machine #(
 
     always_ff @(posedge clk) begin
         ready <= 0;
+        wide_ack <= 0;
         dbg_cyc <= 0;
         wr_now <= 0;
+        if (lb_tick && lb_left != 0)
+            lb_left <= lb_left - 1'b1;
         if (cpu_rst) begin
             bs <= B_IDLE;
             io_rd <= 0;
@@ -534,7 +573,20 @@ module at_machine #(
                     w16_cd <= io16_cd;
                     w16_ne <= io16_ne;
                     mem8 <= sel_vga;
-                    if (sel_vga) begin
+                    wide <= 0;
+                    if (LOCAL_BUS && bus_wide && (sel_ram || sel_ddr)) begin
+                        // The 386's or 486's own memory: the doubleword
+                        // whole, in the local bus's time
+                        wide <= 1;
+                        lb_left <= 4'(bus_next ? LB_NEXT : LB_FIRST);
+                        w_cnt <= 0;
+                        if (sel_ram) begin
+                            bs <= B_W;
+                        end else begin
+                            bs <= B_DDR;
+                            bus_ddr_req <= 1;
+                        end
+                    end else if (sel_vga) begin
                         bs <= B_SUB;
                         cnt <= 5'd12;
                         m8_rd <= !bus_write;
@@ -559,7 +611,25 @@ module at_machine #(
                 if (ddr_done) begin
                     bus_ddr_req <= 0;
                     rd_word <= ddr_rdata[16 * ddr_off[3:1] +: 16];
-                    bs <= B_TIME;
+                    din32 <= ddr_rdata[32 * ddr_off[3:2] +: 32];
+                    bs <= wide ? B_WT : B_TIME;
+                end
+            // The doubleword's words: written in its first two clocks, read
+            // two clocks after their addresses (word_ram)
+            B_W: begin
+                w_cnt <= w_cnt + 1'b1;
+                if (w_cnt == 2'd2)
+                    din32[15:0] <= ram_q;
+                if (w_cnt == 2'd3) begin
+                    din32[31:16] <= ram_q;
+                    bs <= B_WT;
+                end
+            end
+            B_WT:
+                if (lb_left == 0 || (lb_left == 1 && lb_tick)) begin
+                    bs <= B_DONE;
+                    ready <= 1;
+                    wide_ack <= 1;
                 end
             B_MEM:
                 if (cnt != 0)
@@ -626,11 +696,15 @@ module at_machine #(
     // space reads 00: UltraRAM takes no initial contents, and the option ROM
     // scan only looks for 55AA)
     wire       ram_dma_we = dma_mem_we && in_ram(dma_waddr);
+    assign w_ram = bs == B_W;
+    assign w_hi = w_ram && w_cnt != 0;
     wire [1:0] ram_we = ram_dma_we ? (dma_wword_en ? 2'b11 : {dma_waddr[0], !dma_waddr[0]}) :
+                        w_ram && bus_write && w_cnt < 2 ? (w_hi ? bus_be[3:2] : bus_be[1:0]) :
                         wr_now && sel_ram ? {hi_en, lo_en} : 2'b00;
     word_ram #(.WORDS(WORDS)) ram (
         .clk(clk), .addr(ram_w), .we(ram_we),
-        .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) : data_out), .rdata(ram_q)
+        .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) :
+               w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q)
     );
     wire       ld_rom = ld_we && !ld_font && ld_addr[23:16] == 8'h0f;
     wire       ld_opt = ld_we && !ld_font && ld_addr[23:17] == 7'b0000110;

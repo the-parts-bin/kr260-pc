@@ -12,9 +12,18 @@
 // z386 counts a write done when the bridge accepts it, a read when its data
 // comes back (resp_valid, one per doubleword). The bridge accepts one request
 // at a time and finishes it before the next.
+//
+// With WIDE, a memory doubleword is also offered whole (bus_wide, bus_be,
+// data_out32; bus_next: a burst's later doubleword) alongside its first
+// half's cycle: the board may answer it at once (wide_ack with ready, the
+// read in din32), as a 386DX or 486 board's own memory does on the local
+// bus; if it does not (an 8- or 16-bit card's memory, a ROM), the halves go
+// as 16-bit cycles as before.
 `default_nettype none
 
-module z386_atbus (
+module z386_atbus #(
+    parameter bit WIDE = 0
+) (
     input  wire         clk,
     input  wire         rst,
 
@@ -41,7 +50,15 @@ module z386_atbus (
     input  wire         ready,
     input  wire  [15:0] din,
     input  wire         hold_request,
-    output logic        hlda
+    output logic        hlda,
+
+    // The whole doubleword (WIDE)
+    output logic        bus_wide,
+    output logic  [3:0] bus_be,
+    output logic [31:0] data_out32,
+    output logic        bus_next,
+    input  wire         wide_ack,
+    input  wire  [31:0] din32
 );
     localparam logic [3:0] ST_INTA = 4'h0, ST_MEMR = 4'h5, ST_MEMW = 4'h6,
                            ST_IOR = 4'h9, ST_IOW = 4'ha;
@@ -54,6 +71,7 @@ module z386_atbus (
     logic [31:0] wdata, rdata;
     logic        wr, io, inta;
     logic        half;                  // the cycle on the high 16 bits
+    logic        later;                 // a burst's doubleword after its first
 
     // A half's byte enables: 01 the even byte, 10 the odd byte, 11 the word
     wire [1:0] lo_be = be[1:0];
@@ -70,6 +88,11 @@ module z386_atbus (
         data_out <= h ? wdata[31:16] : wdata[15:0];
         bus_write <= wr && !inta;
         bus_status <= inta ? ST_INTA : io ? (wr ? ST_IOW : ST_IOR) : (wr ? ST_MEMW : ST_MEMR);
+        // The first half of a memory doubleword offers the whole
+        bus_wide <= WIDE && !io && !inta && (h ? lo_be == 0 : 1'b1);
+        bus_be <= be;
+        data_out32 <= wdata;
+        bus_next <= later;
     endtask
 
     always_ff @(posedge clk) begin
@@ -78,6 +101,7 @@ module z386_atbus (
         if (rst) begin
             st <= S_IDLE;
             bus_valid <= 0;
+            bus_wide <= 0;
             hlda <= 0;
         end else
             case (st)
@@ -94,6 +118,7 @@ module z386_atbus (
                     io <= z_io;
                     inta <= z_inta;
                     rdata <= 0;
+                    later <= 0;
                     st <= S_ACCEPT;
                 end
             end
@@ -105,8 +130,15 @@ module z386_atbus (
                 st <= S_CYCLE;
             end
             S_CYCLE:
-                if (ready) begin
+                if (ready && bus_wide && wide_ack) begin
+                    // The board did the whole doubleword
                     bus_valid <= 0;
+                    bus_wide <= 0;
+                    rdata <= din32;
+                    st <= S_NEXT;
+                end else if (ready) begin
+                    bus_valid <= 0;
+                    bus_wide <= 0;
                     if (half)
                         rdata[31:16] <= din;
                     else
@@ -126,6 +158,7 @@ module z386_atbus (
                     left <= left - 1'b1;
                     a <= a + 1'b1;
                     be <= 4'hf;
+                    later <= 1;
                     st <= S_ACCEPT;
                 end else
                     st <= S_IDLE;
