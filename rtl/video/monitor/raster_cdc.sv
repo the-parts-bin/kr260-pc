@@ -27,14 +27,19 @@ module raster_cdc (
     logic        empty, full;
     logic [26:0] q;
 
-    // Reset of the source side, from the capture side
-    logic src_rst;
+    // Reset of the source side, from the capture side; the capture side
+    // stays in reset until the source side has seen it end, so the two
+    // pointers start together (else the read side could take the stale
+    // write pointer it still holds and read entries never written)
+    logic src_rst, src_rst_back;
     cdc_sync #(.W(1), .INIT(1'b1)) rst_sync (.clk(src_clk), .d(rst), .q(src_rst));
+    cdc_sync #(.W(1), .INIT(1'b1)) rst_back (.clk(clk), .d(src_rst), .q(src_rst_back));
+    wire rd_rst = rst || src_rst_back;
 
     async_fifo #(.W(27), .DEPTH_LOG2(4)) fifo (
         .wr_clk(src_clk), .wr_rst(src_rst),
         .wr_en(src_ce), .wr_data({src_hs, src_vs, src_blank, src_rgb}), .wr_full(full), .wr_count(),
-        .rd_clk(clk), .rd_rst(rst),
+        .rd_clk(clk), .rd_rst(rd_rst),
         .rd_en(!empty), .rd_data(q), .rd_empty(empty)
     );
 
@@ -47,7 +52,7 @@ module raster_cdc (
     cdc_sync lost_sync (.clk(clk), .d(lost), .q(overflow));
 
     always_ff @(posedge clk) begin
-        ce <= !empty && !rst;
+        ce <= !empty && !rd_rst;
         if (!empty)
             {hs, vs, blank, rgb} <= q;
     end

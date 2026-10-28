@@ -29,6 +29,7 @@ enum {
 	REG_OUT_UNDERRUNS = 0x04c,
 	REG_TC_DOT = 0x060, REG_TC_H0 = 0x064, REG_TC_H1 = 0x068, REG_TC_H2 = 0x06c,
 	REG_TC_V0 = 0x070, REG_TC_V1 = 0x074, REG_TC_V2 = 0x078, REG_TC_MISC = 0x07c,
+	REG_VID_AXI = 0x10c,	/* the frame buffer port's handshakes (debug) */
 };
 
 #define SHELL_ID	0x50435348
@@ -142,6 +143,15 @@ static void status(void)
 	       rd(REG_OUT_UNDERRUNS));
 	printf("output window %u,%u %u x %u\n", oh & 0xfff, ov & 0x7ff, oh >> 16 & 0xfff,
 	       ov >> 16 & 0x7ff);
+	/* What the frame buffer port waits on now: a capture or scanout stuck
+	 * shows the same handshake every time (bitstreams before this
+	 * register read 0) */
+	uint32_t a = rd(REG_VID_AXI);
+	printf("frame buffer port: aw %c%c w %c%c b %c%c ar %c%c r %c%c (valid/ready)\n",
+	       a & 0x200 ? 'V' : '-', a & 0x100 ? 'R' : '-', a & 0x80 ? 'V' : '-',
+	       a & 0x40 ? 'R' : '-', a & 0x20 ? 'V' : '-', a & 0x10 ? 'R' : '-',
+	       a & 0x08 ? 'V' : '-', a & 0x04 ? 'R' : '-', a & 0x02 ? 'V' : '-',
+	       a & 0x01 ? 'R' : '-');
 }
 
 struct mode {

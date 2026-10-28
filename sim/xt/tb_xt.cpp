@@ -13,7 +13,8 @@
 // only, not the lockstep.
 //
 // --mouse moves the serial mouse on COM1 from MS milliseconds on: a
-// Microsoft packet every 40 ms, 4 right and 2 down, the left button held
+// Microsoft packet every 40 ms, 4 right and 2 down (up and left again
+// every other 2 s), the left button held
 // every other second.
 //
 // --warm sets the BIOS warm boot flag (0040:0072 = 1234h), so POST skips
@@ -822,7 +823,8 @@ int main(int argc, char **argv)
 		double now_ms = m.cycles / CLK_HZ * 1000;
 		if (mouse_at >= 0 && now_ms >= mouse_at + 40.0 * mouse_n) {
 			bool left = mouse_n / 25 % 2;
-			const int dx = 4, dy = 2;
+			// back and forth (2 s each way), so the pointer stays in view
+			const int dir = mouse_n / 50 % 2 ? -1 : 1, dx = 4 * dir, dy = 2 * dir;
 			if (mouse_ps2) {
 				// a PS/2 packet (+y up) and the wheel
 				mouse.push_back(uint8_t(0x08 | 0x20 | left));

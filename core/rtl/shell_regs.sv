@@ -66,6 +66,11 @@
 //                       machine (OUT0/OUT1 valid); a level, the OR of the
 //                       enabled sources
 //   0x108 IRQ_STATUS    the sources, enabled or not
+//   0x10C VID_AXI       the frame buffer port's handshakes now (debug: which
+//                       channel a stuck capture or scanout waits on): [9]
+//                       awvalid [8] awready [7] wvalid [6] wready [5] bvalid
+//                       [4] bready [3] arvalid [2] arready [1] rvalid
+//                       [0] rready
 //   0x0C0 LD_ADDR       load port: [19:0] address, [31] font
 //   0x0C4 LD_DATA       write: byte to LD_ADDR, which then increments
 //   0x0C8 LD_STATUS     [0] load FIFO full
@@ -170,7 +175,10 @@ module shell_regs #(
     input  wire         ld_full,
 
     // Interrupt to the PS
-    output logic        irq
+    output logic        irq,
+
+    // Debug: the frame buffer port's handshakes
+    input  wire   [9:0] vid_axi
 );
     logic [19:0] ld_addr;
     logic  [1:0] irq_en;
@@ -360,6 +368,7 @@ module shell_regs #(
             10'h03a: s_axi_rdata <= mach_cfg4;
             10'h041: s_axi_rdata <= {30'd0, irq_en};
             10'h042: s_axi_rdata <= {30'd0, irq_src};
+            10'h043: s_axi_rdata <= {22'd0, vid_axi};
             10'h036: s_axi_rdata <= mem_base[31:0];
             10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h038: s_axi_rdata <= {16'd0, mach_peek_addr};

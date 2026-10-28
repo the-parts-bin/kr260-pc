@@ -286,7 +286,10 @@ module pc_shell (
         .mach_cfg2(mach_cfg2), .mach_cfg3(mach_cfg3), .mach_cfg4(mach_cfg4),
         .mach_post(mach_post),
         .ld_push(ld_push), .ld_word(ld_word), .ld_byte(ld_byte), .ld_full(ld_full),
-        .irq(irq)
+        .irq(irq),
+        .vid_axi({m_axi_vid_awvalid, m_axi_vid_awready, m_axi_vid_wvalid, m_axi_vid_wready,
+                  m_axi_vid_bvalid, m_axi_vid_bready, m_axi_vid_arvalid, m_axi_vid_arready,
+                  m_axi_vid_rvalid, m_axi_vid_rready})
     );
 
     // Machine control into the machine's clock domain
