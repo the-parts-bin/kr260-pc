@@ -1,9 +1,14 @@
 // The FPGA application: the platform shell (pc_shell) and the emulated
 // machine, here the PC/XT (machines/xt). The machine runs on m_clk,
-// 4 x 14.31818 MHz = 57.2727 MHz.
+// OSC_DIV x 14.31818 MHz (PC_OSC_DIV: 4, 57.2727 MHz, unless the build
+// says otherwise; the XT machines need 4).
 //
 // Verilog-2001 top level for the block design module reference; the ports
 // are pc_shell's, minus those between the shell and the machine.
+`ifndef PC_OSC_DIV
+`define PC_OSC_DIV 4
+`endif
+
 module pc_core (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem" *)
@@ -301,13 +306,13 @@ module pc_core (
     // 640K, 1 MB extended in UltraRAM, more in DDR to FE0000 (BIOSes leave
     // the top 128K to the ROM); MACH_CFG0[31:16] sets how much of it the
     // machine has (pc-run --memory)
-    at_machine #(.OSC_DIV(4), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `elsif PC_486
     // All its extended memory in DDR, the UltraRAM going to the ET4000's
     // 1 MB of video memory
-    at_machine #(.OSC_DIV(4), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(15232), .ET4000(1)) machine (
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(15232), .ET4000(1)) machine (
 `else
-    at_machine #(.OSC_DIV(4), .DDR_KB(14208)) machine (
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .DDR_KB(14208)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
