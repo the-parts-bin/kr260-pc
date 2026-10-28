@@ -97,6 +97,7 @@ module at_machine #(
     parameter real LB_MHZ = 33.0,
     parameter int LB_FIRST = 3,
     parameter int LB_NEXT = 2,
+    parameter int LB_WRITE = 2,         // a write: zero wait states (posted)
     // ISA Plug and Play (rtl/io/isapnp.sv) for the SB16 and the NE2000: their
     // descriptions from the host (load port 4000h), their activate bits
     // gating their decode
@@ -508,6 +509,7 @@ module at_machine #(
 
     localparam int WORDS = (RAM_BYTES + EXT_BYTES) / 2;
     logic [15:0] ram_q, rom_q, opt_q;
+    logic [31:0] ram_q32;
     // The RAM's address: the CPU's, the DMA's while it has the bus, the DMA
     // write's (latched) when it happens
     logic [23:0] dma_addr;
@@ -623,7 +625,7 @@ module at_machine #(
                         // The 386's or 486's own memory: the doubleword
                         // whole, in the local bus's time
                         wide <= 1;
-                        lb_left <= 4'(bus_next ? LB_NEXT : LB_FIRST);
+                        lb_left <= 4'(bus_write ? LB_WRITE : bus_next ? LB_NEXT : LB_FIRST);
                         w_cnt <= 0;
                         if (sel_ram) begin
                             bs <= B_W;
@@ -659,14 +661,12 @@ module at_machine #(
                     din32 <= c_ddr_rdata[32 * ddr_off[3:2] +: 32];
                     bs <= wide ? B_WT : B_TIME;
                 end
-            // The doubleword's words: written in its first two clocks, read
-            // two clocks after their addresses (word_ram)
+            // The doubleword: written a word a clock, read whole two clocks
+            // after its address (word_ram)
             B_W: begin
                 w_cnt <= w_cnt + 1'b1;
-                if (w_cnt == 2'd2)
-                    din32[15:0] <= ram_q;
-                if (w_cnt == 2'd3) begin
-                    din32[31:16] <= ram_q;
+                if (bus_write ? w_cnt == 2'd1 : w_cnt == 2'd2) begin
+                    din32 <= ram_q32;
                     bs <= B_WT;
                 end
             end
@@ -749,7 +749,8 @@ module at_machine #(
     word_ram #(.WORDS(WORDS)) ram (
         .clk(clk), .addr(ram_w), .we(ram_we),
         .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) :
-               w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q)
+               w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q),
+        .rdata32(ram_q32)
     );
     wire       ld_rom = ld_we && !ld_font && ld_addr[23:16] == 8'h0f;
     wire       ld_opt = ld_we && !ld_font && ld_addr[23:17] == 7'b0000110;

@@ -4,7 +4,7 @@
 //
 // One read/write port, addressed in 16-bit words; rdata is the word at addr,
 // valid READ_LATENCY cycles after addr (registered pipeline, which UltraRAM
-// needs for speed). The output keeps its previous value during a write
+// needs for speed); rdata32 the doubleword it is in (a 32-bit bus's read). The output keeps its previous value during a write
 // (UltraRAM has no read-during-write).
 `default_nettype none
 
@@ -17,7 +17,8 @@ module word_ram #(
     input  wire [$clog2(WORDS)-1:0]  addr,
     input  wire                [1:0] we,        // D7-0, D15-8
     input  wire               [15:0] wdata,
-    output logic              [15:0] rdata
+    output logic              [15:0] rdata,
+    output logic              [31:0] rdata32    // the doubleword at addr & ~1
 );
     localparam int AW = $clog2(WORDS);
     localparam int ROWS = (WORDS + 3) / 4;
@@ -50,6 +51,7 @@ module word_ram #(
         end
     end
     assign rdata = q[READ_LATENCY-1][16*q_lane[READ_LATENCY-1] +: 16];
+    assign rdata32 = q[READ_LATENCY-1][32*q_lane[READ_LATENCY-1][1] +: 32];
 endmodule
 
 `default_nettype wire

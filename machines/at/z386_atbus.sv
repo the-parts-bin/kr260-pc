@@ -120,6 +120,23 @@ module z386_atbus #(
                     rdata <= 0;
                     later <= 0;
                     st <= S_ACCEPT;
+                    if (WIDE && !z_io && !z_inta) begin
+                        // A memory doubleword: on the bus at once (as
+                        // start(), from the request)
+                        half <= z_be[1:0] == 0;
+                        bus_valid <= 1;
+                        address <= {z_addr[23:2], z_be[1:0] == 0,
+                                    z_be[1:0] == 0 ? z_be[3:2] == 2'b10 : z_be[1:0] == 2'b10};
+                        bus_bhe_n <= z_be[1:0] == 0 ? !z_be[3] : !z_be[1];
+                        data_out <= z_be[1:0] == 0 ? z_dout[31:16] : z_dout[15:0];
+                        bus_write <= z_write;
+                        bus_status <= z_write ? ST_MEMW : ST_MEMR;
+                        bus_wide <= 1;
+                        bus_be <= z_be;
+                        data_out32 <= z_dout;
+                        bus_next <= 0;
+                        st <= S_CYCLE;
+                    end
                 end
             end
             S_ACCEPT: begin
@@ -130,12 +147,31 @@ module z386_atbus #(
                 st <= S_CYCLE;
             end
             S_CYCLE:
-                if (ready && bus_wide && wide_ack) begin
-                    // The board did the whole doubleword
+                if (ready && bus_wide && wide_ack && !wr && left > 1) begin
+                    // The board did the whole doubleword of a burst: its
+                    // data back, and the next one on the bus at once
+                    z_resp_valid <= 1;
+                    z_din <= din32;
+                    left <= left - 1'b1;
+                    a <= a + 1'b1;
+                    be <= 4'hf;
+                    later <= 1;
+                    half <= 0;
+                    address <= {a[23:2] + 1'b1, 2'b00};
+                    bus_bhe_n <= 0;
+                    bus_wide <= 1;
+                    bus_be <= 4'hf;
+                    bus_next <= 1;
+                end else if (ready && bus_wide && wide_ack) begin
+                    // The board did the whole doubleword, the last: its
+                    // data back, ready for the next request
                     bus_valid <= 0;
                     bus_wide <= 0;
-                    rdata <= din32;
-                    st <= S_NEXT;
+                    if (!wr) begin
+                        z_resp_valid <= 1;
+                        z_din <= din32;
+                    end
+                    st <= S_IDLE;
                 end else if (ready) begin
                     bus_valid <= 0;
                     bus_wide <= 0;
