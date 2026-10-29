@@ -1031,25 +1031,43 @@ always @(posedge clk)
         dbg_hist[1] <= dbg_hist[0];
         dbg_hist[0] <= {CS, EIP, i.opcode, i.modrm, 4'(i.prefix_count), i.seg, i.displacement, 9'd0};
     end
-// +readip=HEX: the data reads (physical address, data) of each instruction
-// started at that offset, the first 64 times
-reg [31:0] DBG_READIP = 0;
-reg        dbg_rd_on = 0;
-reg  [6:0] dbg_rd_n = 0;
-initial if ($value$plusargs("readip=%h", DBG_READIP)) $display("readip %08x", DBG_READIP);
-always @(posedge clk) if (reset_n && DBG_READIP != 0) begin
+// +readstop=HEX: at the first fault at that offset (outside V86 mode), the
+// last 256 events: each instruction started (CS:EIP, opcode, ESP, EFLAGS)
+// and each data read (physical address, data)
+reg [31:0]  DBG_READSTOP = 0;
+reg [111:0] dbg_ev [0:255];             // {kind, ...}: 1 instruction, 2 read address, 3 read data
+reg [7:0]   dbg_ev_n = 0;
+reg         dbg_ev_dumped = 0;
+initial if ($value$plusargs("readstop=%h", DBG_READSTOP)) $display("readstop %08x", DBG_READSTOP);
+always @(posedge clk) if (reset_n && DBG_READSTOP != 0 && !dbg_ev_dumped) begin
+    automatic logic [7:0] n;
+    n = dbg_ev_n;
     if (i_first) begin
-        dbg_rd_on <= EIP == DBG_READIP && !dbg_rd_n[6];
-        if (EIP == DBG_READIP && !dbg_rd_n[6] && !dbg_rd_on) begin
-            dbg_rd_n <= dbg_rd_n + 1'b1;
-            $display("%0t: READIP %04x:%08x op=%02x ESP=%08x SS=%04x EFLAGS=%08x CPL=%0d",
-                     $time, CS, EIP, i.opcode, ESP, SS, EFLAGS, prot_cpl);
+        dbg_ev[n] <= {8'd1, CS, EIP, i.opcode, ESP[31:0], EFLAGS[15:0]};
+        n = n + 1'b1;
+    end
+    if (dcache_read_accept) begin
+        dbg_ev[n] <= {8'd2, 4'd0, dcache_req_be, 32'd0, dcache_req_phys_addr, 32'd0};
+        n = n + 1'b1;
+    end
+    if (dcache_read_done) begin
+        dbg_ev[n] <= {8'd3, 8'd0, 32'd0, dcache_rdata, 32'd0};
+        n = n + 1'b1;
+    end
+    dbg_ev_n <= n;
+    if (uc_addr == 12'h890 && uc_addr_d != 12'h890 && !EFLAGS[17] && EIP == DBG_READSTOP) begin
+        dbg_ev_dumped <= 1;
+        $display("%0t: READSTOP at %04x:%08x", $time, CS, EIP);
+        for (int k = 0; k < 256; k++) begin
+            automatic logic [111:0] e = dbg_ev[8'(dbg_ev_n + k)];
+            case (e[111:104])
+            8'd1: $display("READSTOP %04x:%08x op=%02x ESP=%08x FL=%04x", e[103:88], e[87:56], e[55:48], e[47:16], e[15:0]);
+            8'd2: $display("READSTOP   rd %08x be=%x", e[63:32], e[99:96]);
+            8'd3: $display("READSTOP   -> %08x", e[63:32]);
+            default: ;
+            endcase
         end
     end
-    if (dbg_rd_on && dcache_read_accept)
-        $display("READIP  rd %08x be=%x", dcache_req_phys_addr, dcache_req_be);
-    if (dbg_rd_on && dcache_read_done)
-        $display("READIP  -> %08x", dcache_rdata);
 end
 always @(posedge clk) if (reset_n) begin
     if (DBG_LINE != 0 && dcache_cpu_req && dcache_req_write && dcache_cpu_ready &&
@@ -1138,7 +1156,7 @@ always @(posedge clk) begin
     dbg_pa_cnt <= dbg_pa_cnt + 1'b1;
     if (dbg_pa_cnt == 0) begin
         void'($value$plusargs("dbgline=%h", DBG_LINE));
-        void'($value$plusargs("readip=%h", DBG_READIP));
+        void'($value$plusargs("readstop=%h", DBG_READSTOP));
         void'($value$plusargs("dumpcs=%h", dbg_dump_cs));
         void'($value$plusargs("dumpaddr=%h", dbg_dump_addr));
         void'($value$plusargs("tracecs=%h", dbg_trace_cs));
@@ -2330,7 +2348,12 @@ always_ff @(posedge clk) begin
         error_code_flag <= 1'b0;
         interrupt_hw <= 1'b0;
     end else begin
-        if (i_pop && !halted) begin
+        // The delivery flags start clear for each instruction and each
+        // interrupt or fault delivered (no instruction may start between
+        // two: an INTR right after an INT through a 286 gate found MISC2
+        // set and went through its 386 gate with the 286 one's sizes;
+        // WfW's VMM ran at 28:7142 rather than 28:80007142 and froze)
+        if ((i_pop && !halted) || interrupt_entry || cpl_fault_now) begin
             clear_if_pending <= 1'b0;
             misc1_flag <= 1'b0;
             misc2_flag <= 1'b0;

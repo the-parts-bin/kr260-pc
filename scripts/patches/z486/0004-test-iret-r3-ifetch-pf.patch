@@ -1,0 +1,215 @@
+tests/programs/iret_r3_ifetch_pf: an IRETD to ring 3 whose code page is not
+present. The fetch fault is ring 3's (the TSS's stack, ring 3's SS:ESP, U/S
+in the error code) and must neither hold back nor abandon the IRETD's CPL,
+which 0003 commits as the instruction completes.
+
+diff --git a/tests/programs/iret_r3_ifetch_pf.asm b/tests/programs/iret_r3_ifetch_pf.asm
+new file mode 100644
+index 0000000..81d264f
+--- /dev/null
++++ b/tests/programs/iret_r3_ifetch_pf.asm
+@@ -0,0 +1,170 @@
++; iret_r3_ifetch_pf.asm - an IRETD to ring 3 whose code page is not present
++;
++; The IRETD completes (CPL 3) and the fetch at its target faults: the #PF is
++; ring 3's, as demand-paged code meets it after every return to a program:
++; from the TSS's stack, a frame with ring 3's SS:ESP, an error code with
++; U/S set, CR2 the target. The fetch fault must not hold back or abandon the
++; IRETD's CPL. The handler maps the page and returns; the code then runs at
++; CPL 3.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++CODE_BASE   equ 0x00010000
++R3_PAGE     equ CODE_BASE + 0x1000          ; ring 3's code, its own page
++R3_PTE      equ 0x00001000 + (R3_PAGE >> 12) * 4
++USTACK_TOP  equ 0x00031000
++KSTACK_TOP  equ 0x00038000
++
++SEL_CODE0   equ 0x08
++SEL_DATA0   equ 0x10
++SEL_CODE3   equ 0x18
++SEL_DATA3   equ 0x20
++SEL_TSS     equ 0x28
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff                   ; 0x08: ring 0 code, base 0x10000
++    dq 0x00cf93000000ffff                   ; 0x10: ring 0 data, base 0
++    dq 0x00cffb010000ffff                   ; 0x18: ring 3 code, base 0x10000
++    dq 0x00cff3000000ffff                   ; 0x20: ring 3 data, base 0
++    dw 0x0067                               ; 0x28: 386 TSS
++    dw tss
++    db 0x01
++    db 0x89
++    db 0x00
++    db 0x00
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw SEL_CODE0
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++align 4
++tss:
++    dd 0
++    dd KSTACK_TOP                           ; ESP0
++    dd SEL_DATA0                            ; SS0
++    times 23 dd 0
++
++align 4
++pf_count: dd 0
++pf_bad:   dd 0                              ; the first check that failed
++
++pf_handler:
++    ; frame: [esp]=error code, +4 EIP, +8 CS, +12 EFLAGS, +16 ESP3, +20 SS3
++    push eax
++    push ds
++    mov ax, SEL_DATA0
++    mov ds, ax
++    inc dword [CODE_BASE + pf_count]
++    cmp dword [CODE_BASE + pf_bad], 0
++    jne .map
++    mov eax, 0x10                           ; on the TSS's stack, a 6-dword frame
++    lea edx, [esp + 8 + 24]
++    cmp edx, KSTACK_TOP
++    jne .bad
++    mov eax, 0x11                           ; U/S, read, not present
++    cmp dword [esp + 8], 4
++    jne .bad
++    mov eax, 0x12
++    cmp dword [esp + 8 + 4], ring3
++    jne .bad
++    mov eax, 0x13
++    cmp dword [esp + 8 + 8], SEL_CODE3 | 3
++    jne .bad
++    mov eax, 0x14
++    cmp dword [esp + 8 + 16], USTACK_TOP
++    jne .bad
++    mov eax, 0x15
++    cmp dword [esp + 8 + 20], SEL_DATA3 | 3
++    jne .bad
++    mov eax, 0x16
++    mov edx, cr2
++    cmp edx, CODE_BASE + ring3
++    jne .bad
++    jmp .map
++.bad:
++    mov [CODE_BASE + pf_bad], eax
++.map:
++    or dword [R3_PTE], 1
++    pop ds
++    pop eax
++    add esp, 4                              ; error code
++    iretd
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, KSTACK_TOP
++    mov ax, SEL_TSS
++    ltr ax
++    and dword [R3_PTE], 0xFFFFFFFE
++    mov eax, cr3                            ; (no INVLPG on a 386)
++    mov cr3, eax
++    push dword SEL_DATA3 | 3                ; SS3
++    push dword USTACK_TOP                   ; ESP3
++    push dword 0x00003002                   ; EFLAGS, IOPL 3
++    push dword SEL_CODE3 | 3                ; CS3
++    push dword ring3
++    iretd
++
++fail:
++    out DATA_PORT, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    jmp $
++
++times 0x1000 - ($ - $$) db 0x90
++ring3:
++    mov ax, SEL_DATA3 | 3
++    mov ds, ax
++    mov eax, [CODE_BASE + pf_bad]
++    test eax, eax
++    jnz .fail
++    mov eax, 0x20
++    cmp dword [CODE_BASE + pf_count], 1
++    jne .fail
++    mov eax, 0x21                           ; at CPL 3
++    mov dx, cs
++    and edx, 3
++    cmp edx, 3
++    jne .fail
++    mov eax, 0x22
++    cmp esp, USTACK_TOP
++    jne .fail
++    mov al, 1
++    out STATUS_PORT, al
++    jmp $
++.fail:
++    out DATA_PORT, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    jmp $
++
++times 0x1100 - ($ - $$) db 0
+diff --git a/tests/programs/iret_r3_ifetch_pf.json b/tests/programs/iret_r3_ifetch_pf.json
+new file mode 100644
+index 0000000..b034195
+--- /dev/null
++++ b/tests/programs/iret_r3_ifetch_pf.json
+@@ -0,0 +1,28 @@
++{
++  "asm": "iret_r3_ifetch_pf.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": { "base": "0x00010000", "limit": "0xffffffff", "flags": "0xa9e0" },
++    "DS": { "base": "0x00000000", "limit": "0xffffffff", "flags": "0x29e0" },
++    "SS": { "base": "0x00000000", "limit": "0xffffffff", "flags": "0x29e0" },
++    "ES": { "base": "0x00000000", "limit": "0xffffffff", "flags": "0x29e0" },
++    "FS": { "base": "0x00000000", "limit": "0xffffffff", "flags": "0x29e0" },
++    "GS": { "base": "0x00000000", "limit": "0xffffffff", "flags": "0x29e0" }
++  },
++  "page_tables": [
++    ["0x00000000", "0x00000000", 64, "RWU"]
++  ]
++}

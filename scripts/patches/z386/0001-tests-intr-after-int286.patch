@@ -1,0 +1,454 @@
+Tests for rtl/cpu/z386 (this repository's z386, which the fetched one's
+testbench runs when its z386.sv and caches are put over the fetched ones):
+an INTR right after an INT through a 286 gate, at ring 0 and from ring 3 to
+a ring-0 386 gate (the WfW freeze: the INTR went in with the 286 gate's
+sizes). The harness also gives a user mapping a user PDE (as z486's).
+
+diff --git a/tests/protected_mode_tests/intr_after_int286.asm b/tests/protected_mode_tests/intr_after_int286.asm
+new file mode 100644
+index 0000000..84c60c1
+--- /dev/null
++++ b/tests/protected_mode_tests/intr_after_int286.asm
+@@ -0,0 +1,172 @@
++; intr_after_int286.asm - INTR right after an INT through a 286 gate
++;
++; STI; INT 40h with INTR pending: INT 40h goes through a 286 trap gate (IF
++; stays set), and the INTR is taken before its handler's first instruction,
++; through a 386 interrupt gate whose offset is above 64K. That delivery is
++; a 386 one: the whole offset, a 32-bit frame (EIP, CS, EFLAGS), whose EIP
++; is the 286 handler's. Windows 3.1's VMM met it when the mouse's IRQ came
++; right after a ring-3 program's INT 2Fh: z386 delivered it with the 286
++; gate's sizes, at 28:7142 rather than 28:80007142.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++SIGNAL_PORT equ 0xE8
++SIGNAL_CYCLES_PORT equ 0xEC
++SIGNAL_INSTR_PORT  equ 0xF0
++SIGNAL_VECTOR_PORT equ 0xF4
++
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++INTR_VECTOR equ 0x20
++INT_VECTOR  equ 0x40
++SEL_CODE0 equ 0x08          ; base 0x10000
++SEL_DATA0 equ 0x10
++SEL_CODEH equ 0x18          ; base 0: offsets 0x10000 up
++PM_STACK_TOP equ 0x9000
++
++start:
++    cli
++    cld
++
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++
++    mov eax, cr0
++    or  eax, 1
++    mov cr0, eax
++
++    db 0x66, 0xEA
++    dd pm32_entry
++    dw SEL_CODE0
++
++BITS 32
++pm32_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, PM_STACK_TOP
++
++    mov dx, SIGNAL_VECTOR_PORT
++    mov al, INTR_VECTOR
++    out dx, al
++    mov dx, SIGNAL_INSTR_PORT
++    mov ax, 0               ; cycle-delay mode
++    out dx, ax
++    mov dx, SIGNAL_CYCLES_PORT
++    mov ax, 4
++    out dx, ax
++    mov dx, SIGNAL_PORT
++    mov al, 1               ; INTR, held while IF is clear
++    out dx, al
++    mov ecx, 100
++.settle:
++    dec ecx
++    jnz .settle
++
++    mov [stack_at], esp
++    sti
++    int INT_VECTOR          ; STI's shadow: the INTR comes after its delivery
++    cli
++
++    mov eax, 0x10           ; both handlers, the INTR's first
++    cmp dword [order], 0x21
++    jne fail_eax_order
++    mov eax, 0x11
++    cmp esp, [stack_at]
++    jne fail
++
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++    jmp $
++
++fail_eax_order:
++    mov eax, [order]
++    shl eax, 8
++    or eax, 0x10
++    jmp fail
++
++; INT 40h, through the 286 trap gate: a 16-bit frame (IP, CS, FLAGS)
++isr_int:
++    shl dword [order], 4
++    or dword [order], 1
++    o16 iret
++
++; The INTR, through the 386 gate (SEL_CODEH, offset isr_intr + 0x10000):
++; its frame is EIP = isr_int, CS = SEL_CODE0, EFLAGS with IF
++isr_intr:
++    mov eax, 0x20
++    cmp dword [esp], isr_int
++    jne fail_frame
++    mov eax, 0x21
++    cmp dword [esp + 4], SEL_CODE0
++    jne fail_frame
++    mov eax, 0x22
++    test dword [esp + 8], 0x200
++    jz fail_frame
++    mov eax, 0x23
++    lea edx, [esp + 12 + 6]  ; the INT's 16-bit frame above it
++    cmp edx, [stack_at]
++    jne fail_frame
++    shl dword [order], 4
++    or dword [order], 2
++    iretd
++
++fail_frame:
++    jmp SEL_CODE0:fail
++
++fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++    jmp $
++
++BITS 16
++align 8
++gdt:
++    dq 0x0000000000000000
++    dq 0x00CF9B010000FFFF
++    dq 0x00CF93010000FFFF
++    dq 0x00CF9B000000FFFF   ; 0x18: 32-bit code, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++
++align 8
++idt:
++    times INTR_VECTOR dq 0
++    dw isr_intr             ; 386 interrupt gate, offset isr_intr + 0x10000
++    dw SEL_CODEH
++    db 0
++    db 10001110b
++    dw 1
++    times (INT_VECTOR - INTR_VECTOR - 1) dq 0
++    dw isr_int              ; 286 trap gate
++    dw SEL_CODE0
++    db 0
++    db 10000111b
++    dw 0
++    times (256 - INT_VECTOR - 1) dq 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++BITS 32
++align 4
++order:    dd 0
++stack_at: dd 0
+diff --git a/tests/protected_mode_tests/intr_after_int286_r3.asm b/tests/protected_mode_tests/intr_after_int286_r3.asm
+new file mode 100644
+index 0000000..d877e2f
+--- /dev/null
++++ b/tests/protected_mode_tests/intr_after_int286_r3.asm
+@@ -0,0 +1,210 @@
++; intr_after_int286_r3.asm - INTR right after a ring-3 INT through a 286 gate
++;
++; As Windows 3.1 runs it: 16-bit ring-3 code (IOPL 3) does STI; INT 40h with
++; INTR pending; INT 40h goes through a DPL 3 286 trap gate to ring-3 code (IF
++; stays set), and the INTR is taken before that handler's first instruction,
++; through a 386 interrupt gate to ring 0 whose offset is above 64K: the whole
++; offset, the stack from the TSS, a 32-bit frame (EIP, CS, EFLAGS, ESP, SS)
++; whose EIP is the 286 handler's. z386 delivered it with the 286 gate's
++; sizes: WfW's VMM ran at 28:7142 rather than 28:80007142 and froze.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++SIGNAL_PORT equ 0xE8
++SIGNAL_CYCLES_PORT equ 0xEC
++SIGNAL_INSTR_PORT  equ 0xF0
++SIGNAL_VECTOR_PORT equ 0xF4
++
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++INTR_VECTOR equ 0x20
++INT_VECTOR  equ 0x40
++SEL_CODE0 equ 0x08          ; 32-bit, base 0x10000
++SEL_DATA0 equ 0x10
++SEL_CODEH equ 0x18          ; 32-bit, base 0: offsets 0x10000 up
++SEL_CODE3 equ 0x20 | 3      ; 16-bit, DPL 3, base 0x10000
++SEL_DATA3 equ 0x28 | 3
++SEL_TSS   equ 0x30
++STACK0_TOP equ 0x9000
++STACK3_TOP equ 0xA000
++
++start:
++    cli
++    cld
++
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++
++    mov eax, cr0
++    or  eax, 1
++    mov cr0, eax
++
++    db 0x66, 0xEA
++    dd pm32_entry
++    dw SEL_CODE0
++
++BITS 32
++pm32_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, STACK0_TOP
++    mov ax, SEL_TSS
++    ltr ax
++
++    mov dx, SIGNAL_VECTOR_PORT
++    mov al, INTR_VECTOR
++    out dx, al
++    mov dx, SIGNAL_INSTR_PORT
++    mov ax, 0               ; cycle-delay mode
++    out dx, ax
++    mov dx, SIGNAL_CYCLES_PORT
++    mov ax, 4
++    out dx, ax
++    mov dx, SIGNAL_PORT
++    mov al, 1               ; INTR, held while IF is clear
++    out dx, al
++    mov ecx, 100
++.settle:
++    dec ecx
++    jnz .settle
++
++    push dword SEL_DATA3    ; to ring 3, IOPL 3, IF clear
++    push dword STACK3_TOP
++    push dword 0x3002
++    push dword SEL_CODE3
++    push dword ring3
++    iretd
++
++BITS 16
++ring3:
++    mov ax, SEL_DATA3
++    mov ds, ax
++    sti
++    int INT_VECTOR          ; STI's shadow: the INTR comes after its delivery
++    cli
++    mov eax, 0x10
++    cmp dword [order], 0x21
++    jne .fail
++    mov eax, 0x11
++    cmp sp, STACK3_TOP
++    jne .fail
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    jmp $
++.fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    jmp $
++
++; INT 40h, through the 286 trap gate, at ring 3
++isr_int:
++    shl dword [order], 4
++    or dword [order], 1
++    iret
++
++BITS 32
++; The INTR, through the 386 gate (SEL_CODEH, offset isr_intr + 0x10000),
++; from ring 3: the TSS's stack, the frame EIP = isr_int, CS, EFLAGS, ESP, SS
++isr_intr:
++    push ds
++    push eax
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov eax, 0x20
++    cmp dword [esp + 8], isr_int
++    jne fail_frame
++    mov eax, 0x21
++    cmp dword [esp + 12], SEL_CODE3
++    jne fail_frame
++    mov eax, 0x22
++    test dword [esp + 16], 0x200
++    jz fail_frame
++    mov eax, 0x23
++    cmp dword [esp + 20], STACK3_TOP - 6
++    jne fail_frame
++    mov eax, 0x24
++    cmp dword [esp + 24], SEL_DATA3
++    jne fail_frame
++    mov eax, 0x25
++    lea edx, [esp + 28]
++    cmp edx, STACK0_TOP
++    jne fail_frame
++    shl dword [order], 4
++    or dword [order], 2
++    pop eax
++    pop ds
++    iretd
++
++fail_frame:
++    jmp SEL_CODE0:fail
++
++fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++    jmp $
++
++align 8
++gdt:
++    dq 0x0000000000000000
++    dq 0x00CF9B010000FFFF   ; 0x08
++    dq 0x00CF93010000FFFF   ; 0x10
++    dq 0x00CF9B000000FFFF   ; 0x18: 32-bit code, base 0
++    dq 0x0000FB010000FFFF   ; 0x20: 16-bit code, DPL 3
++    dq 0x00CFF3010000FFFF   ; 0x28: data, DPL 3
++    dw 0x0067               ; 0x30: 386 TSS
++    dw tss386
++    db 0x01
++    db 0x89
++    db 0x00
++    db 0x00
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++
++align 8
++idt:
++    times INTR_VECTOR dq 0
++    dw isr_intr             ; 386 interrupt gate, offset isr_intr + 0x10000
++    dw SEL_CODEH
++    db 0
++    db 10001110b
++    dw 1
++    times (INT_VECTOR - INTR_VECTOR - 1) dq 0
++    dw isr_int              ; 286 trap gate, DPL 3
++    dw SEL_CODE3
++    db 0
++    db 11100111b
++    dw 0
++    times (256 - INT_VECTOR - 1) dq 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++align 4
++order:    dd 0
++
++tss386:
++    dd 0
++    dd STACK0_TOP           ; ESP0
++    dd SEL_DATA0            ; SS0
++    times 23 dd 0
+diff --git a/tests/test_protected_mode.py b/tests/test_protected_mode.py
+index f69d33c..aee03f7 100755
+--- a/tests/test_protected_mode.py
++++ b/tests/test_protected_mode.py
+@@ -96,6 +96,10 @@ def generate_page_tables(mappings, page_dir_addr=0x0000):
+                 pde = generate_page_table_entry(page_tables[pde_idx], 'RW')
+                 page_dir[pde_idx] = pde
+ 
++            # A user mapping needs a user PDE as well.
++            if 'U' in flags.upper():
++                page_dir[pde_idx] |= 0x04
++
+             # Create PTE
+             pt_base = page_tables[pde_idx]
+             pte = generate_page_table_entry(physical_addr, flags)
+@@ -608,6 +612,38 @@ TESTS = {
+         'page_tables': [],
+         'continue_on_hlt': True,
+     },
++    'intr_after_int286': {
++        'asm': 'intr_after_int286.asm',
++        'start_mode': 'real',
++        'cr0': 0x00000000,
++        'cr3': 0x00000000,
++        'eip': 0x00000000,
++        'initial_selectors': {
++            'DS': 0x0000,
++            'SS': 0x0000,
++            'ES': 0x0000,
++            'FS': 0x0000,
++            'GS': 0x0000,
++        },
++        'd_init': 0,
++        'page_tables': [],
++    },
++    'intr_after_int286_r3': {
++        'asm': 'intr_after_int286_r3.asm',
++        'start_mode': 'real',
++        'cr0': 0x00000000,
++        'cr3': 0x00000000,
++        'eip': 0x00000000,
++        'initial_selectors': {
++            'DS': 0x0000,
++            'SS': 0x0000,
++            'ES': 0x0000,
++            'FS': 0x0000,
++            'GS': 0x0000,
++        },
++        'd_init': 0,
++        'page_tables': [],
++    },
+     'intr_pop_esp': {
+         'asm': 'intr_pop_esp.asm',
+         'start_mode': 'real',
