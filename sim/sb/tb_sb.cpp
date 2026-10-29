@@ -399,6 +399,29 @@ static void sb16_tests()
 	check(rd(0xa) == 0xff, "the speaker on after reset");
 	check_copyright();
 
+	// ---- the ASP's interface (no chip; DOSBox's answers): the parameters
+	// taken (not run as commands), 0Eh/0Fh a register, 83h toggling on a
+	// read while 04h's mode is F1h, 08h 03h, F9h
+	dsp(0x0e); dsp(0x83); dsp(0x55);
+	dsp(0x0f); dsp(0x83);
+	check(rd(0xa) == 0x55, "0Eh/0Fh: ASP register 83h");
+	dsp(0x04); dsp(0xf1);
+	dsp(0x0f); dsp(0x83);
+	uint8_t t1 = rd(0xa);
+	dsp(0x0f); dsp(0x83);
+	uint8_t t2 = rd(0xa);
+	check(t1 == 0xaa && t2 == 0x55, "04h F1h: 83h toggles on each read");
+	dsp(0x04); dsp(0x00);
+	dsp(0x08); dsp(0x03);
+	check(rd(0xa) == 0x18, "08h 03h: 18h");
+	dsp(0xf9); dsp(0x0f);
+	check(rd(0xa) == 0x07, "F9h 0Fh: 07h");
+	dsp(0x05); dsp(0xf2); dsp(0xe3);
+	check(!(rd(0xe) & 0x80) && !t->irq, "05h: its F2h/E3h parameters taken, not run");
+	dsp(0xe1);
+	v1 = rd(0xa), v2 = rd(0xa);
+	check(v1 == 4 && v2 == 5, "the DSP in step after them (E1h)");
+
 	// ---- the mixer's setup and status registers
 	check(mixer_rd(0x80) == 0x02, "80h: IRQ 5");
 	check(mixer_rd(0x81) == 0x22, "81h: DMA 1 and 5");

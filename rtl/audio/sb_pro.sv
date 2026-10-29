@@ -15,7 +15,9 @@
 // acknowledge a read of 2xFh), the mixer's 5-bit volumes (30h-35h; the
 // Pro's registers map onto them), its output gain (41h/42h), the interrupt
 // and DMA setup (80h/81h, read only: the wiring, IRQ 5, DMA 1 and 5) and
-// the interrupt status (82h). The Pro's commands work as before.
+// the interrupt status (82h), and the ASP's (CSP's) interface without the
+// chip (04h, 05h, 08h, 0Eh, 0Fh, F9h as DOSBox answers them). The Pro's
+// commands work as before.
 //
 // Not modelled yet: ADPCM (the commands take their bytes at the rate and
 // raise their interrupts, the output stays silent), recording (the ADC
@@ -121,6 +123,17 @@ module sb_pro #(
     logic signed [15:0] dac_l, dac_r;   // the DAC, signed 16-bit
     logic        chan;                  // stereo: the next sample is right
 
+    // SB16: the ASP's registers (0Eh/0Fh), as DOSBox has them: no ASP
+    // chip, but a driver's probe gets answers (Windows 95's SB16.VXD waited
+    // for ever for 0Fh's byte, taking its parameters for commands)
+    logic [7:0] asp_regs [256];
+    logic       asp_init;                // 04h's mode F1h set: 83h reads toggle
+    initial begin
+        for (int i = 0; i < 256; i++)
+            asp_regs[i] = 0;
+        asp_init = 0;
+    end
+
     // Mixer: the Pro's (CT1345), the SB16's (CT1745, 30h-47h)
     logic [7:0] mix_idx;
     logic [7:0] mx_voice, mx_mic, mx_in, mx_out, mx_master, mx_fm, mx_cd, mx_line;
@@ -184,6 +197,9 @@ module sb_pro #(
             8'h14, 8'h16, 8'h17, 8'h24, 8'h48, 8'h74, 8'h75, 8'h76, 8'h77,
             8'h80: return 2'd2;
             8'h41, 8'h42: return SB16 ? 2'd2 : 2'd0;
+            // SB16: the ASP's (CSP's) interface
+            8'h04, 8'h08, 8'h0f, 8'hf9: return SB16 ? 2'd1 : 2'd0;
+            8'h05, 8'h0e: return SB16 ? 2'd2 : 2'd0;
             8'hb?, 8'hc?: return SB16 ? 2'd3 : 2'd0;
             default: return 2'd0;
         endcase
@@ -352,6 +368,19 @@ module sb_pro #(
                     if (need == 0 ? params(wdata) == 0 : got + 1'b1 == need) begin
                         need <= 0;
                         unique casez (c)
+                            // 04h: the SB16's ASP mode; the Pro's status
+                            8'h04: if (SB16) asp_init <= (wdata & 8'hf1) == 8'hf1;
+                                   else push(8'h7b);
+                            8'h05: ;                    // ASP codec parameter
+                            8'h08: if (SB16 && wdata == 8'h03) push(8'h18);    // ASP version
+                            8'h0e: if (SB16) asp_regs[p0] <= wdata;
+                            8'h0f: if (SB16) begin
+                                if (asp_init && wdata == 8'h83) begin
+                                    asp_regs[8'h83] <= ~asp_regs[8'h83];
+                                    push(~asp_regs[8'h83]);
+                                end else
+                                    push(asp_regs[wdata]);
+                            end
                             8'h10: begin dac_l <= s8(wdata, 0); dac_r <= s8(wdata, 0); end
                             8'h14: start({wdata, p0}, 0, 0, 0, 0, 2'd0);
                             8'h16, 8'h17: start({wdata, p0}, 0, 0, 0, 0, 2'd3);
@@ -408,6 +437,14 @@ module sb_pro #(
                             8'hf2: irq8 <= 1;
                             8'hf3: if (SB16) irq16 <= 1;
                             8'hf8: push(8'h00);
+                            // F9h: what the ASP's driver expects (DOSBox)
+                            8'hf9: if (SB16)
+                                unique case (wdata)
+                                    8'h0e: push(8'hff);
+                                    8'h0f: push(8'h07);
+                                    8'h37: push(8'h38);
+                                    default: push(8'h00);
+                                endcase
                             default: ;
                         endcase
                     end
