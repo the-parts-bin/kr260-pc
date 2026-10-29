@@ -10,3 +10,9 @@ label linux
   initrd /rootfs.cpio.gz
   append console=ttyPS1,115200
 __EOF
+
+# The image's version for the menu (kr260-ui): the repository's commit
+# (-dirty: with changes not committed) and the build time
+repo="${BR2_EXTERNAL_KR260_PATH}/../.."
+printf '%s %s\n' "$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)" \
+	"$(date '+%Y-%m-%d %H:%M')" > "${TARGET_DIR}/etc/pc-version"

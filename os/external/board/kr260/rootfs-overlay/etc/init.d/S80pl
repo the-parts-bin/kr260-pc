@@ -41,6 +41,10 @@ select_bitstream() {
 		fi
 	fi
 	ln -sf "$bit" $fw/core.bin
+	# What was loaded, for the menu (kr260-ui): the file, the start of its
+	# MD5, its date
+	printf '%s %s %s\n' "$bit" "$(md5sum < "$bit" | cut -c1-8)" \
+		"$(date -r "$bit" '+%Y-%m-%d %H:%M')" > /run/pc-bitstream
 }
 
 # The pcshell driver binds to the overlay's node (udev loads the module)

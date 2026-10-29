@@ -405,6 +405,22 @@ struct PcMenu {
 	Disks disks;
 	std::vector<std::string> floppy_images;     // paths in IMAGE_DIR
 	bool was_open = false;
+	std::string bitstream;                      // what S80pl loaded: file, MD5, date
+	std::string os_version;                     // the image's commit and build time
+
+	static std::string first_line(const char *path)
+	{
+		char buf[256] = "";
+		if (FILE *f = std::fopen(path, "r")) {
+			if (!std::fgets(buf, sizeof buf, f))
+				buf[0] = 0;
+			std::fclose(f);
+		}
+		std::string s = buf;
+		while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+			s.pop_back();
+		return s;
+	}
 
 	static std::string base_name(const std::string &path)
 	{
@@ -446,6 +462,8 @@ struct PcMenu {
 			scan();
 			machines.status.clear();
 			link.clear_error();
+			bitstream = first_line("/run/pc-bitstream");
+			os_version = first_line("/etc/pc-version");
 			ImGui::SetNextWindowFocus();
 		}
 		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
@@ -514,6 +532,15 @@ struct PcMenu {
 		}
 		if (!link.last_error().empty())
 			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", link.last_error().c_str());
+
+		// Which bitstream and image run (the bitstream's path shortened to
+		// its file name)
+		ImGui::Text("Bitstream");
+		ImGui::SameLine(label_w);
+		ImGui::TextDisabled("%s", bitstream.empty() ? "(unknown)" : base_name(bitstream).c_str());
+		ImGui::Text("Image");
+		ImGui::SameLine(label_w);
+		ImGui::TextDisabled("%s", os_version.empty() ? "(unknown)" : os_version.c_str());
 
 		ImGui::Separator();
 		if (ImGui::Button("Back to the PC (Menu key)"))
