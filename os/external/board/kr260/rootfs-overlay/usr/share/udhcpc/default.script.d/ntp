@@ -1,0 +1,14 @@
+#!/bin/sh
+#
+# A lease while the clock still says 1970: ntpd again (S45ntp). ntpd looks
+# its servers up once, as it starts; started before any lease (the ports
+# come up a few seconds into the boot), it stays without them and the
+# clock in 1970.
+#
+case "$1" in
+bound|renew)
+	if [ "$(date +%Y)" -lt 2021 ] && [ -x /etc/init.d/S45ntp ]; then
+		/etc/init.d/S45ntp restart >/dev/null 2>&1
+	fi
+	;;
+esac
