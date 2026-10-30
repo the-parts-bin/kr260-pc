@@ -12,6 +12,7 @@ module tb_shell (
     input  wire         resetn,
     input  wire         dp_ref_clk,
     input  wire         m_clk,
+    input  wire         m_ilace,        // the machine's test card interlaced
 
     input  wire  [12:0] s_axi_awaddr,
     input  wire         s_axi_awvalid,
@@ -75,7 +76,7 @@ module tb_shell (
         .h_sync_start(656), .h_sync_end(752),
         .v_total(525), .v_active(480), .v_blank_start(488), .v_blank_end(517),
         .v_sync_start(490), .v_sync_end(492),
-        .hs_neg(1'b1), .vs_neg(1'b1), .border(24'haa0000),
+        .hs_neg(1'b1), .vs_neg(1'b1), .border(24'haa0000), .interlace(m_ilace),
         .ce(m_ce), .hs(m_hs), .vs(m_vs), .blank(m_blank), .rgb(m_rgb)
     );
 

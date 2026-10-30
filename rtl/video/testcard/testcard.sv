@@ -29,6 +29,7 @@ module testcard (
     input  wire         hs_neg,             // syncs active low
     input  wire         vs_neg,
     input  wire  [23:0] border,
+    input  wire         interlace,          // fields of v_total lines, woven (a test of the capture's)
 
     output logic        ce,
     output logic        hs,
@@ -52,6 +53,9 @@ module testcard (
     logic  [7:0] bar_cnt;
     logic [11:0] sq_x;              // moving square
     logic [10:0] sq_y;
+    logic        field;             // interlaced: field 1 draws the odd rows
+    wire  [11:0] r = interlace ? {v, field} : {1'b0, v};       // the row drawn
+    wire  [11:0] r_active = interlace ? {v_active, 1'b0} : {1'b0, v_active};
 
     wire h_end = h == h_total - 1'b1;
     always_ff @(posedge clk) begin
@@ -66,9 +70,12 @@ module testcard (
             if (h_end) begin
                 if (v == v_total - 1'b1) begin
                     v <= 0;
-                    sq_x <= sq_x + 17 >= h_active ? 0 : sq_x + 1'b1;
-                    if (sq_x + 17 >= h_active)
-                        sq_y <= sq_y + 33 >= v_active ? 0 : sq_y + 16;
+                    field <= interlace && !field;
+                    if (!interlace || field) begin
+                        sq_x <= sq_x + 17 >= h_active ? 0 : sq_x + 1'b1;
+                        if (sq_x + 17 >= h_active)
+                            sq_y <= sq_y + 33 >= v_active ? 0 : sq_y + 16;
+                    end
                 end else begin
                     v <= v + 1'b1;
                 end
@@ -81,6 +88,7 @@ module testcard (
             bar_cnt <= 0;
             sq_x <= 1;
             sq_y <= 1;
+            field <= 0;
         end
     end
 
@@ -92,27 +100,31 @@ module testcard (
 
     logic [23:0] c;
     always_comb begin
-        if (h == 0 || v == 0 || h == h_active - 1'b1 || v == v_active - 1'b1)
+        if (h == 0 || r == 0 || h == h_active - 1'b1 || r == r_active - 1'b1)
             c = 24'hffffff;
-        else if (h >= sq_x && h < sq_x + 16 && v >= sq_y && v < sq_y + 16)
+        else if (h >= sq_x && h < sq_x + 16 && r >= 12'(sq_y) && r < 12'(sq_y) + 16)
             c = 24'hff4000;
-        else if (v < v_active / 2)
+        else if (r < r_active / 2)
             // The 16 CGA colours: RGBI, brown instead of dark yellow
             c = bar == 6 ? 24'haa5500 :
                 {bar[2] ? (bar[3] ? 8'hff : 8'haa) : (bar[3] ? 8'h55 : 8'h00),
                  bar[1] ? (bar[3] ? 8'hff : 8'haa) : (bar[3] ? 8'h55 : 8'h00),
                  bar[0] ? (bar[3] ? 8'hff : 8'haa) : (bar[3] ? 8'h55 : 8'h00)};
-        else if (h[10:0] == v - v_active / 2)
+        else if (h == r - r_active / 2)
             c = 24'h00ff00;
         else
-            c = (h[3] ^ v[3]) ? 24'h808080 : 24'h202020;
+            c = (h[3] ^ r[3]) ? 24'h808080 : 24'h202020;
     end
 
     always_ff @(posedge clk) begin
         ce <= tick;
         if (tick) begin
             hs <= (h >= h_sync_start && h < h_sync_end) ^ hs_neg;
-            vs <= (v >= v_sync_start && v < v_sync_end) ^ vs_neg;
+            // Interlaced: the vsync ending field 0 half a line late
+            if (interlace && !field && h < h_total >> 1)
+                vs <= (v > v_sync_start && v <= v_sync_end) ^ vs_neg;
+            else
+                vs <= (v >= v_sync_start && v < v_sync_end) ^ vs_neg;
             blank <= h_blk || v_blk;
             rgb <= (h_blk || v_blk) ? 24'd0 : (h_act && v_act) ? c : border;
         end

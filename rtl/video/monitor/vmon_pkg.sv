@@ -1,6 +1,6 @@
 // Virtual monitor: shared frame buffer layout.
 //
-// The capture side writes each frame into one of three buffers in DDR,
+// The capture side writes each frame into one of four buffers in DDR,
 // starting at the frame buffer base:
 //
 //   buffer b, line y, pixel x  at  base + b*BUF_BYTES + y*STRIDE + x*4
@@ -12,7 +12,7 @@ package vmon_pkg;
     localparam int MAX_H     = 1024;            // captured lines per frame
     localparam int STRIDE    = MAX_W * 4;       // 8 KiB per line
     localparam int BUF_BYTES = STRIDE * MAX_H;  // 8 MiB per buffer
-    localparam int NBUF      = 3;
+    localparam int NBUF      = 4;
     localparam int FB_BYTES  = BUF_BYTES * NBUF;
 
     localparam int WORDS     = MAX_W / 4;       // 128-bit words per line

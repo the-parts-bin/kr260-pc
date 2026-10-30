@@ -217,20 +217,39 @@ static int dump(const char *file)
 		fprintf(stderr, "buffer %u outside the mapping\n", b);
 		return 1;
 	}
+	/* A copy with the capture paused: reading 2 MB here takes longer than
+	 * the capture takes to reuse the buffer, and a moving picture's dump
+	 * would mix frames (the scanout keeps showing the frame it has) */
+	uint8_t *copy = malloc((size_t)h * STRIDE);
+	if (!copy) {
+		perror("malloc");
+		return 1;
+	}
+	uint32_t ctrl = rd(REG_CTRL);
+	wr(REG_CTRL, ctrl & ~1u);
+	usleep(30000);                  /* the line in flight written */
+	/* (aligned 64-bit reads: the mapping is device memory) */
+	const volatile uint64_t *src = (const volatile uint64_t *)(buf + (size_t)b * BUF_BYTES);
+	uint64_t *dst = (uint64_t *)copy;
+	for (size_t i = 0; i < (size_t)h * STRIDE / 8; i++)
+		dst[i] = src[i];
+	wr(REG_CTRL, ctrl);
 	FILE *f = fopen(file, "wb");
 	if (!f) {
 		perror(file);
+		free(copy);
 		return 1;
 	}
 	fprintf(f, "P6\n%u %u\n255\n", w, h);
 	for (unsigned y = 0; y < h; y++) {
-		const uint8_t *p = buf + (size_t)b * BUF_BYTES + (size_t)y * STRIDE;
+		const uint8_t *p = copy + (size_t)y * STRIDE;
 		for (unsigned x = 0; x < w; x++, p += 4) {
 			uint8_t rgb[3] = { p[2], p[1], p[0] };
 			fwrite(rgb, 1, 3, f);
 		}
 	}
 	fclose(f);
+	free(copy);
 	printf("%s: %u x %u from buffer %u\n", file, w, h, b);
 	return 0;
 }

@@ -13,8 +13,9 @@
 #   make shell       platform shell: test card -> capture -> DDR -> scanout,
 #                    with the shell's own test card (out/shell/tc) and with
 #                    an external raster in another clock domain
-#                    (out/shell/ext); writes PNGs of the DP output frames and
-#                    the frame buffers
+#                    (out/shell/ext), and that interlaced, woven by the
+#                    capture (out/shell/ilace); writes PNGs of the DP output
+#                    frames and the frame buffers
 #   make cpu8088 [OPS="00 01 ..."] [N=200]
 #                    SingleStepTests 8088 suite on MCL86 (register level),
 #                    N tests per opcode (all opcodes if OPS is not given)
@@ -36,6 +37,9 @@
 #                    VGA memory paths, its registers and DAC
 #   make vga-display the VGA's picture against MartyPC's in modes 13h, 12h and
 #                    3 (out/vga)
+#   make et-display the ET4000's picture in the Tseng BIOS's SVGA modes (640x480
+#                    and 800x600 256 colours, 800x600 High Color, 1024x768
+#                    interlaced) dot for dot, idle and under CPU accesses
 #   make ega-display the EGA's picture against MartyPC's in modes 10h, 0Dh,
 #                    4 and 3
 #   make xt-ega      the XT machine with the EGA (HAS_EGA): GLaBIOS runs a test
@@ -121,7 +125,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: serial sb net pnp l2 at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: et-display serial sb net pnp l2 at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -129,8 +133,8 @@ obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 		$(SHELL_RTL) shell/tb_shell.cpp -o Vtb_shell
 
 shell: obj/shell/Vtb_shell
-	for t in tc ext; do \
-		mkdir -p out/shell/$$t && obj/shell/Vtb_shell $$t 4 out/shell/$$t || exit 1; \
+	for t in tc ext ilace; do \
+		mkdir -p out/shell/$$t && obj/shell/Vtb_shell $$t $$([ $$t = ilace ] && echo 10 || echo 4) out/shell/$$t || exit 1; \
 		for f in out/shell/$$t/*.ppm; do convert "$$f" "$${f%.ppm}.png" && rm "$$f"; done; \
 	done
 
@@ -234,6 +238,15 @@ vga-display: obj/vgad/Vega $(FONT)
 	obj/vgad/Vega --mode 13 --out out/vga
 	obj/vgad/Vega --mode 12 --out out/vga
 	obj/vgad/Vega --mode 3 --font $(FONT) --out out/vga
+
+obj/etd/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_et_disp.cpp
+	mkdir -p obj/etd
+	$(VERILATOR) $(VFLAGS) -GVGA=1 -GET4000=1 --top-module ega -Mdir obj/etd $(ROOT)/rtl/video/ega/ega.sv \
+		ega/tb_et_disp.cpp -o Vega
+
+et-display: obj/etd/Vega
+	mkdir -p out/et
+	for m in 2e 30 30hi 38; do obj/etd/Vega --mode $$m --out out/et || exit 1; done
 
 obj/egad/Vega: $(ROOT)/rtl/video/ega/ega.sv ega/tb_ega_disp.cpp $(MARTY_LIB)
 	mkdir -p obj/egad

@@ -114,6 +114,7 @@ module shell_regs #(
     input  wire   [7:0] mach_peek_data,
     output logic [11:0] out_x0, out_w,
     output logic [10:0] out_y0, out_h,
+    output logic  [1:0] out_filter,         // 0 sharp bilinear, 1 bilinear, 2 nearest
     output logic [31:0] tc_dot,
     output logic [11:0] tc_h_total, tc_h_active, tc_h_blank_start, tc_h_blank_end,
     output logic [11:0] tc_h_sync_start, tc_h_sync_end,
@@ -136,6 +137,8 @@ module shell_regs #(
     input  wire  [31:0] m_frames, m_overruns,
     input  wire  [31:0] out_frames,             // other clock domain, debug only
     input  wire  [31:0] out_underruns,
+    input  wire  [31:0] raster_checked,    // frames checked across the machine's raster crossing
+    input  wire  [31:0] raster_bad,        //  and those that differed
 
     // Host <-> machine byte channels
     output logic  [1:0] chan_in_push,
@@ -245,6 +248,7 @@ module shell_regs #(
             10'h006: scratch <= s_axi_wdata;
             10'h010: {out_w, out_x0} <= {s_axi_wdata[27:16], s_axi_wdata[11:0]};
             10'h011: {out_h, out_y0} <= {s_axi_wdata[26:16], s_axi_wdata[10:0]};
+            10'h014: out_filter <= s_axi_wdata[1:0];
             10'h018: tc_dot <= s_axi_wdata;
             10'h019: {tc_h_active, tc_h_total} <= {s_axi_wdata[27:16], s_axi_wdata[11:0]};
             10'h01a: {tc_h_blank_end, tc_h_blank_start} <= {s_axi_wdata[27:16], s_axi_wdata[11:0]};
@@ -285,6 +289,7 @@ module shell_regs #(
             out_w <= 1440;
             out_y0 <= 0;
             out_h <= 1080;
+            out_filter <= 0;
             // IBM CGA, 80 columns: 14.31818 MHz, 912 x 262, 640 x 200
             // active with a 56-pixel/24-line border around it
             tc_dot <= 32'd614959217;    // 14.31818 / 100 * 2^32
@@ -340,6 +345,9 @@ module shell_regs #(
             10'h011: s_axi_rdata <= {5'd0, out_h, 5'd0, out_y0};
             10'h012: s_axi_rdata <= out_frames;
             10'h013: s_axi_rdata <= out_underruns;
+            10'h014: s_axi_rdata <= {30'd0, out_filter};
+            10'h015: s_axi_rdata <= raster_checked;
+            10'h016: s_axi_rdata <= raster_bad;
             10'h018: s_axi_rdata <= tc_dot;
             10'h019: s_axi_rdata <= {4'd0, tc_h_active, 4'd0, tc_h_total};
             10'h01a: s_axi_rdata <= {4'd0, tc_h_blank_end, 4'd0, tc_h_blank_start};

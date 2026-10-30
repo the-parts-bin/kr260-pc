@@ -12,9 +12,13 @@
 // Sync polarities are detected like a monitor does: the active level of a
 // sync is the one it spends less time in.
 //
-// Completed frames are published (pub_*) with triple buffering: capture never
-// writes the buffer last published or the one scanout reports it is reading
-// (rd_buf, from the scanout clock domain).
+// Completed frames are published (pub_*) into four buffers: capture never
+// writes the one scanout reports it is reading (rd_buf, from the scanout
+// clock domain), the one last published, nor the one published before that:
+// scanout takes the latest it has heard of at its vsync, and its report of
+// taking the one before a new publication may still be on its way (with
+// three buffers capture then wrote into the frame being shown: on a changing
+// picture, wrong scanlines).
 `default_nettype none
 
 module vmon_capture
@@ -142,6 +146,16 @@ module vmon_capture
     // Frame end (at the first line start after the vsync leading edge)
     wire frame_end = h_lead && (v_pending || v_lead);
 
+    // Interlace, as a monitor sees it: the vsync leading edge in mid-line
+    // (between a quarter and three quarters of the line) every other field.
+    // Field 1 (vsync mid-line) is the lower one: its lines go between field
+    // 0's, into the same buffer, published once both are in.
+    logic        vs_mid, vs_mid_prev;   // this and the last field's vsync mid-line
+    logic        ilace;                 // the fields alternate
+    logic        fld;                   // the field being captured
+    wire  [11:0] q1 = m_htotal >> 2;
+    wire  [11:0] q3 = m_htotal - (m_htotal >> 2);
+
     // ---------------------------------------------------------------------
     // Line buffer: two halves of WORDS x 128 bit, filled by the raster side
     // and drained by the AXI writer
@@ -178,12 +192,13 @@ module vmon_capture
     logic [10:0] lines_done;
     logic [24:0] idle_clocks;           // since the last frame end
 
-    function automatic logic [1:0] free_buf(logic [1:0] a, logic [1:0] b);
+    function automatic logic [1:0] free_buf(logic [1:0] a, logic [1:0] b, logic [1:0] c);
         for (int i = 0; i < NBUF; i++)
-            if (2'(i) != a && 2'(i) != b)
+            if (2'(i) != a && 2'(i) != b && 2'(i) != c)
                 return 2'(i);
         return 0;
     endfunction
+    logic  [1:0] last_pub;              // the buffer published last
 
     // Scanout's buffer, from its clock domain
     logic rd_pulse;
@@ -213,8 +228,10 @@ module vmon_capture
             end
         end
 
-        if (v_lead)
+        if (v_lead) begin
             v_pending <= 1;
+            vs_mid <= hcnt > q1 && hcnt < q3;
+        end
 
         // Pack pixels into words
         if (cap_px) begin
@@ -255,12 +272,18 @@ module vmon_capture
                     default: lbuf[{wsel, wword}] <= {32'd0, pack[95:0]};
                     endcase
                 end
-                if (dma_busy || dma_start) begin
+                // (A line with no pixel in the window, as right after a mode
+                // change, goes nowhere: an empty burst announced 256 beats,
+                // sent 32 and waited for ever on the write response, and
+                // every line after it was dropped until a reset)
+                if (wword == 0 && pack_n == 0) begin
+                    ;
+                end else if (dma_busy || dma_start) begin
                     m_overruns <= m_overruns + 1'b1;
                 end else begin
                     dma_start <= 1;
                     dma_sel <= wsel;
-                    dma_line <= vy[9:0];
+                    dma_line <= ilace ? {vy[8:0], fld} : vy[9:0];
                     dma_words <= 10'(wword) + (pack_n != 0);
                     dma_buf <= wbuf;
                     wsel <= !wsel;
@@ -274,6 +297,11 @@ module vmon_capture
                 vcnt <= vcnt + 1'b1;
 
             if (frame_end) begin
+                // synthesis translate_off
+                if ($test$plusargs("captrace"))
+                    $display("CAP frame_end vs_mid=%0d ilace=%0d fld=%0d vcnt=%0d f_vfirst=%0d f_vlast=%0d win_v0=%0d lines_done=%0d",
+                             vs_mid, ilace, fld, vcnt, f_vfirst, f_vlast, win_v0, lines_done);
+                // synthesis translate_on
                 v_pending <= 0;
                 m_vtotal <= vcnt + 1'b1;
                 m_frame_period <= frame_clocks;
@@ -295,13 +323,19 @@ module vmon_capture
                 m_hstart <= win_h0;
                 m_vstart <= win_v0;
 
-                // Publish the finished frame, continue in a free buffer
-                if (enable && win_w != 0 && lines_done != 0) begin
+                // The next field: the vsync just seen tells which
+                ilace <= vs_mid != vs_mid_prev;
+                vs_mid_prev <= vs_mid;
+                fld <= vs_mid;
+                // Publish the finished frame (interlaced: once field 1 is
+                // in, at twice the height), continue in a free buffer
+                if (enable && win_w != 0 && lines_done != 0 && (!ilace || fld)) begin
                     publish  <= 1;
                     done_buf <= wbuf;
                     done_w   <= win_w;
-                    done_h   <= lines_done;
-                    wbuf     <= free_buf(wbuf, rbuf);
+                    done_h   <= ilace ? 11'(lines_done << 1) : lines_done;
+                    wbuf     <= free_buf(wbuf, rbuf, last_pub);
+                    last_pub <= wbuf;
                 end
                 lines_done <= 0;
             end
@@ -326,7 +360,8 @@ module vmon_capture
             l_any <= 0; f_any <= 0;
             win_h0 <= 0; win_w <= 0; win_v0 <= 0; win_h <= 0;
             wsel <= 0; wword <= 0; pack_n <= 0;
-            wbuf <= 0; rbuf <= 2; publish <= 0; lines_done <= 0;
+            wbuf <= 0; rbuf <= 2; last_pub <= 3; publish <= 0; lines_done <= 0;
+            vs_mid <= 0; vs_mid_prev <= 0; ilace <= 0; fld <= 0;
             pub_toggle <= 0; pub_valid <= 0; pub_buf <= 0; pub_w <= 0; pub_h <= 0;
             m_htotal <= 0; m_vtotal <= 0; m_hstart <= 0; m_vstart <= 0;
             m_line_period <= 0; m_frame_period <= 0;
@@ -368,7 +403,7 @@ module vmon_capture
 
         case (ws)
         W_IDLE:
-            if (dma_start) begin
+            if (dma_start && dma_words != 0) begin
                 m_axi_awaddr <= fb_base + AW'(line_offset(dma_buf, dma_line));
                 rem  <= dma_words;
                 rsel <= dma_sel;

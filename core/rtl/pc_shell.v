@@ -201,6 +201,7 @@ module pc_shell (
     wire        cap_en, scan_en, tc_en;
     wire [39:0] fb_base;
     wire [11:0] out_x0, out_w;
+    wire  [1:0] out_filter;
     wire [10:0] out_y0, out_h;
     wire [31:0] tc_dot;
     wire [11:0] tc_h_total, tc_h_active, tc_h_blank_start, tc_h_blank_end;
@@ -247,6 +248,7 @@ module pc_shell (
     wire [95:0] blk_resp;
     wire  [9:0] blk_addr;
     wire        x_ce, x_hs, x_vs, x_blank, x_overflow;
+    wire [31:0] x_checked, x_bad;      // frames compared across the crossing, and differing
     wire [23:0] x_rgb;
 
     shell_regs regs (
@@ -260,7 +262,7 @@ module pc_shell (
         .cap_en(cap_en), .scan_en(scan_en), .tc_en(tc_en), .fb_base(fb_base),
         .mem_base(mem_base),
         .mach_peek_addr(mach_peek_addr), .mach_peek_data(mach_peek_data),
-        .out_x0(out_x0), .out_w(out_w), .out_y0(out_y0), .out_h(out_h),
+        .out_x0(out_x0), .out_w(out_w), .out_y0(out_y0), .out_h(out_h), .out_filter(out_filter),
         .tc_dot(tc_dot),
         .tc_h_total(tc_h_total), .tc_h_active(tc_h_active),
         .tc_h_blank_start(tc_h_blank_start), .tc_h_blank_end(tc_h_blank_end),
@@ -270,7 +272,7 @@ module pc_shell (
         .tc_v_sync_start(tc_v_sync_start), .tc_v_sync_end(tc_v_sync_end),
         .tc_hs_neg(tc_hs_neg), .tc_vs_neg(tc_vs_neg), .tc_border(tc_border),
         .sig_valid(pub_valid), .hs_pol(hs_pol), .vs_pol(vs_pol), .cap_buf(pub_buf),
-        .raster_overflow(x_overflow),
+        .raster_overflow(x_overflow), .raster_checked(x_checked), .raster_bad(x_bad),
         .cap_w(pub_w), .cap_h(pub_h),
         .m_htotal(m_htotal), .m_hstart(m_hstart), .m_vtotal(m_vtotal), .m_vstart(m_vstart),
         .m_line_period(m_line_period), .m_frame_period(m_frame_period),
@@ -400,7 +402,8 @@ module pc_shell (
         .src_blank(m_vid_blank), .src_rgb(m_vid_rgb),
         .clk(clk), .rst(rst || tc_en),
         .ce(x_ce), .hs(x_hs), .vs(x_vs), .blank(x_blank), .rgb(x_rgb),
-        .overflow(x_overflow)
+        .overflow(x_overflow),
+        .frames_checked(x_checked), .frames_bad(x_bad)
     );
 
     wire        r_ce    = tc_en ? t_ce    : x_ce;
@@ -418,7 +421,7 @@ module pc_shell (
         .v_total(tc_v_total), .v_active(tc_v_active),
         .v_blank_start(tc_v_blank_start), .v_blank_end(tc_v_blank_end),
         .v_sync_start(tc_v_sync_start), .v_sync_end(tc_v_sync_end),
-        .hs_neg(tc_hs_neg), .vs_neg(tc_vs_neg), .border(tc_border),
+        .hs_neg(tc_hs_neg), .vs_neg(tc_vs_neg), .border(tc_border), .interlace(1'b0),
         .ce(t_ce), .hs(t_hs), .vs(t_vs), .blank(t_blank), .rgb(t_rgb)
     );
 
@@ -440,7 +443,7 @@ module pc_shell (
     );
 
     vmon_scanout scan (
-        .clk(clk), .rst(rst), .fb_base(fb_base), .m_underruns(out_underruns),
+        .clk(clk), .rst(rst), .fb_base(fb_base), .m_late(out_underruns),
         .pub_toggle(pub_toggle), .pub_valid(pub_valid), .pub_buf(pub_buf),
         .pub_w(pub_w), .pub_h(pub_h),
         .rd_toggle(rd_toggle), .rd_buf(rd_buf),
@@ -448,7 +451,7 @@ module pc_shell (
         .m_axi_arvalid(m_axi_vid_arvalid), .m_axi_arready(m_axi_vid_arready),
         .m_axi_rdata(m_axi_vid_rdata), .m_axi_rvalid(m_axi_vid_rvalid),
         .m_axi_rready(m_axi_vid_rready),
-        .vclk(vid_clk), .enable(scan_en),
+        .vclk(vid_clk), .enable(scan_en), .filter(out_filter),
         .out_x0(out_x0), .out_w(out_w), .out_y0(out_y0), .out_h(out_h),
         .v_frames(out_frames),
         .hs_i(vid_hs_i), .vs_i(vid_vs_i), .de_i(vid_de_i), .pix_i(vid_pixel_i),

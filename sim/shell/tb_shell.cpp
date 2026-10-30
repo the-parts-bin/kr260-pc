@@ -7,6 +7,8 @@
 // tc:  the shell's own test card (CGA timing, 100 MHz clock domain)
 // ext: the machine raster input, from a test card in a 57.27 MHz domain
 //      (VGA 640x480 timing), through the clock domain crossing
+// ilace: the same, interlaced: fields of that timing, the one ending field 0
+//      with its vsync half a line late; the capture weaves them (994 lines)
 
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +30,7 @@ constexpr uint64_t M_HALF_PS = 8730;    // 57.27 MHz
 constexpr uint64_t FB_BASE = 0x60000000;
 constexpr int STRIDE = 8192;
 constexpr int BUF_BYTES = STRIDE * 1024;
-constexpr int NBUF = 3;
+constexpr int NBUF = 4;
 
 // Register offsets (core/rtl/shell_regs.sv)
 enum : uint32_t {
@@ -55,6 +57,7 @@ public:
 		top_.clk = 0;
 		top_.dp_ref_clk = 0;
 		top_.m_clk = 0;
+		top_.m_ilace = 0;
 		top_.resetn = 0;
 		top_.eval();
 	}
@@ -93,6 +96,8 @@ public:
 		while (cycle_ < target)
 			step();
 	}
+
+	void interlace(bool on) { top_.m_ilace = on; }
 
 	void reset()
 	{
@@ -392,11 +397,13 @@ int test_channels(Harness &h)
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
-	bool ext = argc > 1 && !strcmp(argv[1], "ext");
+	bool ilace = argc > 1 && !strcmp(argv[1], "ilace");
+	bool ext = ilace || (argc > 1 && !strcmp(argv[1], "ext"));
 	int frames = argc > 2 ? atoi(argv[2]) : 4;
 	std::string outdir = argc > 3 ? argv[3] : ".";
 
 	Harness h(outdir);
+	h.interlace(ilace);
 	h.reset();
 
 	int fail = check("ID", h.read(REG_ID), 0x50435348);
@@ -425,7 +432,8 @@ int main(int argc, char **argv)
 		// VGA 640x480 plus an 8-pixel border: 656 x 497 visible (the last
 		// line holds only the left border of active line 487, which follows
 		// its hsync), 800 x 525 total, active-low syncs
-		fail += check("CAP_SIZE", size, (497u << 16) | 656);
+		// (interlaced: the woven frame, twice the lines)
+		fail += check("CAP_SIZE", size, ((ilace ? 994u : 497u) << 16) | 656);
 		fail += check("CAP_TOTAL", h.read(REG_CAP_TOTAL), (525u << 16) | 800);
 		fail += check("CAP_ORIGIN", h.read(REG_CAP_ORIGIN), (26u << 16) | 136);
 		fail += check("STATUS", status & 0xf, 0x7);  // signal, -hsync, -vsync, no overflow
@@ -438,6 +446,13 @@ int main(int argc, char **argv)
 	}
 	fail += check("CAP_OVERRUNS", h.read(REG_CAP_OVERRUNS), 0);
 	fail += check("OUT_UNDERRUNS", h.read(REG_OUT_UNDERRUNS), 0);
+	if (ext) {
+		// The crossing's frame checksums: compared, none differing (the
+		// first may be partial)
+		uint32_t checked = h.read(0x054), bad = h.read(0x058);
+		printf("raster frames checked %u, differing %u\n", checked, bad);
+		fail += checked < 2 || bad > 1;
+	}
 	fail += h.mem_errors != 0;
 
 	for (int b = 0; b < NBUF; b++)
