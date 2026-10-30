@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk gamesdisk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -262,6 +262,28 @@ $(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
 	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN95\\SMARTDRV.EXE\r\nECHO Windows 95 OSR2: C:\\WIN95\\SETUP (product key: C:\\WIN95\\MSDNREAD.TXT)\r\n' > $(OUT)/win95disk/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --size $(WIN95DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win95disk/boot.bin \
 		$(addprefix $(OUT)/win95disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN95)
+
+# The games disk: MS-DOS 6.22 with HIMEM.SYS only (stage-games.sh), the
+# user's installed DOS games (DOSGAMES: a directory of game directories,
+# Ultima VII and Serpent Isle), System Shock from Steam (SS1), DOOM and
+# Descent shareware and demos. 500 MB, as win95disk.
+DOSGAMES ?= $(HOME)/dos
+SS1 ?= $(HOME)/.steam/steam/steamapps/common/SS1
+GAMESDISK_MB ?= 500
+GAMES_SOURCES := doom19s.zip desc14sw.zip udvd2.zip juice11.zip 2nd_real.zip unreal11.zip \
+	cd2-trn.zip heartq.zip emf_vrs2.zip nooonstf.zip
+
+gamesdisk: $(OUT)/gamesdisk.img
+
+$(addprefix $(CACHE)/sources/,$(GAMES_SOURCES)):
+	$(ROOT)/scripts/fetch.sh sources/$(notdir $@)
+
+$(OUT)/gamesdisk.img: mkdosimg.py stage-games.sh $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS \
+		$(addprefix $(CACHE)/sources/,$(GAMES_SOURCES))
+	test -d $(SS1)/SSHOCK || { echo "no System Shock at SS1=$(SS1)"; exit 1; }
+	./stage-games.sh $(CACHE) $(OUT)/dos622 $(DOSGAMES) $(SS1) $(OUT)/games
+	python3 -I mkdosimg.py $@ --size $(GAMESDISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/games/boot.bin \
+		$(addprefix $(OUT)/games/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT GAMES.TXT DOS GAMES DEMOS)
 
 mph: $(OUT)/8088mph.img
 
