@@ -275,7 +275,15 @@ module at_machine #(
     logic        intr;
     logic  [3:0] queue_count;
     logic        stall_tick;
-    logic        kbc_reset, a20;
+    logic        kbc_reset, a20_kbc;
+    // A20 as the CPU and the decode see it: the gate (the keyboard
+    // controller's), held open from a CPU reset to the first memory cycle
+    // below 1 MB (after the BIOS's far jump from the reset vector), as
+    // chipsets do. The reset vector is at the top of memory (FFFFF0), and a
+    // reset by the keyboard controller (Windows' restart) leaves the gate as
+    // it was: masked, the CPU would start at EFFFF0, in RAM.
+    logic        a20_hold;
+    wire         a20 = a20_kbc || a20_hold;
     logic        dma_hrq, dma_hlda;
     // The coprocessor's error (FERR#) and the AT's answer to it (IGNNE#)
     logic        fpu_ferr, fpu_ignne;
@@ -285,6 +293,18 @@ module at_machine #(
     logic        cpu_shutdown;      // a triple fault: resets the CPU, as the AT's logic did
     wire         cpu_rst = rst || cpu_rst_cnt != 0;
 
+    // synthesis translate_off
+    logic cpu_rst_d;
+    always @(posedge clk) begin
+        cpu_rst_d <= cpu_rst;
+        if (kbc_reset)
+            $display("%0t: CPU RESET by the keyboard controller", $time);
+        if (cpu_shutdown)
+            $display("%0t: CPU RESET by a shutdown", $time);
+        if (cpu_rst_d && !cpu_rst && !rst)
+            $display("%0t: CPU RESET over", $time);
+    end
+    // synthesis translate_on
     always_ff @(posedge clk)
         if (rst)
             cpu_rst_cnt <= 0;
@@ -435,6 +455,11 @@ module at_machine #(
     wire is_io   = bus_status == ST_IOR || bus_status == ST_IOW;
     wire is_mem  = bus_status == ST_MEMR || bus_status == ST_MEMW || bus_status == ST_CODE;
     wire is_inta = bus_status == ST_INTA;
+    always_ff @(posedge clk)
+        if (cpu_rst)
+            a20_hold <= 1;
+        else if (bus_valid && is_mem && address[23:20] == 4'h0)
+            a20_hold <= 0;
     logic vga_mem_sel;
     localparam int EXT_BYTES = EXT_KB * 1024;
     localparam int EXT_MAX_KB = EXT_KB + DDR_KB;
@@ -940,7 +965,7 @@ module at_machine #(
         .wdata(wr_byte), .rdata(kbc_q),
         .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .aux_valid(mouse_valid && mouse_ps2), .aux_data(mouse_data), .aux_ready(aux_ready),
-        .irq1(kbd_irq), .irq12(aux_irq), .a20(a20), .cpu_reset(kbc_reset)
+        .irq1(kbd_irq), .irq12(aux_irq), .a20(a20_kbc), .cpu_reset(kbc_reset)
     );
 
     // =====================================================================
