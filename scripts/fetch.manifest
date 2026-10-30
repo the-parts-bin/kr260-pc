@@ -104,6 +104,10 @@ sources/area5150.zip file  http://archives.oldskool.org/pub/misc/area5150.zip ac
 sources/8088MPH.ZIP file  http://archives.oldskool.org/pub/misc/8088MPH.ZIP e2706e4424723b55d18dfe53038642ae2034d0684a1ecd9ef582a132cf87cb31
 # ImageDisk 1.20 with TESTFDC (freeware, Dave Dunfield)
 sources/imd120.zip file  http://dunfield.classiccmp.org/img42841/imd120.zip b93acfb7d408be877e0364c48d584e243515d9571afde700f145573b04f49ac2
+# SeaBIOS (LGPL-3.0): the PCI machine's BIOS (docs/M7.md); built by
+# tools/seabios
+seabios   git   https://github.com/coreboot/seabios.git   28aa46349b97ef0ebf742ae4fb9f9fad03578670
+
 # The games disk (tools/dosimg, make gamesdisk). Shareware and freeware,
 # fetched for personal use, never committed: DOOM 1.9 shareware (id
 # Software), Descent 1.4 shareware (Parallax), UDVD2 (FreeDOS's ATAPI

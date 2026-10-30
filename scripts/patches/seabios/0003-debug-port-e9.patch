@@ -1,0 +1,17 @@
+The debug output on port E9h (Bochs's), where the machines here already
+send test programs' lines to the host (pc-run prints them), not QEMU's
+402h. Reading E9h returns E9h there too, as on Bochs and QEMU.
+
+diff --git a/src/hw/serialio.c b/src/hw/serialio.c
+index fa663b9..c4ff52e 100644
+--- a/src/hw/serialio.c
++++ b/src/hw/serialio.c
+@@ -101,7 +101,7 @@ serial_debug_flush(void)
+  * QEMU debug port
+  ****************************************************************/
+ 
+-u16 DebugOutputPort VARFSEG = 0x402;
++u16 DebugOutputPort VARFSEG = 0xe9;
+ 
+ void
+ qemu_debug_preinit(void)

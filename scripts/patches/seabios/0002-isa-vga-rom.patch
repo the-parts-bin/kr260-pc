@@ -1,0 +1,61 @@
+An ISA VGA's BIOS (the PCI machine's ET4000, docs/M7.md): QEMU puts its
+VGA BIOS in place through fw_cfg; a board has it on the ISA bus at C0000.
+make_bios_writable() first shadows C0000-DFFFF as a board's BIOS does
+(PAM write-only: reads from the bus, writes to RAM; the area copied onto
+itself), and vgarom_setup() runs a valid ROM found there in place when
+there is no PCI VGA.
+
+--- a/src/fw/shadow.c
++++ b/src/fw/shadow.c
+@@ -36,8 +36,17 @@
+     pamdata.data32[1] = pci_ioconfig_readl(bdf, ALIGN_DOWN(pam0, 4) + 4);
+     u8 *pam = &pamdata.data8[pam0 & 0x03];
+ 
+-    // Make ram from 0xc0000-0xf0000 writable
++    // Shadow the ISA option roms at 0xc0000-0xe0000 (an ISA VGA's BIOS):
++    // with writes going to ram and reads still to the bus, copy the area
++    // onto itself, as a board's bios does
+     int i;
++    for (i=0; i<4; i++)
++        pam[i + 1] = 0x22;
++    pci_ioconfig_writel(bdf, ALIGN_DOWN(pam0, 4), pamdata.data32[0]);
++    pci_ioconfig_writel(bdf, ALIGN_DOWN(pam0, 4) + 4, pamdata.data32[1]);
++    memcpy((void*)BUILD_ROM_START, (void*)BUILD_ROM_START, 0x20000);
++
++    // Make ram from 0xc0000-0xf0000 writable
+     for (i=0; i<6; i++)
+         pam[i + 1] = 0x33;
+ 
+--- a/src/optionroms.c
++++ b/src/optionroms.c
+@@ -463,11 +463,28 @@
+     RunPCIroms = romfile_loadint("etc/pci-optionrom-exec", 2);
+     ScreenAndDebug = romfile_loadint("etc/screen-and-debug", 1);
+ 
++    // An ISA VGA's BIOS, shadowed at 0xc0000 by make_bios_writable(): run
++    // in place when there is no PCI VGA
++    struct rom_header *isarom = (void*)BUILD_ROM_START;
++    int isa_vga = is_valid_rom(isarom);
++    struct pci_device *pci;
++    foreachpci(pci) {
++        if (is_pci_vga(pci))
++            isa_vga = 0;
++    }
++
+     // Clear option rom memory
+-    memset((void*)BUILD_ROM_START, 0, rom_get_max() - BUILD_ROM_START);
++    u32 keep = isa_vga ? isarom->size * 512 : 0;
++    memset((void*)BUILD_ROM_START + keep, 0
++           , rom_get_max() - BUILD_ROM_START - keep);
++
++    if (isa_vga) {
++        dprintf(1, "ISA VGA rom at %p\n", isarom);
++        if (init_optionrom(isarom, 0, 1) == 0)
++            have_vga = 1;
++    }
+ 
+     // Find and deploy PCI VGA rom.
+-    struct pci_device *pci;
+     foreachpci(pci) {
+         if (!is_pci_vga(pci))
+             continue;
