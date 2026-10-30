@@ -1,6 +1,6 @@
-# eth0: PS GEM1 (RGMII), eth1: PS GEM0 (SGMII). DHCP on both; udhcpc goes
-# to the background if no lease arrives, so an unplugged port doesn't stall
-# boot.
+# eth0: PS GEM1 (RGMII), eth1: PS GEM0 (SGMII). DHCP on eth0 and on br0;
+# udhcpc goes to the background if no lease arrives, so an unplugged port
+# doesn't stall boot.
 auto lo
 iface lo inet loopback
 
@@ -8,6 +8,16 @@ auto eth0
 iface eth0 inet dhcp
 	udhcpc_opts -b
 
+# eth1 in a bridge, br0, with the emulated PC's NE2000 (pc-run --net
+# tap0@br0 adds its TAP device): the PC is a machine of its own on the LAN.
+# The board's address comes by DHCP on the bridge (which takes eth1's MAC).
 auto eth1
-iface eth1 inet dhcp
+iface eth1 inet manual
+	up ip link set eth1 up
+
+auto br0
+iface br0 inet dhcp
+	pre-up ip link add br0 type bridge 2>/dev/null || true
+	pre-up ip link set eth1 master br0
+	pre-up ip link set br0 up
 	udhcpc_opts -b
