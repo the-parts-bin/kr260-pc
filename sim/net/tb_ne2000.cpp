@@ -186,7 +186,7 @@ int main(int argc, char **argv)
 	// The PROM: the address doubled, 'WW'
 	uint8_t prom[32];
 	dma(false, 0x0000, prom, 32);
-	expect("PROM 'WW'", prom[14] | prom[15] << 8, 0x5757);
+	expect("PROM 'WW' (bytes 14, 15: read at 1Ch-1Fh)", prom[28] | prom[30] << 8, 0x5757);
 	for (int i = 0; i < 6; i++)
 		mac[i] = prom[2 * i];
 	expect("PROM address", mac[0], 0x02);

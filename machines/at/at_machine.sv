@@ -918,7 +918,10 @@ module at_machine #(
     logic [7:0] rtc_q, rtc_peek;
     // 00-3F the RTC's RAM, 100-1FF the video card's registers (ega's dbg_*)
     logic [7:0] vga_dbg;
-    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : peek_addr[15:8] == 8'h01 ? vga_dbg : 8'hff;
+    // (1000-17FF the NE2000's access log)
+    logic [7:0] ne_dbg;
+    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : peek_addr[15:8] == 8'h01 ? vga_dbg :
+                       peek_addr[15:11] == 5'b00010 ? ne_dbg : 8'hff;
     rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_MAX_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
@@ -1236,7 +1239,8 @@ module at_machine #(
             .clk(clk), .rst(rst),
             .cs(sel_ne && (io_rd || io_wr)), .a(port[4:0]), .rd_n(!io_rd), .wr_n(!io_wr),
             .wide(w16_ne), .wdata(w16 ? data_out : {8'h00, wr_byte}),
-            .rdata(ne_rdata), .irq(ne_irq), .rx_waiting(net_rx),
+            .rdata(ne_rdata), .irq(ne_irq), .dbg_a(peek_addr[10:0]), .dbg_q(ne_dbg),
+            .rx_waiting(net_rx),
             .m_lock(c_lock[3]), .m_req(c_req[3]), .m_write(c_write[3]), .m_dev(c_dev[3]),
             .m_count(c_count[3]), .m_lba(c_lba[3]), .m_kind(c_kind[3]), .m_ext(c_ext[3]),
             .m_done(c_done[3]), .m_idle(c_idle[3]), .m_resp(m_blk_resp), .m_addr(c_addr[3]),
@@ -1245,6 +1249,7 @@ module at_machine #(
     end else begin : g_no_ne
         assign ne_rdata = 16'hffff;
         assign ne_irq = 0;
+        assign ne_dbg = 8'hff;
         assign c_lock[3] = 0;
         assign c_req[3] = 0;
         assign c_write[3] = 0;

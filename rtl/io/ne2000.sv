@@ -34,6 +34,12 @@ module ne2000 #(
     output logic [15:0] rdata,
     output logic        irq,
 
+    // Debug: the last 256 accesses, for the host (the machine's peek port):
+    // 000-3FF entry [9:2], byte [1:0]: data low, high, {write, 16-bit, port
+    // offset}; 400 the next entry's index
+    input  wire  [10:0] dbg_a,
+    output logic  [7:0] dbg_q,
+
     input  wire         rx_waiting,
 
     // Disk mailbox, machine side (network events)
@@ -73,11 +79,13 @@ module ne2000 #(
 
     assign irq = |(isr & imr & 8'h7f);
 
-    // The PROM: the address with its bytes doubled, 'WW' (an NE2000) at 0Eh
+    // The PROM: 16 bytes, each read twice (the card's 16-bit wiring): the
+    // address in bytes 0-5, 'WW' (an NE2000) in bytes 14 and 15 (read as
+    // 1Ch-1Fh: there drivers look; Windows 95's gave Code 10 with it at 0Eh)
     function automatic logic [7:0] prom(input logic [4:0] i);
-        if (i < 5'd12)
+        if (i[4:1] < 4'd6)
             return MAC[8 * (5 - i[4:1]) +: 8];
-        return i == 5'd14 || i == 5'd15 ? 8'h57 : 8'h00;
+        return i[4:1] == 4'd14 || i[4:1] == 4'd15 ? 8'h57 : 8'h00;
     endfunction
 
     // ---------------------------------------------------------------------
@@ -191,6 +199,32 @@ module ne2000 #(
     wire rd_end = rd_n && !rd_n_d && cs_d;
     wire wr_end = wr_n && !wr_n_d && cs_d;
     wire [7:0] wb = wdata_d[7:0];
+
+    // The access log: a read's data as the card returned it
+    logic [15:0] rq;
+    logic [23:0] dlog [256];
+    logic  [7:0] dlog_n = 0;
+    always_ff @(posedge clk) begin
+        if (!rd_n && cs)
+            rq <= rdata;
+        if (rd_end || wr_end) begin
+            dlog[dlog_n] <= {wr_end, wide_d, 1'b0, a_d, wr_end ? wdata_d : rq};
+            dlog_n <= dlog_n + 1'b1;
+        end
+    end
+    always_comb begin
+        logic [23:0] e;
+        e = dlog[dbg_a[9:2]];
+        if (dbg_a[10])
+            dbg_q = dlog_n;
+        else
+            unique case (dbg_a[1:0])
+                2'd0: dbg_q = e[7:0];
+                2'd1: dbg_q = e[15:8];
+                2'd2: dbg_q = e[23:16];
+                default: dbg_q = 8'h00;
+            endcase
+    end
 
     // ---------------------------------------------------------------------
     // The frames' engine

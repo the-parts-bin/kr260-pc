@@ -3,7 +3,8 @@
 ; Lines to port E9h and the screen, NAME ok | NAME FAIL got want, then
 ; END n (failures):
 ;   RESET       ISR after a read of the reset port: 0080
-;   PROM        the address PROM's word 7 ('WW', an NE2000): 5757
+;   PROM        the address PROM's bytes 14 and 15 ('WW', an NE2000; read
+;               doubled, words 14 and 15): 5757 5757
 ;   RDC         ISR after the PROM's remote read: 0040
 ;   TRANSMIT    ISR after a frame to our own address: 0002
 ;   RECEIVE     ISR once it is back: 0001
@@ -60,7 +61,11 @@ LEN     equ 64
         mov dx, DATA
         cld
         rep insw
-        mov ax, [prom + 14]
+        mov ax, [prom + 28]
+        mov bx, 5757h
+        mov dx, s_prom
+        call check
+        mov ax, [prom + 30]
         mov bx, 5757h
         mov dx, s_prom
         call check
