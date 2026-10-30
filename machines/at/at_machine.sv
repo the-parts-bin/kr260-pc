@@ -916,7 +916,9 @@ module at_machine #(
 
     // MC146818
     logic [7:0] rtc_q, rtc_peek;
-    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : 8'hff;
+    // 00-3F the RTC's RAM, 100-1FF the video card's registers (ega's dbg_*)
+    logic [7:0] vga_dbg;
+    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : peek_addr[15:8] == 8'h01 ? vga_dbg : 8'hff;
     rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_MAX_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
@@ -1104,7 +1106,8 @@ module at_machine #(
         .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
         .irq(vga_irq),
         .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
-        .test_en(1'b0), .test_a(16'd0), .test_q()
+        .test_en(1'b0), .test_a(16'd0), .test_q(),
+        .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
     );
 
     // =====================================================================

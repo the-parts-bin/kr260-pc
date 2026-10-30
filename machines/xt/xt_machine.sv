@@ -824,7 +824,7 @@ module xt_machine #(
             .mem_rdata(ega_mem_q), .mem_sel(ega_mem_sel),
             .irq(ega_irq),
             .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb),
-            .test_en(1'b0), .test_a(16'd0), .test_q()
+            .test_en(1'b0), .test_a(16'd0), .test_q(), .dbg_a(8'd0), .dbg_q()
         );
     end else if (!EXACT_CPU) begin : g_cga
         assign ega_io_q = 8'hff;
