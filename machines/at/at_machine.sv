@@ -105,7 +105,13 @@ module at_machine #(
     // A second-level cache (rtl/mem/l2_cache.sv: two ways, write-back) in
     // front of the memory in DDR, as on 386 and 486 boards: L2_SETS x 2 x 16
     // bytes (0: none)
-    parameter int L2_SETS = CPU >= 386 ? 4096 : 0
+    parameter int L2_SETS = CPU >= 386 ? 4096 : 0,
+    // The PCI board (docs/M7.md): a 430HX and a PIIX3 (rtl/chipset/pci) in
+    // place of the AT's bus logic, 32-bit addresses, RAM to DDR_KB past 1 MB,
+    // shadow RAM at C0000-FFFFF (the PAM registers), a 128K BIOS ROM at
+    // E0000-FFFFF and at the top of 4 GB; the ISA world behind the PIIX3 as
+    // on the AT board
+    parameter bit PCI = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -264,7 +270,7 @@ module at_machine #(
     always_ff @(posedge clk)
         {isa_tick, isa_phase} <= {1'b0, isa_phase} + {1'b0, BUS_INC};
 
-    logic [23:0] address;
+    logic [31:0] address;
     logic [15:0] data_out, din;
     logic        data_oe, bus_valid, bus_write, bus_bhe_n, bus_lock, ready;
     // A whole memory doubleword on the local bus (the bridge's WIDE)
@@ -283,7 +289,8 @@ module at_machine #(
     // reset by the keyboard controller (Windows' restart) leaves the gate as
     // it was: masked, the CPU would start at EFFFF0, in RAM.
     logic        a20_hold;
-    wire         a20 = a20_kbc || a20_hold;
+    logic        a20_pci;               // the PCI board's port 92h
+    wire         a20 = a20_kbc || a20_hold || a20_pci;
     logic        dma_hrq, dma_hlda;
     // The coprocessor's error (FERR#) and the AT's answer to it (IGNNE#)
     logic        fpu_ferr, fpu_ignne;
@@ -308,7 +315,7 @@ module at_machine #(
     always_ff @(posedge clk)
         if (rst)
             cpu_rst_cnt <= 0;
-        else if (kbc_reset || cpu_shutdown)
+        else if (kbc_reset || cpu_shutdown || pci_reset)
             cpu_rst_cnt <= '1;
         else if (cpu_rst_cnt != 0)
             cpu_rst_cnt <= cpu_rst_cnt - 1'b1;
@@ -324,7 +331,9 @@ module at_machine #(
         wire [31:0] z_eip;
         wire        z_pe, z_vm;
         // Lines come as bursts of words (no whole-line responses)
-        z486 #(.PROTECT_UMA_ROM(1), .ENABLE_X87(X87)) cpu (
+        // (C0000-FFFFF: on the AT board ROM, the CPU drops writes there
+        // itself; on the PCI board the PAM registers decide)
+        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
@@ -411,6 +420,7 @@ module at_machine #(
         assign bus_lock = 0;
     end else begin : g_286
         assign fpu_ferr = 1'b0;
+        assign address[31:24] = 0;
         assign bus_wide = 0;
         assign bus_be = 0;
         assign data_out32 = 0;
@@ -438,7 +448,7 @@ module at_machine #(
             .debug_modrm(), .debug_displacement(), .debug_effective_offset(), .debug_operand_segment(),
             .fetch_request(1'b0), .fetch_request_ready(), .fetch_ready(1'b0), .fetch_valid(),
             .fetch_data(), .fetch_ip(), .fetch_blocked(),
-            .address(address), .data_out(data_out), .data_oe(data_oe), .bus_valid(bus_valid),
+            .address(address[23:0]), .data_out(data_out), .data_oe(data_oe), .bus_valid(bus_valid),
             .bus_write(bus_write), .bus_bhe_n(bus_bhe_n), .bus_status(bus_status),
             .bus_lock(bus_lock), .hlda(dma_hlda)
         );
@@ -451,24 +461,28 @@ module at_machine #(
     // =====================================================================
     // Decode
 
-    wire [23:0] maddr = {address[23:21], address[20] && a20, address[19:0]};
+    // The address the board decodes: A20 gated; 24 bits on the AT's bus, 32
+    // on the PCI board's
+    wire [31:0] maddr = {PCI ? address[31:24] : 8'h00, address[23:21], address[20] && a20,
+                         address[19:0]};
     wire is_io   = bus_status == ST_IOR || bus_status == ST_IOW;
     wire is_mem  = bus_status == ST_MEMR || bus_status == ST_MEMW || bus_status == ST_CODE;
     wire is_inta = bus_status == ST_INTA;
     always_ff @(posedge clk)
         if (cpu_rst)
             a20_hold <= 1;
-        else if (bus_valid && is_mem && address[23:20] == 4'h0)
+        else if (bus_valid && is_mem && (PCI ? address[31:20] : 12'(address[23:20])) == 0)
             a20_hold <= 0;
     logic vga_mem_sel;
     localparam int EXT_BYTES = EXT_KB * 1024;
     localparam int EXT_MAX_KB = EXT_KB + DDR_KB;
     // Where extended memory ends (ext_kb, registered: quasi-static)
-    logic [24:0] ext_end;
+    logic [31:0] ext_end;
     always_ff @(posedge clk)
-        ext_end <= 25'h100000 + 25'(ext_kb == 0 || 32'(ext_kb) > EXT_MAX_KB ?
-                                   EXT_MAX_KB : 32'(ext_kb)) * 25'd1024;
-    wire ext_ok = maddr < 24'h100000 || {1'b0, maddr} < ext_end;
+        ext_end <= 32'h100000 + 32'(ext_kb == 0 || 32'(ext_kb) > EXT_MAX_KB ?
+                                   EXT_MAX_KB : 32'(ext_kb)) * 32'd1024;
+    wire ext_ok = maddr < 32'h100000 || maddr < ext_end;
+    wire lo16m = maddr[31:24] == 0;     // the ISA bus's 16 MB
     // RAM at a physical address: the base memory, then extended memory
     function automatic logic in_ram(logic [23:0] a);
         return a < 24'(RAM_BYTES) || (a >= 24'h100000 && a < 24'(32'h100000 + EXT_BYTES));
@@ -476,19 +490,32 @@ module at_machine #(
     function automatic logic [23:0] ram_offset(logic [23:0] a);
         return a < 24'h100000 ? a : a - 24'h100000 + 24'(RAM_BYTES);
     endfunction
-    wire sel_ram = is_mem && in_ram(maddr) && ext_ok;
-    wire sel_rom = is_mem && (maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
-    wire sel_opt = is_mem && maddr[23:17] == 7'b0000110;        // C0000-DFFFF
-    wire sel_vga = is_mem && vga_mem_sel && maddr[23:20] == 4'h0;   // an 8-bit card
+    // The PCI board's C0000-FFFFF: per segment (the PAM registers) reads
+    // and writes to the shadow RAM (in DDR, after extended memory) or to
+    // the bus (the ISA cards' ROMs, the BIOS ROM); its BIOS ROM also at
+    // the top of 4 GB
+    logic [1:0] pam [0:12];
+    // The IDE channels the PCI board's PIIX3 decodes (primary, secondary)
+    logic [1:0] ide_en;
+    wire  [1:0] ide_on = PCI ? ide_en : 2'b11;
+    wire       in_shadow = PCI && maddr[31:18] == 14'h0003;     // C0000-FFFFF
+    wire [1:0] seg_pam = pam[maddr[17:16] == 2'b11 ? 4'd12 : maddr[17:14]];
+    wire       shadow_ram = in_shadow && (bus_write ? seg_pam[1] : seg_pam[0]);
+    wire       rom_top = PCI && maddr[31:17] == 15'h7fff;      // FFFE0000-FFFFFFFF
+    wire sel_ram = is_mem && lo16m && in_ram(maddr[23:0]) && ext_ok;
+    wire sel_rom = is_mem && (PCI ? (maddr[31:17] == 15'h0007 && !shadow_ram) || rom_top :   // E0000-FFFFF
+                                    maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
+    wire sel_opt = is_mem && lo16m && maddr[23:17] == 7'b0000110 && !shadow_ram;    // C0000-DFFFF
+    wire sel_vga = is_mem && vga_mem_sel && maddr[31:20] == 0;     // an 8-bit card
     wire lo_en = !address[0];           // D7-0: an even address
     wire hi_en = !bus_bhe_n;            // D15-8
     // DDR after the UltraRAM's extended memory
-    localparam logic [23:0] DDR_START = 24'(32'h100000 + EXT_BYTES);
-    localparam logic [24:0] DDR_END = 25'(32'h100000 + EXT_BYTES + DDR_KB * 1024);
+    localparam logic [31:0] DDR_START = 32'h100000 + EXT_BYTES;
+    localparam logic [31:0] DDR_END = 32'h100000 + EXT_BYTES + DDR_KB * 1024;
     // (the ROM's copy at FF0000 comes first: a 16 MB machine's last 64K)
-    wire        sel_ddr = is_mem && DDR_KB != 0 && maddr >= DDR_START && {1'b0, maddr} < DDR_END &&
-                          ext_ok && !sel_rom;
-    wire [23:0] ddr_off = maddr - DDR_START;
+    wire        sel_ddr = is_mem && DDR_KB != 0 && (maddr >= DDR_START && maddr < DDR_END &&
+                          ext_ok && !sel_rom || shadow_ram);
+    wire [25:0] ddr_off = shadow_ram ? 26'(DDR_KB * 1024) + 26'(maddr[17:0]) : 26'(maddr - DDR_START);
     // The port is the CPU's, or the DMA's while it has the bus (the CPU's
     // bus cycles are then idle): a byte a cycle (below)
     // The machine's side of the DDR port: through the second-level cache
@@ -516,13 +543,13 @@ module at_machine #(
     end
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
     logic        wide;                  // the bus cycle is a local-bus doubleword
-    logic [23:0] dma_ddr_off;
+    logic [25:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
     logic [15:0] dma_ddr_wword;
     logic        dma_ddr_word;
     assign c_ddr_req = bus_ddr_req || dma_ddr_req;
     assign c_ddr_we = dma_hlda ? dma_ddr_we : bus_write;
-    assign c_ddr_line = 22'(dma_hlda ? dma_ddr_off[23:4] : ddr_off[23:4]);
+    assign c_ddr_line = dma_hlda ? dma_ddr_off[25:4] : ddr_off[25:4];
     assign c_ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
                      wide ? 16'(bus_be) << {ddr_off[3:2], 2'b00} :
                      16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
@@ -543,7 +570,7 @@ module at_machine #(
     logic        dma_wword_en;          // the write is a word
     // (a local-bus doubleword: its low word, then its high one)
     logic        w_ram, w_hi;
-    wire  [23:0] cpu_ra = w_ram ? {maddr[23:2], w_hi, 1'b0} : maddr;
+    wire  [23:0] cpu_ra = w_ram ? {maddr[23:2], w_hi, 1'b0} : maddr[23:0];
     wire  [23:0] ram_a = dma_mem_we ? dma_waddr : dma_hlda ? dma_addr : cpu_ra;
     wire  [23:0] ram_o = ram_offset(ram_a);
     wire  [$clog2(WORDS)-1:0] ram_w = ram_o[$clog2(WORDS):1];
@@ -593,9 +620,10 @@ module at_machine #(
     // A word to an IDE data port (1F0h, the secondary channel's 170h) or
     // the NE2000's (350h) is one 16-bit cycle: the card answers IOCS16 for
     // it; every other I/O goes a byte at a time
-    wire       io16_cd = is_io && address[15:1] == 15'h00b8 && lo_en && hi_en;
+    wire       io16_cd = ide_on[1] && is_io && address[15:1] == 15'h00b8 && lo_en && hi_en;
     wire       io16_ne = NE2000 && is_io && address[15:1] == 15'h01a8 && lo_en && hi_en;
-    wire       io16   = is_io && address[15:1] == 15'h00f8 && lo_en && hi_en || io16_cd || io16_ne;
+    wire       io16   = ide_on[0] && is_io && address[15:1] == 15'h00f8 && lo_en && hi_en ||
+                        io16_cd || io16_ne;
     wire       bus8   = (is_io || is_inta || sel_vga) && !io16;
     wire [4:0] ws     = io16 ? 5'd1 :
                         bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
@@ -755,7 +783,7 @@ module at_machine #(
         if (ready) begin
             dbg_cyc <= 1;
             dbg_status <= bus_status;
-            dbg_addr <= address;
+            dbg_addr <= address[23:0];
             dbg_bhe_n <= bus_bhe_n;
             dbg_data <= bus_write ? data_out : din;
         end
@@ -777,11 +805,13 @@ module at_machine #(
                w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q),
         .rdata32(ram_q32)
     );
-    wire       ld_rom = ld_we && !ld_font && ld_addr[23:16] == 8'h0f;
+    // (the PCI board's BIOS ROM: 128K, E0000-FFFFF)
+    localparam int ROM_AW = PCI ? 17 : 16;
+    wire       ld_rom = ld_we && !ld_font && (PCI ? ld_addr[23:17] == 7'h07 : ld_addr[23:16] == 8'h0f);
     wire       ld_opt = ld_we && !ld_font && ld_addr[23:17] == 7'b0000110;
     wire [1:0] ld_be  = {ld_addr[0], !ld_addr[0]};
-    word_ram #(.WORDS(32768)) rom (
-        .clk(clk), .addr(ld_rom ? ld_addr[15:1] : maddr[15:1]), .we(ld_rom ? ld_be : 2'b00),
+    word_ram #(.WORDS(2 ** (ROM_AW - 1))) rom (
+        .clk(clk), .addr(ld_rom ? ld_addr[ROM_AW-1:1] : maddr[ROM_AW-1:1]), .we(ld_rom ? ld_be : 2'b00),
         .wdata({2{ld_data}}), .rdata(rom_q)
     );
     word_ram #(.WORDS(65536)) opt (
@@ -819,11 +849,12 @@ module at_machine #(
     wire sel_page = port[15:4] == 12'h008;      // 80-8F
     wire sel_vgai = port[15:4] >= 12'h03b && port[15:4] <= 12'h03d;
     wire sel_ide  = port[15:5] == 11'b00000011000;      // 300-31F
-    wire sel_hd1  = port[15:3] == 13'h003e;     // 1F0-1F7
-    wire sel_hd3  = port == 16'h03f6;           // 3F6 (3F7 is the floppy's)
-    wire sel_fdc  = port[15:3] == 13'h007e && !sel_hd3;     // 3F0-3F7
-    wire sel_cd1  = port[15:3] == 13'h002e;     // 170-177: the secondary IDE channel
-    wire sel_cd3  = port == 16'h0376;           // 376
+    // (on the PCI board, as the PIIX3's IDE function decodes them)
+    wire sel_hd1  = ide_on[0] && port[15:3] == 13'h003e;        // 1F0-1F7
+    wire sel_hd3  = ide_on[0] && port == 16'h03f6;  // 3F6 (3F7 is the floppy's)
+    wire sel_fdc  = port[15:3] == 13'h007e && port != 16'h03f6;     // 3F0-3F7
+    wire sel_cd1  = ide_on[1] && port[15:3] == 13'h002e;        // 170-177: the secondary IDE channel
+    wire sel_cd3  = ide_on[1] && port == 16'h0376;  // 376
     // ISA Plug and Play: a card a software has deactivated decodes nothing
     logic [1:0] pnp_active;
     wire  [1:0] pnp_on = PNP ? pnp_active : 2'b11;
@@ -1325,11 +1356,35 @@ module at_machine #(
         else if (sel_com1) io_q = com1_q;
         else if (sel_opl)  io_q = opl_q;
         else if (sel_sbd)  io_q = sb_q;
+        else if (pci_sel)  io_q = pci_q;
+        else if (port == 16'h00e9) io_q = 8'he9;    // (Bochs's and QEMU's debug port reads back E9h)
     end
     // Port E9h: to the host
     always_ff @(posedge clk) begin
         e9_valid <= io_wr && !io_wr_d && port == 16'h00e9;
         e9_data <= wr_byte;
+    end
+
+    // The PCI board's chipset (rtl/chipset/pci): configuration space, the
+    // PAM registers, ports 92h and CF9h, the ELCR
+    logic       pci_sel, pci_reset;
+    logic [7:0] pci_q;
+    if (PCI) begin : g_pci
+        pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024)) chipset (
+            .clk(clk), .rst(rst),
+            .port(port), .dword(is_io && bus_be == 4'hf), .wr(io_wr && !io_wr_d), .wdata(wr_byte),
+            .sel(pci_sel), .q(pci_q),
+            .pam(pam), .ide_en(ide_en), .elcr(), .a20(a20_pci), .reset_cpu(pci_reset)
+        );
+    end else begin : g_no_pci
+        assign pci_sel = 0;
+        assign pci_q = 8'hff;
+        assign pci_reset = 0;
+        assign a20_pci = 0;
+        assign ide_en = 2'b11;
+        always_comb
+            for (int i = 0; i < 13; i++)
+                pam[i] = 2'b00;
     end
 
     // =====================================================================

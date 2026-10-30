@@ -307,6 +307,11 @@ module pc_core (
     // the top 128K to the ROM); MACH_CFG0[31:16] sets how much of it the
     // machine has (pc-run --memory)
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
+`elsif PC_PCI
+    // The PCI board (docs/M7.md): 64 MB, all above 1 MB in DDR (and the
+    // shadow RAM after it), the ET4000 on its ISA bus
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .ET4000(1),
+                 .PCI(1)) machine (
 `elsif PC_486
     // All its extended memory in DDR, the UltraRAM going to the ET4000's
     // 1 MB of video memory

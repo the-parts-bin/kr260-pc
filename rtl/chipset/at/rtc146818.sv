@@ -70,6 +70,12 @@ module rtc146818 #(
         ram['h30] = 8'(EXT_KB);
         ram['h31] = 8'(EXT_KB >> 8);
         ram['h32] = 8'h19;              // century
+        // Memory above 16 MB in 64K units (QEMU's and SeaBIOS's; a PCI
+        // machine's)
+        if (EXT_KB > 15360) begin
+            ram['h34] = 8'((EXT_KB - 15360) / 64);
+            ram['h35] = 8'((EXT_KB - 15360) / 64 >> 8);
+        end
         s = 0;
         for (int i = 'h10; i <= 'h2d; i++)
             s = s + 16'(ram[i]);

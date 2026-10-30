@@ -29,7 +29,8 @@
 // saved when its settings change and on exit. --memory KB sets an AT's
 // installed RAM (640K base memory, the first 384K above it lost to the
 // adapter space as on IBM's, the rest extended memory) up to what its
-// bitstream has, and the CMOS RAM to match. --debug FILE appends what the
+// bitstream has (16 MB on the AT boards, 64 MB on the PCI board), and the
+// CMOS RAM to match. --debug FILE appends what the
 // machine writes to port E9h (test programs' output) to FILE. --net gives
 // an AT's NE2000 (net.h) a wire: the TAP device TAP (created if need be and
 // brought up; TAP@BRIDGE also adds it to a bridge Linux has), or loopback
@@ -355,7 +356,7 @@ int main(int argc, char **argv)
 			send = argv[++i];
 		} else if (a == "--memory" && has_arg) {
 			int kb = atoi(argv[++i]);
-			if (kb < 1024 || kb > 16384) {
+			if (kb < 1024 || kb > 65536) {
 				usage();
 				return 2;
 			}

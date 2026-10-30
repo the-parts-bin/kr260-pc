@@ -6,8 +6,9 @@ itself), and vgarom_setup() runs a valid ROM found there in place when
 there is no PCI VGA.
 
 --- a/src/fw/shadow.c
+--- a/src/fw/shadow.c
 +++ b/src/fw/shadow.c
-@@ -36,8 +36,17 @@
+@@ -36,8 +36,20 @@
      pamdata.data32[1] = pci_ioconfig_readl(bdf, ALIGN_DOWN(pam0, 4) + 4);
      u8 *pam = &pamdata.data8[pam0 & 0x03];
  
@@ -20,7 +21,10 @@ there is no PCI VGA.
 +        pam[i + 1] = 0x22;
 +    pci_ioconfig_writel(bdf, ALIGN_DOWN(pam0, 4), pamdata.data32[0]);
 +    pci_ioconfig_writel(bdf, ALIGN_DOWN(pam0, 4) + 4, pamdata.data32[1]);
-+    memcpy((void*)BUILD_ROM_START, (void*)BUILD_ROM_START, 0x20000);
++    // (volatile: to the compiler a copy onto itself does nothing)
++    volatile u32 *rom = (void*)BUILD_ROM_START;
++    for (i=0; i<0x20000/4; i++)
++        rom[i] = rom[i];
 +
 +    // Make ram from 0xc0000-0xf0000 writable
      for (i=0; i<6; i++)

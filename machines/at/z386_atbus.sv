@@ -1,10 +1,11 @@
 // z386's bus (32-bit, byte enables, bursts, valid/ready with a read response
 // strobe; I/O and interrupt acknowledge as flags) onto the AT board's
-// normalised 286 bus (24-bit address, 16-bit data with BHE, status, valid
-// until READY), as a 386SX would see it: each doubleword is one or two
-// 16-bit cycles, by its byte enables (the low half first); a burst is
-// doublewords at consecutive addresses. An interrupt acknowledge is one INTA
-// cycle (the 386 microcode makes the pair), the vector in the low byte.
+// normalised 286 bus (32-bit address, of which the AT board decodes 24;
+// 16-bit data with BHE, status, valid until READY), as a 386SX would see
+// it: each doubleword is one or two 16-bit cycles, by its byte enables
+// (the low half first); a burst is doublewords at consecutive addresses.
+// An interrupt acknowledge is one INTA cycle (the 386 microcode makes the
+// pair), the vector in the low byte.
 //
 // z386 has no HOLD: the bridge takes HOLD from the DMA controller and gives
 // HLDA between transactions.
@@ -41,7 +42,7 @@ module z386_atbus #(
     output logic        z_resp_valid,
 
     // The board
-    output logic [23:0] address,
+    output logic [31:0] address,
     output logic [15:0] data_out,
     output logic        bus_valid,
     output logic        bus_write,
@@ -83,7 +84,7 @@ module z386_atbus #(
         hbe = h ? hi_be : lo_be;
         half <= h;
         bus_valid <= 1;
-        address <= {a[23:2], h, hbe == 2'b10};
+        address <= {a[31:2], h, hbe == 2'b10};
         bus_bhe_n <= !hbe[1];
         data_out <= h ? wdata[31:16] : wdata[15:0];
         bus_write <= wr && !inta;
@@ -125,7 +126,7 @@ module z386_atbus #(
                         // start(), from the request)
                         half <= z_be[1:0] == 0;
                         bus_valid <= 1;
-                        address <= {z_addr[23:2], z_be[1:0] == 0,
+                        address <= {z_addr[31:2], z_be[1:0] == 0,
                                     z_be[1:0] == 0 ? z_be[3:2] == 2'b10 : z_be[1:0] == 2'b10};
                         bus_bhe_n <= z_be[1:0] == 0 ? !z_be[3] : !z_be[1];
                         data_out <= z_be[1:0] == 0 ? z_dout[31:16] : z_dout[15:0];
@@ -157,7 +158,7 @@ module z386_atbus #(
                     be <= 4'hf;
                     later <= 1;
                     half <= 0;
-                    address <= {a[23:2] + 1'b1, 2'b00};
+                    address <= {a[31:2] + 1'b1, 2'b00};
                     bus_bhe_n <= 0;
                     bus_wide <= 1;
                     bus_be <= 4'hf;

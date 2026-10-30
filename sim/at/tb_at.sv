@@ -13,7 +13,8 @@ module tb_at #(
     parameter int EXT_LIMIT_KB = 0,     // extended memory the machine has (0: EXT_KB + DDR_KB)
     parameter bit ET4000 = 0,           // the VGA with the ET4000's extensions
     parameter bit LOCAL_BUS = CPU >= 386,   // the 386's and 486's memory on the local bus
-    parameter int L2_SETS = CPU >= 386 ? 4096 : 0   // their second-level cache
+    parameter int L2_SETS = CPU >= 386 ? 4096 : 0,  // their second-level cache
+    parameter bit PCI = 0               // the PCI board (docs/M7.md)
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -102,7 +103,7 @@ module tb_at #(
 
     at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
                  .DDR_KB(DDR_KB), .ET4000(ET4000), .LOCAL_BUS(LOCAL_BUS),
-                 .L2_SETS(L2_SETS)) m (
+                 .L2_SETS(L2_SETS), .PCI(PCI)) m (
         .clk(clk), .rst(rst_q),
         .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .peek_addr(16'd0), .peek_data(),
@@ -164,7 +165,8 @@ module tb_at #(
         .m_axi_rdata(rdata), .m_axi_rresp(2'b00), .m_axi_rlast(1'b1), .m_axi_rvalid(rvalid),
         .m_axi_rready(rready)
     );
-    axi_mem #(.BYTES(DDR_KB * 1024)) ddr_mem (
+    // (the PCI board's shadow RAM after the extended memory: 256K more)
+    axi_mem #(.BYTES(DDR_KB * 1024 + (PCI ? 262144 : 0))) ddr_mem (
         .clk(clk), .rst(rst),
         .awaddr(awaddr - 40'h0002000000), .awvalid(awvalid), .awready(awready),
         .wdata(wdata), .wstrb(wstrb), .wvalid(wvalid), .wready(wready),

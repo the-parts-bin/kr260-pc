@@ -75,6 +75,12 @@ void cmos_set_memory(std::vector<uint8_t> &cmos, unsigned ext_kb)
 {
 	cmos[0x17] = cmos[0x30] = uint8_t(ext_kb);
 	cmos[0x18] = cmos[0x31] = uint8_t(ext_kb >> 8);
+	// Memory above 16 MB in 64K units (QEMU's convention, which SeaBIOS
+	// reads: the PCI machine); AT machines end below
+	if (ext_kb > 15360) {
+		cmos[0x34] = uint8_t((ext_kb - 15360) / 64);
+		cmos[0x35] = uint8_t((ext_kb - 15360) / 64 >> 8);
+	}
 	set_checksum(cmos);
 }
 

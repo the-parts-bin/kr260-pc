@@ -125,7 +125,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: et-display serial sb net pnp l2 at-test at-dos at386 at486 sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: et-display serial sb net pnp l2 at-test at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -538,6 +538,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
 	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/chipset/pci/pci_chipset.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
 	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(OPL3_RTL) $(ROOT)/machines/at/at_machine.sv
@@ -688,6 +689,29 @@ at486: obj/at486/Vtb_at $(FONT) $(VGABIOS) $(XUB_AT)
 	mkdir -p out/at486
 	cd obj/at486 && ./Vtb_at --rom $(AT486_BIOS)@f0000 --rom $(XUB_AT)@c8000 --rom $(VGABIOS)@c0000 \
 		--font $(FONT) --ms $(AT486_MS) --frames ../../out/at486 --every 50 $(AT486_ARGS)
+
+# The PCI board (docs/M7.md) with z486: SeaBIOS (tools/seabios) at
+# E0000-FFFFF, 16 MB (the DDR model's size), the ET4000
+PCI_BIOS ?= $(abspath $(ROOT)/tools/seabios/out/bios.bin)
+PCI_MS ?= 20000
+obj/pci/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) | $(VERILATOR_NEW)
+	mkdir -p obj/pci
+	cp $(Z486_ROMS) obj/pci/
+	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
+		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GEXT_KB=0 -GDDR_KB=15360 \
+		-GET4000=1 -GPCI=1 \
+		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/pci \
+		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
+		at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
+
+$(PCI_BIOS):
+	$(MAKE) -C $(ROOT)/tools/seabios
+
+pci: obj/pci/Vtb_at $(FONT) $(VGABIOS) $(PCI_BIOS)
+	mkdir -p out/pci
+	cd obj/pci && ./Vtb_at --rom $(PCI_BIOS)@e0000 --rom $(VGABIOS)@c0000 \
+		--font $(FONT) --ms $(PCI_MS) --frames ../../out/pci --every 50 $(PCI_ARGS)
 
 DECDIFF_CYCLES ?= 2000000
 z386-netlist: $(ZROM)/u/Vtb_ucode_diff $(ZROM)/d/Vtb_decoder_diff

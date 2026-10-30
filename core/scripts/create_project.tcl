@@ -121,6 +121,7 @@ if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
         $top/rtl/common/word_ram.sv \
         $top/rtl/chipset/at/rtc146818.sv \
         $top/rtl/chipset/at/kbc8042.sv \
+        $top/rtl/chipset/pci/pci_chipset.sv \
         $top/machines/at/at_machine.sv \
     ] [glob $spk/rtl/*.sv $spk/rtl/timing/*.sv $spk/rtl/timed/*.sv]]
     lappend defines PC_AT
@@ -169,6 +170,10 @@ if {[info exists ::env(PC_486)] && $::env(PC_486) == 1} {
     set_property file_type {Verilog Header} [get_files $z486/x87/x87_logexp_rom.sv]
     lappend defines PC_486 Z486_XILINX=1
     set cpu_inc [list $cache/z486 $cache/z486/x87]
+}
+# The PCI board with the 486 (PC_PCI=1 from make MACHINE=pci, docs/M7.md)
+if {[info exists ::env(PC_PCI)] && $::env(PC_PCI) == 1} {
+    lappend defines PC_PCI
 }
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
