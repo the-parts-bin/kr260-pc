@@ -60,6 +60,7 @@ void la_arm(Regs &regs, const LaConfig &cfg)
 			 uint8_t(cfg.post >> 8) });
 	ld(regs, 0x08, le64(cfg.match));
 	ld(regs, 0x10, le64(cfg.mask));
+	ld(regs, 0x18, le64(cfg.qmask));
 	ld(regs, 0x00, { 0x01 });                       // arm
 }
 

@@ -57,11 +57,13 @@ def main():
     a = ap.parse_args()
     pset, entries, trig = load(a.dump)
 
-    # Clocks from the first entry, then microseconds from the trigger
+    # Clocks from the first entry, then microseconds from the trigger (a gap
+    # entry, clocks 0, holds its clocks in bits 31:0)
     clk = []
     c = 0
-    for i, (_, dt) in enumerate(entries):
-        c += dt if i else 0
+    for i, (p, dt) in enumerate(entries):
+        if i:
+            c += dt if dt else (p & 0xffffffff)
         clk.append(c)
     t_trig = clk[trig] if trig < len(entries) else 0
     us = [(x - t_trig) / a.mhz for x in clk]
@@ -74,11 +76,15 @@ def main():
             mark = '>>' if i == trig else '  '
             print(f'{mark}{us[i]:12.3f}  {text}')
 
+    # The samples, without the gaps
+    samples = [i for i, (_, dt) in enumerate(entries) if dt or i == 0]
+    if a.raw:
+        for i, (p, dt) in enumerate(entries):
+            out(i, f'+{dt:<3} {p:016x}' if dt or i == 0 else f'gap {p & 0xffffffff}')
+        return
     prev = None
-    for i, (p, dt) in enumerate(entries):
-        if a.raw:
-            out(i, f'+{dt:<3} {p:016x}')
-            continue
+    for k, i in enumerate(samples):
+        p, dt = entries[i]
         q = prev if prev is not None else p
         if pset == 0:
             valid, ready, wr, wide = bits(p, 56, 1), bits(p, 57, 1), bits(p, 58, 1), bits(p, 61, 1)
@@ -95,11 +101,12 @@ def main():
         elif pset == 1:
             port, wbyte, qbyte = bits(p, 0, 16), bits(p, 16, 8), bits(p, 24, 8)
             ior, iow = bits(p, 32, 1), bits(p, 33, 1)
-            # A read: its byte as the strobe ends (the entry before it falls)
-            nxt = entries[i + 1][0] if i + 1 < len(entries) else 0
-            if ior and not (bits(nxt, 32, 1) and bits(nxt, 0, 16) == port):
+            # A cycle as its strobe ends (a read's byte settles during
+            # it): the last entry with it
+            nxt = entries[samples[k + 1]][0] if k + 1 < len(samples) else 0
+            if ior and not bits(nxt, 32, 1):
                 out(i, f'IOR  {port:04x} -> {qbyte:02x}')
-            if iow and not (bits(q, 33, 1) and bits(q, 0, 16) == port) or iow and i == 0:
+            if iow and not bits(nxt, 33, 1):
                 out(i, f'IOW  {port:04x} <- {wbyte:02x}')
             irq, qirq = bits(p, 34, 16), bits(q, 34, 16)
             for n in range(16):

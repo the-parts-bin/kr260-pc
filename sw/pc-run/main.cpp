@@ -57,16 +57,18 @@
 //   picture SATURATION HUE     the composite picture's settings
 //   menu 0|1                   give the input back to the machine, or take
 //                              it away from it (for the on-screen menu)
-//   la arm SET [MATCH MASK] [post=N] [every]
+//   la arm SET [MATCH MASK] [only=QMASK] [post=N] [every]
 //                              an AT's logic analyzer (la.h): capture probe
 //                              set SET (cpu isa pc dma) until the probes
 //                              equal MATCH where MASK has ones (64-bit hex;
-//                              none: at once), then N entries more (1000)
+//                              none: at once), then N entries more (1000);
+//                              only=: store only what equals MATCH where
+//                              QMASK has ones
 //   la force|stop              the trigger now; stop capturing
 //   la status                  "ok STATE set=... entries=N next=N trigger=N"
 //   la dump FILE               the capture into FILE (when done or stopped)
-// Each command is answered with "ok" or "error MESSAGE". State lines, sent
-// on connecting and whenever something changes:
+// Each command is answered with "ok" ("ok ..." for la status) or "error
+// MESSAGE". State lines, sent on connecting and whenever something changes:
 //   floppies N                 number of floppy drives
 //   monitor rgb|composite
 //   picture SATURATION HUE
@@ -693,10 +695,12 @@ int main(int argc, char **argv)
 				for (; i < w.size(); i++) {
 					if (w[i].rfind("post=", 0) == 0)
 						c.post = unsigned(std::clamp(atoi(w[i].c_str() + 5), 0, 65535));
+					else if (w[i].rfind("only=", 0) == 0)
+						c.qmask = strtoull(w[i].c_str() + 5, nullptr, 16);
 					else if (w[i] == "every")
 						c.every = true;
 					else
-						return "error la arm SET [MATCH MASK] [post=N] [every]";
+						return "error la arm SET [MATCH MASK] [only=QMASK] [post=N] [every]";
 				}
 				la_arm(shell, c);
 			} else if (w[1] == "force" && w.size() == 2) {

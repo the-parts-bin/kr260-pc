@@ -4,7 +4,8 @@
 // codes (port 80h) as they change.
 //
 //   obj/at/Vat_machine --rom FILE [--ms N] [--trace N] [--leds N]
-//                      [--la "SET [MATCH MASK] [post=N] [every]"] [--la-dump FILE]
+//                      [--la "SET [MATCH MASK] [only=QMASK] [post=N] [every]"]
+//                      [--la-dump FILE]
 //
 // --leds: the keyboard's LEDs expected at the end (MACH_PEEK 40h). --la
 // arms the logic analyzer before the machine starts (pc-run's "la arm"
@@ -132,6 +133,8 @@ int main(int argc, char **argv)
 		for (; i < w.size(); i++)
 			if (w[i].rfind("post=", 0) == 0)
 				c.post = unsigned(atoi(w[i].c_str() + 5));
+			else if (w[i].rfind("only=", 0) == 0)
+				c.qmask = strtoull(w[i].c_str() + 5, nullptr, 16);
 			else if (w[i] == "every")
 				c.every = true;
 		pc::la_arm(regs, c);

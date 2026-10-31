@@ -71,7 +71,7 @@ bool control_send(const std::string &path, const std::string &command, std::stri
 		while ((nl = in.find('\n')) != std::string::npos) {
 			std::string line = in.substr(0, nl);
 			in.erase(0, nl + 1);
-			if (line == "ok" || line.rfind("error", 0) == 0) {
+			if (line == "ok" || line.rfind("ok ", 0) == 0 || line.rfind("error", 0) == 0) {
 				answer = line;
 				close(fd);
 				return true;

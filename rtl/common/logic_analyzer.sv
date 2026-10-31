@@ -1,21 +1,25 @@
 // A logic analyzer inside the machine: 64 probes (one of four sets, the
-// machine's choice of signals) into a ring of 2^AW entries of 72 bits, the
-// probes and the clocks since the previous entry (8 bits, saturating). An
-// entry is stored each clock (EVERY) or only when the probes change, and at
-// least every 255 clocks, so the time between entries is always known.
+// machine's choice of signals) into a ring of 2^AW entries of 72 bits: the
+// probes and the clocks since the previous entry (8 bits). An entry is
+// stored each clock (EVERY) or only when the probes change, and only while
+// the storage qualifier holds: the probes equal QMATCH where QMASK has
+// ones (a mask of zero: always). After 255 clocks or more without an entry,
+// a gap entry (its clocks 0) goes first, the clocks in its bits 31:0
+// (saturating), written through the RAM's second port in the same clock.
 //
-// Armed, it stores into the ring until the trigger: the probes equal MATCH
-// where MASK has ones (a mask of zero: the first clock), or FORCE. The
-// trigger's clock is always stored; then POST more entries, and it stops
-// (done). What is before the trigger is the rest of the ring (all of it
-// once it has wrapped).
+// Armed, it stores until the trigger: the probes equal MATCH where MASK
+// has ones (a mask of zero: the first clock), or FORCE. The trigger's
+// clock is always stored; then POST more entries, and it stops (done).
+// What is before the trigger is the rest of the ring (all of it once it
+// has wrapped).
 //
 // Configuration: bytes written (cfg_we, cfg_a, cfg_d):
 //   00  control: bit 0 arm (restarts a capture), 1 force the trigger,
 //       2 stop
 //   01  bits 1:0 the probe set, bit 2 EVERY
 //   02-03  POST (low byte first)
-//   08-0F  MATCH, 10-17  MASK (bits 7:0 first)
+//   08-0F  MATCH, 10-17  MASK, 18-1F  QMASK (bits 7:0 first); QMATCH is
+//       MATCH's, so a qualified capture triggers on what it stores
 // Reads (rd_a, rd_q, a clock late):
 //   0000  status: bit 31 done, 30 triggered, 29 armed, 28 the ring has
 //         wrapped, 27:24 AW - 10, 23:16 the configuration (01h's), 15:0
@@ -41,7 +45,7 @@ module logic_analyzer #(
 );
     logic  [7:0] cfg = 0;
     logic [15:0] post = 0;
-    logic [63:0] match = 0, mask = 0;
+    logic [63:0] match = 0, mask = 0, qmask = 0;
     logic        armed = 0, triggered = 0, done = 0, wrapped = 0, force_t = 0;
     logic [AW-1:0] wp = 0, trig_at = 0;
     logic [15:0] left = 0;              // entries after the trigger still to store
@@ -51,12 +55,36 @@ module logic_analyzer #(
 
     // The probes a clock late (the set's mux off the machine's paths)
     logic [63:0] p, p_last;
-    logic  [7:0] since;                 // clocks since the last entry
+    logic [31:0] since;                 // clocks since the last entry
     always_ff @(posedge clk)
         p <= probe[cfg[1:0]];
 
     wire hit = ((p ^ match) & mask) == 0 || force_t;
-    wire store = armed && (cfg[2] || p != p_last || since == 8'hff || !triggered && hit);
+    wire qual = ((p ^ match) & qmask) == 0;
+    wire store = armed && (qual && (cfg[2] || p != p_last) || !triggered && hit);
+    wire gap = since > 32'd255;
+    wire [AW-1:0] at = gap ? wp + 1'b1 : wp;       // the sample's entry
+
+    // Port A: the samples, and the reads; port B: the gaps
+    logic          we_a, we_b;
+    logic [AW-1:0] a_a, a_b;
+    logic [71:0]   d_a, d_b, q;
+    always_comb begin
+        we_a = store && !cfg_we;
+        a_a = we_a ? at : rd_a[AW-1:0];
+        d_a = {gap ? 8'd1 : since[7:0], p};
+        we_b = we_a && gap;
+        a_b = wp;
+        d_b = {8'd0, 32'd0, since - 1'b1};
+    end
+    always_ff @(posedge clk) begin
+        if (we_a)
+            mem[a_a] <= d_a;
+        q <= mem[a_a];
+    end
+    always_ff @(posedge clk)
+        if (we_b)
+            mem[a_b] <= d_b;
 
     always_ff @(posedge clk) begin
         if (cfg_we) begin
@@ -68,7 +96,7 @@ module logic_analyzer #(
                     done <= 0;
                     wrapped <= 0;
                     wp <= 0;
-                    since <= 0;
+                    since <= 1;
                 end
                 force_t <= cfg_d[1];
                 if (cfg_d[2])
@@ -78,23 +106,24 @@ module logic_analyzer #(
             5'h02: post[7:0] <= cfg_d;
             5'h03: post[15:8] <= cfg_d;
             default:
-                if (cfg_a[4:3] == 2'b01)
-                    match[8 * cfg_a[2:0] +: 8] <= cfg_d;
-                else if (cfg_a[4:3] == 2'b10)
-                    mask[8 * cfg_a[2:0] +: 8] <= cfg_d;
+                case (cfg_a[4:3])
+                2'b01: match[8 * cfg_a[2:0] +: 8] <= cfg_d;
+                2'b10: mask[8 * cfg_a[2:0] +: 8] <= cfg_d;
+                2'b11: qmask[8 * cfg_a[2:0] +: 8] <= cfg_d;
+                default: ;
+                endcase
             endcase
         end else if (store) begin
-            mem[wp] <= {since, p};
             p_last <= p;
-            since <= 8'd1;
-            wp <= wp + 1'b1;
-            if (&wp)
+            since <= 1;
+            wp <= at + 1'b1;
+            if (&at || gap && &wp)
                 wrapped <= 1;
             if (!triggered) begin
                 if (hit) begin
                     triggered <= 1;
                     force_t <= 0;
-                    trig_at <= wp;
+                    trig_at <= at;
                     left <= post;
                     if (post == 0) begin
                         armed <= 0;
@@ -108,17 +137,14 @@ module logic_analyzer #(
                     done <= 1;
                 end
             end
-        end else if (since != 8'hff)
+        end else if (!(&since))
             since <= since + 1'b1;
     end
 
     // Reads
-    logic [71:0] q;
     logic [15:0] rd_a_d;
-    always_ff @(posedge clk) begin
-        q <= mem[rd_a[AW-1:0]];
+    always_ff @(posedge clk)
         rd_a_d <= rd_a;
-    end
     always_comb
         case (rd_a_d[15:14])
         2'd0: rd_q = rd_a_d[0] ? 32'(trig_at) :

@@ -1496,7 +1496,8 @@ module at_machine #(
     //          byte enables (32-bit cycles; else BHE#, A0), 56 valid, 57
     //          ready, 58 a write, 59 INTR, 60 HLDA, 61 a 32-bit cycle
     //   1 isa  the device sub-cycles: 15:0 the port, 23:16 the byte written,
-    //          31:24 the device's byte, 32 IOR, 33 IOW, 41:34 IRQ0-7 (the
+    //          31:24 the device's byte (between strobes: as the last one
+    //          left them), 32 IOR, 33 IOW, 41:34 IRQ0-7 (the
     //          master's inputs), 49:42 IRQ8-15, 53:50 DACK0-3, 57:54
     //          DACK4-7, 58 DRQ1 (the SB), 59 DRQ2 (the floppy), 60 DRQ5,
     //          61 HRQ, 62 HLDA, 63 INTR
@@ -1507,11 +1508,15 @@ module at_machine #(
     //          48 MEMR#, 49 MEMW#, 50 EOP#, 51 DRQ1, 52 DRQ2, 53 DRQ5, 54 HRQ,
     //          55 HLDA, 56 IRQ5, 57 IRQ6, 58 the DMA's DDR access done
     logic [63:0] la_probe [4];
+    logic [31:0] la_io_held;
+    wire  [31:0] la_io = io_rd || io_wr ? {io_q, wr_byte, port} : la_io_held;
+    always_ff @(posedge clk)
+        la_io_held <= la_io;
     assign la_probe[0] = {2'b00, bus_wide, dma_hlda, intr, bus_write, ready, bus_valid,
                           bus_wide ? bus_be : {2'b00, bus_bhe_n, address[0]}, bus_status,
                           bus_write ? data_out : din, address};
     assign la_probe[1] = {intr, dma_hlda, dma_hrq, sb_drq16, fdc_drq, sb_drq, dma2_ack, dma_ack,
-                          irq2v, irq1v, io_wr, io_rd, io_q, wr_byte, port};
+                          irq2v, irq1v, io_wr, io_rd, la_io};
     assign la_probe[2] = {is_io && bus_valid ? address[15:0] : 16'hffff, dbg_cs, dbg_eip};
     assign la_probe[3] = {5'd0, dma_ddr_done, irq1v[6], irq1v[5], dma_hlda, dma_hrq, sb_drq16,
                           fdc_drq, sb_drq, dma_eop_n, dma_mw_n, dma_mr_n, dma2_ack, dma_ack,

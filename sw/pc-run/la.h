@@ -6,8 +6,9 @@
 // the format version (1), the probe set, the number of entries, the
 // trigger's entry (its index in the file; the number of entries if there
 // was none); then the entries, oldest first, 12 bytes each: the probes
-// (u64) and the machine clocks since the entry before (u32; at most 255,
-// which also means "at least").
+// (u64) and the machine clocks since the entry before (u32, 1-255); an
+// entry with clocks 0 is a gap: no probes, its clocks in the probes' bits
+// 31:0.
 #pragma once
 
 #include <cstdint>
@@ -23,6 +24,7 @@ struct LaConfig {
 	unsigned set = 0;       // 0 cpu, 1 isa, 2 pc, 3 dma
 	bool every = false;     // an entry each clock, not only on a change
 	uint64_t match = 0, mask = 0;   // the trigger (mask 0: at once)
+	uint64_t qmask = 0;     // only entries equal to match here (0: all)
 	unsigned post = 1000;   // entries after the trigger
 };
 
