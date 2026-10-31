@@ -122,6 +122,7 @@ if {[info exists ::env(PC_AT)] && $::env(PC_AT) == 1} {
         $top/rtl/chipset/at/rtc146818.sv \
         $top/rtl/chipset/at/kbc8042.sv \
         $top/rtl/chipset/pci/pci_chipset.sv \
+        $top/rtl/common/logic_analyzer.sv \
         $top/machines/at/at_machine.sv \
     ] [glob $spk/rtl/*.sv $spk/rtl/timing/*.sv $spk/rtl/timed/*.sv]]
     lappend defines PC_AT

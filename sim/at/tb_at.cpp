@@ -3,13 +3,24 @@
 // releases reset and runs until HLT or the time limit, printing the POST
 // codes (port 80h) as they change.
 //
-//   obj/at/Vat_machine --rom FILE [--ms N] [--trace N]
+//   obj/at/Vat_machine --rom FILE [--ms N] [--trace N] [--leds N]
+//                      [--la "SET [MATCH MASK] [post=N] [every]"] [--la-dump FILE]
+//
+// --leds: the keyboard's LEDs expected at the end (MACH_PEEK 40h). --la
+// arms the logic analyzer before the machine starts (pc-run's "la arm"
+// arguments, through its la.cpp), --la-dump writes what it caught at the
+// end (tools/la/ladecode.py reads it).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#include "la.h"
 
 #include "Vat_machine.h"
 #include "verilated.h"
@@ -22,6 +33,8 @@ int main(int argc, char **argv)
 	std::string rom;
 	double ms = 100;
 	long trace = 0;
+	int leds = -1;
+	std::string la_args, la_file;
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "--rom" && i + 1 < argc)
@@ -30,6 +43,12 @@ int main(int argc, char **argv)
 			ms = atof(argv[++i]);
 		else if (a == "--trace" && i + 1 < argc)
 			trace = atol(argv[++i]);
+		else if (a == "--leds" && i + 1 < argc)
+			leds = atoi(argv[++i]);
+		else if (a == "--la" && i + 1 < argc)
+			la_args = argv[++i];
+		else if (a == "--la-dump" && i + 1 < argc)
+			la_file = argv[++i];
 		else if (a[0] != '+') {
 			fprintf(stderr, "unknown argument %s\n", a.c_str());
 			return 2;
@@ -65,6 +84,68 @@ int main(int argc, char **argv)
 	t.ld_we = 0;
 	for (int i = 0; i < 16; i++)
 		tick();
+
+	// The shell's registers as la.cpp uses them: the load port and peek
+	struct TbRegs : pc::Regs {
+		Vat_machine &t;
+		std::function<void()> tick;
+		uint32_t ld = 0;
+		TbRegs(Vat_machine &t, std::function<void()> tick) : t(t), tick(tick) {}
+		uint32_t read(uint32_t off) override
+		{
+			if (off == pc::reg::MACH_PEEK_DATA) {
+				tick();
+				return t.peek_data;
+			}
+			return 0;
+		}
+		void write(uint32_t off, uint32_t v) override
+		{
+			if (off == pc::reg::MACH_PEEK_ADDR) {
+				t.peek_addr = v;
+			} else if (off == pc::reg::LD_ADDR) {
+				ld = v;
+			} else if (off == pc::reg::LD_DATA) {
+				t.ld_we = 1;
+				t.ld_font = ld >> 31;
+				t.ld_addr = ld & 0xfffff;
+				t.ld_data = v;
+				tick();
+				t.ld_we = 0;
+				ld++;
+			}
+		}
+	} regs(t, tick);
+	if (!la_args.empty()) {
+		std::istringstream is(la_args);
+		std::vector<std::string> w;
+		for (std::string x; is >> x;)
+			w.push_back(x);
+		pc::LaConfig c;
+		c.set = unsigned(std::max(0, pc::la_set(w.at(0))));
+		size_t i = 1;
+		if (w.size() >= 3 && w[1].find('=') == std::string::npos) {
+			c.match = strtoull(w[1].c_str(), nullptr, 16);
+			c.mask = strtoull(w[2].c_str(), nullptr, 16);
+			i = 3;
+		}
+		for (; i < w.size(); i++)
+			if (w[i].rfind("post=", 0) == 0)
+				c.post = unsigned(atoi(w[i].c_str() + 5));
+			else if (w[i] == "every")
+				c.every = true;
+		pc::la_arm(regs, c);
+		t.ld_font = 0;
+	}
+	auto la_end = [&]() {
+		if (la_file.empty())
+			return;
+		pc::la_stop(regs);
+		printf("la: %s\n", pc::la_describe(pc::la_status(regs)).c_str());
+		std::string err;
+		if (!pc::la_dump(regs, la_file, err))
+			printf("la: %s\n", err.c_str());
+	};
 	t.rst = 0;
 
 	static const char *st[16] = { "INTA", "?1", "?2", "?3", "HALT", "MEMR", "MEMW", "?7",
@@ -84,9 +165,14 @@ int main(int argc, char **argv)
 		}
 		if (t.halted) {
 			printf("%10.3f us  halted, POST %02x\n", cycles / CLK_HZ * 1e6, post);
-			return post == 0x55 ? 0 : 1;
+			la_end();
+			t.peek_addr = 0x40;
+			tick();
+			printf("keyboard LEDs %x\n", t.peek_data);
+			return post == 0x55 && (leds < 0 || t.peek_data == leds) ? 0 : 1;
 		}
 	}
 	printf("%.0f ms, POST %02x\n", cycles / CLK_HZ * 1000, post);
+	la_end();
 	return 1;
 }

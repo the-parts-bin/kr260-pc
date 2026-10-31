@@ -122,9 +122,10 @@ module at_machine #(
                                         // (the XT's fonts are at 0000-1FFF)
     input  wire  [23:0] ld_addr,
     input  wire   [7:0] ld_data,
-    // The host reads machine state: 00-3F the CMOS RAM (a clock later)
+    // The host reads machine state: 00-3F the CMOS RAM, 40 the keyboard's
+    // LEDs, 41-42 and 4000-FFFF the logic analyzer (a clock later)
     input  wire  [15:0] peek_addr,
-    output logic  [7:0] peek_data,
+    output logic [31:0] peek_data,
 
     // The XT's configuration switches, for an XT BIOS on this machine (see
     // port 62h below)
@@ -298,6 +299,8 @@ module at_machine #(
     logic        dma_mem_we;
     logic  [4:0] cpu_rst_cnt;
     logic        cpu_shutdown;      // a triple fault: resets the CPU, as the AT's logic did
+    logic [15:0] dbg_cs;            // where the CPU is (z386 and z486; the logic analyzer's)
+    logic [31:0] dbg_eip;
     wire         cpu_rst = rst || cpu_rst_cnt != 0;
 
     // synthesis translate_off
@@ -370,6 +373,8 @@ module at_machine #(
             .wide_ack(wide_ack), .din32(din32)
         );
         assign halted = 0;
+        assign dbg_cs = z_cs;
+        assign dbg_eip = z_eip;
         assign queue_count = 4'd1;
         assign data_oe = bus_write;
         assign bus_lock = 0;
@@ -415,11 +420,15 @@ module at_machine #(
             .wide_ack(wide_ack), .din32(din32)
         );
         assign halted = 0;
+        assign dbg_cs = z_cs;
+        assign dbg_eip = z_eip;
         assign queue_count = 4'd1;      // no stalls to charge
         assign data_oe = bus_write;
         assign bus_lock = 0;
     end else begin : g_286
         assign fpu_ferr = 1'b0;
+        assign dbg_cs = 0;
+        assign dbg_eip = 0;
         assign address[31:24] = 0;
         assign bus_wide = 0;
         assign bus_be = 0;
@@ -974,10 +983,16 @@ module at_machine #(
     logic [7:0] rtc_q, rtc_peek;
     // 00-3F the RTC's RAM, 100-1FF the video card's registers (ega's dbg_*)
     logic [7:0] vga_dbg;
-    // (1000-17FF the NE2000's access log)
+    // (1000-17FF the NE2000's access log, 40 the keyboard's LEDs, 41-42 and
+    // 4000-FFFF the logic analyzer's)
     logic [7:0] ne_dbg;
-    assign peek_data = peek_addr[15:6] == 0 ? rtc_peek : peek_addr[15:8] == 8'h01 ? vga_dbg :
-                       peek_addr[15:11] == 5'b00010 ? ne_dbg : 8'hff;
+    logic [2:0] kbd_leds;
+    logic [31:0] la_q;
+    assign peek_data = peek_addr[15:6] == 0 ? 32'(rtc_peek) : peek_addr[15:8] == 8'h01 ? 32'(vga_dbg) :
+                       peek_addr[15:11] == 5'b00010 ? 32'(ne_dbg) :
+                       peek_addr == 16'h0040 ? 32'(kbd_leds) :
+                       peek_addr[15:14] != 0 || peek_addr == 16'h0041 || peek_addr == 16'h0042 ?
+                       la_q : 32'hff;
     rtc146818 #(.FLOPPY_TYPES(FLOPPY_TYPES), .BASE_KB(RAM_BYTES / 1024), .EXT_KB(EXT_MAX_KB)) rtc (
         .clk(clk), .rst(rst), .khz32(khz32), .sec_tick(sec_tick),
         .wr(io_wr && !io_wr_d && sel_rtc), .rd(io_rd && sel_rtc), .a0(port[0]),
@@ -996,7 +1011,7 @@ module at_machine #(
         .wdata(wr_byte), .rdata(kbc_q),
         .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .aux_valid(mouse_valid && mouse_ps2), .aux_data(mouse_data), .aux_ready(aux_ready),
-        .irq1(kbd_irq), .irq12(aux_irq), .a20(a20_kbc), .cpu_reset(kbc_reset)
+        .irq1(kbd_irq), .irq12(aux_irq), .leds(kbd_leds), .a20(a20_kbc), .cpu_reset(kbc_reset)
     );
 
     // =====================================================================
@@ -1471,6 +1486,43 @@ module at_machine #(
         .clk(clk), .rst(rst), .speaker(speaker), .snd_l(sb_l), .snd_r(sb_r),
         .valid(aud_valid), .left(aud_l), .right(aud_r)
     );
+    // =====================================================================
+    // The logic analyzer (rtl/common/logic_analyzer.sv): configured through
+    // the load port's other space at 5000-501F, read through peek (41h its
+    // status, 42h the trigger's entry, 4000-FFFF the entries). Its probe
+    // sets, by number:
+    //   0 cpu  the CPU's bus: 31:0 the address, 47:32 the data (a write's,
+    //          or what the cycle reads), 51:48 the status (ST_*), 55:52 the
+    //          byte enables (32-bit cycles; else BHE#, A0), 56 valid, 57
+    //          ready, 58 a write, 59 INTR, 60 HLDA, 61 a 32-bit cycle
+    //   1 isa  the device sub-cycles: 15:0 the port, 23:16 the byte written,
+    //          31:24 the device's byte, 32 IOR, 33 IOW, 41:34 IRQ0-7 (the
+    //          master's inputs), 49:42 IRQ8-15, 53:50 DACK0-3, 57:54
+    //          DACK4-7, 58 DRQ1 (the SB), 59 DRQ2 (the floppy), 60 DRQ5,
+    //          61 HRQ, 62 HLDA, 63 INTR
+    //   2 pc   where the CPU is: 31:0 EIP, 47:32 CS, 63:48 the port of an
+    //          I/O cycle (else FFFFh)
+    //   3 dma  23:0 the 8237s' address, 31:24 the byte read for a device,
+    //          39:32 the byte a device gave, 43:40 DACK0-3, 47:44 DACK4-7,
+    //          48 MEMR#, 49 MEMW#, 50 EOP#, 51 DRQ1, 52 DRQ2, 53 DRQ5, 54 HRQ,
+    //          55 HLDA, 56 IRQ5, 57 IRQ6, 58 the DMA's DDR access done
+    logic [63:0] la_probe [4];
+    assign la_probe[0] = {2'b00, bus_wide, dma_hlda, intr, bus_write, ready, bus_valid,
+                          bus_wide ? bus_be : {2'b00, bus_bhe_n, address[0]}, bus_status,
+                          bus_write ? data_out : din, address};
+    assign la_probe[1] = {intr, dma_hlda, dma_hrq, sb_drq16, fdc_drq, sb_drq, dma2_ack, dma_ack,
+                          irq2v, irq1v, io_wr, io_rd, io_q, wr_byte, port};
+    assign la_probe[2] = {is_io && bus_valid ? address[15:0] : 16'hffff, dbg_cs, dbg_eip};
+    assign la_probe[3] = {5'd0, dma_ddr_done, irq1v[6], irq1v[5], dma_hlda, dma_hrq, sb_drq16,
+                          fdc_drq, sb_drq, dma_eop_n, dma_mw_n, dma_mr_n, dma2_ack, dma_ack,
+                          dma_wbyte, dma_rbyte, dma_addr};
+    logic_analyzer la (
+        .clk(clk), .probe(la_probe),
+        .cfg_we(ld_we && ld_font && ld_addr[23:5] == 19'(24'h5000 >> 5)), .cfg_a(ld_addr[4:0]),
+        .cfg_d(ld_data),
+        .rd_a(peek_addr[15:14] != 0 ? peek_addr : {15'd0, peek_addr == 16'h0042}), .rd_q(la_q)
+    );
+
 endmodule
 
 `default_nettype wire

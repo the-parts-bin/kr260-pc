@@ -263,7 +263,7 @@ back:	xor ax, ax
 	jmp .t10
 .f9:	fail 9
 
-	; 0A: the 8042: self test, the command byte, a keyboard reset
+	; 0A: the 8042: self test, the command byte, a keyboard reset, its LEDs
 .t10:	post 0ah
 	mov al, 0aah
 	out 64h, al
@@ -282,6 +282,16 @@ back:	xor ax, ax
 	jne .f10
 	call kbc_read
 	cmp al, 0aah
+	jne .f10
+	mov al, 0edh                    ; the LEDs: Num Lock (the testbench
+	out 60h, al                     ; checks them at the end)
+	call kbc_read
+	cmp al, 0fah
+	jne .f10
+	mov al, 02h
+	out 60h, al
+	call kbc_read
+	cmp al, 0fah
 	jne .f10
 	jmp .t11
 .f10:	fail 10

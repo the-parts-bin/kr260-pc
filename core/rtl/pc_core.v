@@ -166,7 +166,7 @@ module pc_core (
     wire [15:0] m_aud_l, m_aud_r;
     wire        m_ddr_req, m_ddr_we, m_ddr_done;
     wire [15:0] m_peek_addr;
-    wire  [7:0] m_peek_data;
+    wire [31:0] m_peek_data;
     wire [25:4] m_ddr_line;
     wire [15:0] m_ddr_wbe;
     wire [127:0] m_ddr_wdata, m_ddr_rdata;
@@ -342,7 +342,7 @@ module pc_core (
     );
 `else
     // (no memory in DDR, nothing to peek, block requests only)
-    assign m_peek_data = 8'hff;
+    assign m_peek_data = 32'hff;
     assign m_blk_kind = 0;
     assign m_blk_ext = 0;
     assign m_ddr_req = 0;

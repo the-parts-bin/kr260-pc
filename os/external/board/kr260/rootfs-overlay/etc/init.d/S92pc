@@ -101,6 +101,10 @@ start() {
 		set -- "$@" --cmos "$DIR/cmos/$id.bin"
 	fi
 	[ -n "$PC_MEMORY" ] && set -- "$@" --memory "$PC_MEMORY"
+	# Its keyboard: an AT's has the extra keys (with E0h)
+	kb=$PC_KEYBOARD
+	[ -z "$kb" ] && { [ "$PC_CMOS" = yes ] && kb=set1 || kb=xt; }
+	set -- "$@" --keyboard "$kb"
 	# Its clock: local time or UTC, in the board's zone or PC_TZ's
 	set -- "$@" --rtc "${PC_RTC:-local}"
 	[ -n "$PC_TZ" ] && export TZ=":/usr/share/zoneinfo/$PC_TZ"

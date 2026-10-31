@@ -15,7 +15,9 @@
 // The keyboard sends AAh (its power-on self test passed) when first enabled
 // (AEh). Keyboard commands (data written to 60h): FFh reset (FAh, AAh), F2h
 // identify (FAh, ABh, 41h translated), EDh/F3h with a parameter (FAh each),
-// EEh echo, F4h/F5h and the rest (FAh).
+// EEh echo, F4h/F5h and the rest (FAh). EDh's parameter sets the LEDs
+// (leds: bit 0 Scroll Lock, 1 Num Lock, 2 Caps Lock; off after FFh), for
+// the host's keyboard.
 //
 // The auxiliary port (the PS/2 mouse) behind it, as on PS/2s and later ATs:
 // command byte bit 1 IRQ12 on aux output, 5 aux disabled; status bit 5 the
@@ -60,6 +62,7 @@ module kbc8042 #(
 
     output logic       irq1,
     output logic       irq12,
+    output logic [2:0] leds,
     output logic       a20,
     output logic       cpu_reset        // a pulse: reset the CPU only
 );
@@ -68,6 +71,7 @@ module kbc8042 #(
     logic       obf, obf_aux, last_cmd, sys;
     logic [7:0] pending;                // a controller command waiting for data
     logic       pend_kbd;               // a keyboard command waiting for data
+    logic       pend_led;               // ... EDh's (else F3h's)
     logic       rd_d;
     logic [9:0] gap;                    // between bytes into the output buffer
 
@@ -117,6 +121,8 @@ module kbc8042 #(
             sys <= 0;
             pending <= 0;
             pend_kbd <= 0;
+            pend_led <= 0;
+            leds <= 0;
             qh <= 0;
             qt <= 0;
             a20 <= 1;                   // the output port powers up high
@@ -301,6 +307,8 @@ module kbc8042 #(
                     q[qt] <= 8'hfa;             // the parameter's ACK
                     qt <= qt + 1'b1;
                     pend_kbd <= 0;
+                    if (pend_led)
+                        leds <= wdata[2:0];
                 end else begin
                     // A command to the keyboard
                     kd <= 17'(KBD_CLKS);
@@ -314,6 +322,7 @@ module kbc8042 #(
                         q[qt] <= 8'hfa;
                         q[qt + 3'd1] <= 8'haa;
                         qt <= qt + 3'd2;
+                        leds <= 0;
                     end
                     8'hf2: begin
                         q[qt] <= 8'hfa;
@@ -326,6 +335,7 @@ module kbc8042 #(
                         q[qt] <= 8'hfa;
                         qt <= qt + 1'b1;
                         pend_kbd <= 1;
+                        pend_led <= wdata == 8'hed;
                     end
                     default: begin q[qt] <= 8'hfa; qt <= qt + 1'b1; end
                     endcase

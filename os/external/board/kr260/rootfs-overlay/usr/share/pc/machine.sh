@@ -11,6 +11,10 @@
 #                    /data/pc/cmos/ID.bin (pc-run --cmos)
 #   PC_MEMORY        an AT's installed RAM in KB (pc-run --memory; the
 #                    bitstreams have up to 16256); unset: all of it
+#   PC_KEYBOARD      its keyboard's scancodes (pc-run --keyboard): xt, the
+#                    83-key keyboard; set1, the 101-key one (E0h for the
+#                    arrows and the rest of the extra keys); unset: set1 for
+#                    an AT (PC_CMOS), xt otherwise
 # The selected machine's ID is in /data/pc/machine (default: xt-cga).
 # Each machine's hard disk is in /data/pc/disks/ID (an image path, or
 # "none"; pc-disk use), else pc.conf's PC_HD0. Floppies and the monitor
@@ -47,6 +51,7 @@ machine_load() {
 	PC_MACHINE_OPTS=
 	PC_CMOS=
 	PC_MEMORY=
+	PC_KEYBOARD=
 	. "$(machine_conf "$1")"
 }
 

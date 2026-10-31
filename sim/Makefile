@@ -48,6 +48,8 @@
 #   make at-test     the AT machine (machines/at, SPK286) runs a test ROM
 #                    (at/attest.asm): RAM, byte lanes, stack and interrupts,
 #                    286 instructions, protected mode; POST 55 when all pass
+#   make at-sb       the same machine with the SB16 runs at/sbtest.asm: the
+#                    card as DOOM's DMX drives it
 #   make at-dos [AT_MS=20000]
 #                    the AT with GLaBIOS (an XT BIOS, until an AT one), the
 #                    Bochs VGABIOS, the XTIDE BIOS, FreeDOS on the disk
@@ -125,7 +127,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: et-display serial sb net pnp l2 at-test at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -538,7 +540,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
 	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
-	$(ROOT)/rtl/chipset/pci/pci_chipset.sv \
+	$(ROOT)/rtl/chipset/pci/pci_chipset.sv $(ROOT)/rtl/common/logic_analyzer.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
 	$(wildcard $(CACHE)/jtopl/hdl/*.v) $(OPL3_RTL) $(ROOT)/machines/at/at_machine.sv
@@ -546,11 +548,13 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 $(SPK286)/rtl/spk286.sv:
 	$(ROOT)/scripts/fetch.sh spk286
 
-obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(AT_RTL) at/tb_at.cpp
+obj/at/Vat_machine: $(SPK286)/rtl/spk286.sv $(AT_RTL) at/tb_at.cpp $(ROOT)/sw/pc-run/la.cpp $(ROOT)/sw/pc-run/la.h
 	mkdir -p obj/at
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -I$(SPK286)/rtl $(XT_INC) \
-		--top-module at_machine -Mdir obj/at $(filter-out %.svh,$(AT_RTL)) at/tb_at.cpp -o Vat_machine
+		-CFLAGS "-std=c++17 -I$(abspath $(ROOT)/sw/pc-run)" \
+		--top-module at_machine -Mdir obj/at $(filter-out %.svh,$(AT_RTL)) at/tb_at.cpp \
+		$(abspath $(ROOT)/sw/pc-run/la.cpp) -o Vat_machine
 
 out/attest.bin: at/attest.asm
 	mkdir -p out
@@ -719,7 +723,24 @@ z386-netlist: $(ZROM)/u/Vtb_ucode_diff $(ZROM)/d/Vtb_decoder_diff
 	cd $(ZROM) && ./d/Vtb_decoder_diff +cycles=$(DECDIFF_CYCLES)
 
 at-test: obj/at/Vat_machine out/attest.bin
-	obj/at/Vat_machine --rom out/attest.bin --ms 400
+	obj/at/Vat_machine --rom out/attest.bin --ms 400 --leds 2
+
+# The SB16 as DOOM drives it (at/sbtest.asm), on the same machine with the
+# SB16 in place of the Pro (without Plug and Play: active at 220h)
+obj/atsb/Vat_machine: $(SPK286)/rtl/spk286.sv $(AT_RTL) at/tb_at.cpp $(ROOT)/sw/pc-run/la.cpp $(ROOT)/sw/pc-run/la.h
+	mkdir -p obj/atsb
+	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
+		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -I$(SPK286)/rtl $(XT_INC) -GSB16=1 -GPNP=0 \
+		-CFLAGS "-std=c++17 -I$(abspath $(ROOT)/sw/pc-run)" \
+		--top-module at_machine -Mdir obj/atsb $(filter-out %.svh,$(AT_RTL)) at/tb_at.cpp \
+		$(abspath $(ROOT)/sw/pc-run/la.cpp) -o Vat_machine
+
+out/sbtest.bin: at/sbtest.asm
+	mkdir -p out
+	nasm -f bin -o $@ $<
+
+at-sb: obj/atsb/Vat_machine out/sbtest.bin
+	obj/atsb/Vat_machine --rom out/sbtest.bin --ms 150
 
 # The XT with the VGA
 VGABIOS := $(CACHE)/martypc/install/media/roms/VGA/BOCHS-VGABIOS.bin

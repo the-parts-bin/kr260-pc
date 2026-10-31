@@ -18,6 +18,10 @@
 // none yet) at a position: pm, ps, sm, ss (primary master and slave,
 // secondary...). --hd0 is the XT's disk and the AT's primary master, --cd
 // a CD-ROM at the secondary master.
+// --keyboard picks the scancodes (input.h): xt (the default) the 83-key
+// keyboard's, set1 the 101-key one's (an AT's 8042 takes set 1), set2. With
+// set1 or set2 the host's keyboards show the LEDs the machine's keyboard
+// was given (an AT: its EDh command, read back through MACH_PEEK 40h).
 // --floppies sets the number of drives the machine has (default: as many as
 // images are given, at least 1), so images can be inserted later. Without
 // --rom the machine is not touched (only disks and input are served). On
@@ -53,6 +57,14 @@
 //   picture SATURATION HUE     the composite picture's settings
 //   menu 0|1                   give the input back to the machine, or take
 //                              it away from it (for the on-screen menu)
+//   la arm SET [MATCH MASK] [post=N] [every]
+//                              an AT's logic analyzer (la.h): capture probe
+//                              set SET (cpu isa pc dma) until the probes
+//                              equal MATCH where MASK has ones (64-bit hex;
+//                              none: at once), then N entries more (1000)
+//   la force|stop              the trigger now; stop capturing
+//   la status                  "ok STATE set=... entries=N next=N trigger=N"
+//   la dump FILE               the capture into FILE (when done or stopped)
 // Each command is answered with "ok" or "error MESSAGE". State lines, sent
 // on connecting and whenever something changes:
 //   floppies N                 number of floppy drives
@@ -88,6 +100,7 @@
 #include "net.h"
 #include "input.h"
 #include "cmos.h"
+#include "la.h"
 #include "picture.h"
 #include "shell.h"
 
@@ -102,6 +115,7 @@ void on_signal(int) { quit = 1; }
 struct InputDev {
 	int fd;
 	std::string name;
+	bool keyboard;
 };
 
 bool test_bit(const unsigned long *bits, unsigned bit)
@@ -125,7 +139,10 @@ void open_inputs(std::vector<InputDev> &devs, bool grab)
 			known |= dev.name == path;
 		if (known)
 			continue;
-		int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+		// (writable for a keyboard's LEDs)
+		int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
+		if (fd < 0)
+			fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
 		if (fd < 0)
 			continue;
 		unsigned long ev[1] = {}, keys[KEY_MAX / (8 * sizeof(long)) + 1] = {};
@@ -143,9 +160,30 @@ void open_inputs(std::vector<InputDev> &devs, bool grab)
 			ioctl(fd, EVIOCGRAB, 1);
 		printf("input: %s (%s)%s\n", path.c_str(), name,
 		       keyboard ? (mouse ? " keyboard, mouse" : " keyboard") : " mouse");
-		devs.push_back({ fd, path });
+		devs.push_back({ fd, path, keyboard });
 	}
 	closedir(d);
+}
+
+// Sets a keyboard's LEDs from the emulated keyboard's (its EDh command:
+// bit 0 Scroll Lock, 1 Num Lock, 2 Caps Lock)
+void set_leds(const InputDev &dev, unsigned leds)
+{
+	if (!dev.keyboard)
+		return;
+	input_event ev[4] = {};
+	ev[0].type = ev[1].type = ev[2].type = EV_LED;
+	ev[0].code = LED_SCROLLL;
+	ev[0].value = leds & 1;
+	ev[1].code = LED_NUML;
+	ev[1].value = leds >> 1 & 1;
+	ev[2].code = LED_CAPSL;
+	ev[2].value = leds >> 2 & 1;
+	ev[3].type = EV_SYN;
+	ev[3].code = SYN_REPORT;
+	if (write(dev.fd, ev, sizeof(ev)) < 0) {
+		// read-only, or gone (the read finds out)
+	}
 }
 
 void usage()
@@ -524,6 +562,10 @@ int main(int argc, char **argv)
 	bool mouse_moved = false;
 	bool mouse_report = false;      // a complete report (EV_SYN) not sent yet
 	std::set<unsigned> keys_down;   // as the machine sees them
+	// An AT's keyboard LEDs (MACH_PEEK 40h), on the keyboards
+	const bool at_leds = !roms.empty() && kbd != Scancodes::XT83;
+	unsigned leds = 0;
+	size_t leds_devs = 0;           // the devices that have them
 	bool menu = false;              // the on-screen menu has the input
 
 	// Input to the menu and back. The machine gets the releases of the keys
@@ -633,6 +675,42 @@ int main(int argc, char **argv)
 			control.broadcast("picture " + std::to_string(saturation) + " " + std::to_string(hue));
 		} else if (w[0] == "menu" && w.size() == 2 && (w[1] == "0" || w[1] == "1")) {
 			set_menu(w[1] == "1");
+		} else if (w[0] == "la" && w.size() >= 2) {
+			if (!cmos)
+				return "error no logic analyzer (an AT's, --cmos)";
+			if (w[1] == "arm" && w.size() >= 3) {
+				LaConfig c;
+				int set = la_set(w[2]);
+				if (set < 0)
+					return "error probe set: cpu isa pc dma";
+				c.set = unsigned(set);
+				size_t i = 3;
+				if (w.size() >= 5 && w[3].find('=') == std::string::npos) {
+					c.match = strtoull(w[3].c_str(), nullptr, 16);
+					c.mask = strtoull(w[4].c_str(), nullptr, 16);
+					i = 5;
+				}
+				for (; i < w.size(); i++) {
+					if (w[i].rfind("post=", 0) == 0)
+						c.post = unsigned(std::clamp(atoi(w[i].c_str() + 5), 0, 65535));
+					else if (w[i] == "every")
+						c.every = true;
+					else
+						return "error la arm SET [MATCH MASK] [post=N] [every]";
+				}
+				la_arm(shell, c);
+			} else if (w[1] == "force" && w.size() == 2) {
+				la_force(shell);
+			} else if (w[1] == "stop" && w.size() == 2) {
+				la_stop(shell);
+			} else if (w[1] == "status" && w.size() == 2) {
+				return "ok " + la_describe(la_status(shell));
+			} else if (w[1] == "dump" && w.size() == 3) {
+				if (!la_dump(shell, w[2], err))
+					return "error " + err;
+			} else {
+				return "error la arm|force|stop|status|dump";
+			}
 		} else if (w[0] != "state" || w.size() != 1) {
 			return "error unknown command";
 		}
@@ -704,6 +782,18 @@ int main(int argc, char **argv)
 			// The CMOS settings, if they changed (every 5 s)
 			if (cmos && last_scan % 5 == 0)
 				cmos->poll(shell);
+		}
+		if (at_leds) {
+			shell.write(reg::MACH_PEEK_ADDR, 0x40);
+			shell.read(reg::MACH_PEEK_DATA);    // (the round trip, as cmos_read)
+			// (FFh: a bitstream without them)
+			unsigned l = shell.read(reg::MACH_PEEK_DATA);
+			if (l != 0xff && (l != leds || inputs.size() != leds_devs)) {
+				leds = l;
+				leds_devs = inputs.size();
+				for (const InputDev &d : inputs)
+					set_leds(d, leds);
+			}
 		}
 		for (size_t i = 0; i < inputs.size(); i++) {
 			const InputDev &d = inputs[i];

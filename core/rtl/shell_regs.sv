@@ -50,9 +50,11 @@
 //   0x0D4 MACH_CFG3     machine configuration word 3 (XT: floppy 1 media)
 //   0x0D8 MEM_BASE_LO   guest RAM in DDR (physical, 16-byte aligned; the
 //   0x0DC MEM_BASE_HI   window of rtl/mem/ddr_port.sv)
-//   0x0E0 MACH_PEEK_ADDR  machine state to read (AT: 00-3F the CMOS RAM)
-//   0x0E4 MACH_PEEK_DATA  [7:0] its byte (valid a few microseconds after
-//                       the address was written)
+//   0x0E0 MACH_PEEK_ADDR  machine state to read (AT: 00-3F the CMOS RAM,
+//                       40 the keyboard's LEDs, 41-42 and 4000-FFFF the
+//                       logic analyzer's, rtl/common/logic_analyzer.sv)
+//   0x0E4 MACH_PEEK_DATA  its value (a byte, the analyzer's 32 bits; valid
+//                       a few microseconds after the address was written)
 //   0x0E8 MACH_CFG4     machine configuration word 4 (AT: [3:0] the IDE
 //                       drives present: primary master, slave, secondary;
 //                       [8] received frames wait for the NE2000)
@@ -111,7 +113,7 @@ module shell_regs #(
     output logic [39:0] fb_base,
     output logic [39:0] mem_base,
     output logic [15:0] mach_peek_addr,
-    input  wire   [7:0] mach_peek_data,
+    input  wire  [31:0] mach_peek_data,
     output logic [11:0] out_x0, out_w,
     output logic [10:0] out_y0, out_h,
     output logic  [1:0] out_filter,         // 0 sharp bilinear, 1 bilinear, 2 nearest
@@ -380,7 +382,7 @@ module shell_regs #(
             10'h036: s_axi_rdata <= mem_base[31:0];
             10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h038: s_axi_rdata <= {16'd0, mach_peek_addr};
-            10'h039: s_axi_rdata <= {24'd0, mach_peek_data};
+            10'h039: s_axi_rdata <= mach_peek_data;
             10'h02f: s_axi_rdata <= {24'd0, mach_post};
             10'h030: s_axi_rdata <= {ld_font, 11'd0, ld_addr};
             10'h032: s_axi_rdata <= {31'd0, ld_full};

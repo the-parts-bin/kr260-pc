@@ -122,7 +122,7 @@ module pc_shell (
     output wire   [7:0] m_ld_data,
     // Machine state the host reads (MACH_PEEK_*)
     output wire  [15:0] m_peek_addr,
-    input  wire   [7:0] m_peek_data,
+    input  wire  [31:0] m_peek_data,
 
     // Guest RAM in DDR (m_clk domain): the machine's 16-byte lines (see
     // rtl/mem/ddr_port.sv) and their AXI master (to a PS HP port, in m_clk),
@@ -235,7 +235,7 @@ module pc_shell (
     wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3, mach_cfg4;
     wire [39:0] mem_base;
     wire [15:0] mach_peek_addr;
-    wire  [7:0] mach_peek_data;
+    wire [31:0] mach_peek_data;
     wire [20:0] ld_word;
     wire  [7:0] ld_byte, mach_post;
 
@@ -303,7 +303,7 @@ module pc_shell (
     cdc_sync #(.W(8)) post_sync (.clk(clk), .d(m_post), .q(mach_post));
     // (quasi-static both ways: software waits before reading the byte)
     cdc_sync #(.W(16)) peek_a_sync (.clk(m_clk), .d(mach_peek_addr), .q(m_peek_addr));
-    cdc_sync #(.W(8)) peek_d_sync (.clk(clk), .d(m_peek_data), .q(mach_peek_data));
+    cdc_sync #(.W(32)) peek_d_sync (.clk(clk), .d(m_peek_data), .q(mach_peek_data));
 
     // Guest RAM in DDR. The port is reset with the shell, not the machine
     // (an AXI transaction is never cut short); the machine's reset only
