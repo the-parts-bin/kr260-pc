@@ -336,7 +336,7 @@ module at_machine #(
         // Lines come as bursts of words (no whole-line responses)
         // (C0000-FFFFF: on the AT board ROM, the CPU drops writes there
         // itself; on the PCI board the PAM registers decide)
-        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87)) cpu (
+        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(PCI)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),

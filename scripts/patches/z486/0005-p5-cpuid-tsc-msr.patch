@@ -1,0 +1,798 @@
+diff --git a/data_unit.sv b/data_unit.sv
+index d7d2bd1..349c326 100644
+--- a/data_unit.sv
++++ b/data_unit.sv
+@@ -5,7 +5,10 @@
+ `include "z486_platform.svh"
+ module data_unit
+     import z486_pkg::*;
+-(
++#(
++    parameter bit P5 = 0,               // CPUID, the TSC, the MSRs, EFLAGS.ID
++    parameter bit P5_FPU = 0            // CPUID's FPU bit
++) (
+     // Clock and reset
+     input  logic        clk,
+     input  logic        reset_n,
+@@ -558,7 +561,7 @@ function automatic logic [31:0] read_alu_source(input logic [5:0] field);
+         ALUSRC_PROTUN: read_alu_source = protun;
+         ALUSRC_ALLONES: read_alu_source = 32'hffff_ffff;
+         ALUSRC_EFLAGS_PUSH: read_alu_source = 32'hfffc_ffff;
+-        ALUSRC_FLAGS_MASK: read_alu_source = 32'h0007_7fd7;
++        ALUSRC_FLAGS_MASK: read_alu_source = P5 ? 32'h0027_7fd7 : 32'h0007_7fd7;
+         ALUSRC_CONST_4000: read_alu_source = 32'h4000;
+         ALUSRC_CONST_N200: read_alu_source = 32'hffff_fdff;
+         ALUSRC_CONST_8: read_alu_source = 32'd8;
+@@ -969,17 +972,29 @@ end
+ 
+ // All GPR producers retain their original ordering. Later assignments are
+ // younger and therefore win when two producers target the same register.
++// P5: the time stamp counter (MSR 10h), a count of the CPU's clocks
++logic [63:0] tsc;
++// CPUID (Pentium P54C: family 5, model 2, stepping 5): leaf 0 the highest
++// leaf and the vendor, leaf 1 the signature and the features (FPU, TSC,
++// MSR), others zero
++localparam logic [31:0] P5_SIGNATURE = 32'h0000_0525;
++wire [31:0] cpuid_leaf = read_gpr_load_forwarded(3'd0, 2'd2);
++wire [31:0] msr_ecx = read_gpr_load_forwarded(3'd1, 2'd2);
++wire [63:0] msr_wdata = {read_gpr_load_forwarded(3'd2, 2'd2), read_gpr_load_forwarded(3'd0, 2'd2)};
++
+ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+         eax     <= 32'd0;
+         ecx     <= 32'd0;
+-        edx     <= 32'h0000_0303;
++        edx     <= P5 ? P5_SIGNATURE : 32'h0000_0303;
+         ebx     <= 32'd0;
+         esp     <= 32'd0;
+         ebp     <= 32'd0;
+         esi     <= 32'd0;
+         edi     <= 32'd0;
++        tsc     <= 64'd0;
+     end else begin
++        tsc <= tsc + 1'b1;
+         if (recipe_shift_write.valid)
+             write_gpr(recipe_shift_write.dst, recipe_shift_data,
+                       recipe_shift_write.size);
+@@ -1026,6 +1041,43 @@ always_ff @(posedge clk) begin
+                 DEST_AL:  write_gpr(3'd0, dest_value, 2'd0);
+                 DEST_AH:  write_gpr(3'd4, dest_value, 2'd0);
+ 
++                DEST_USTEP_CPUID:
++                    if (P5)
++                        case (cpuid_leaf)
++                            32'd0: begin
++                                eax <= 32'd1;
++                                ebx <= 32'h756e_6547;   // "Genu"
++                                edx <= 32'h4965_6e69;   // "ineI"
++                                ecx <= 32'h6c65_746e;   // "ntel"
++                            end
++                            32'd1: begin
++                                eax <= P5_SIGNATURE;
++                                ebx <= 32'd0;
++                                ecx <= 32'd0;
++                                edx <= {26'd0, 2'b11, 3'd0, P5_FPU};
++                            end
++                            default: begin
++                                eax <= 32'd0;
++                                ebx <= 32'd0;
++                                ecx <= 32'd0;
++                                edx <= 32'd0;
++                            end
++                        endcase
++
++                DEST_USTEP_RDTSC:
++                    if (P5)
++                        {edx, eax} <= tsc;
++
++                // RDMSR (0F 32) / WRMSR (0F 30): the TSC; the others read
++                // as zero and ignore writes
++                DEST_USTEP_MSR:
++                    if (P5) begin
++                        if (instr.opcode[1])
++                            {edx, eax} <= msr_ecx == 32'h10 ? tsc : 64'd0;
++                        else if (msr_ecx == 32'h10)
++                            tsc <= msr_wdata;
++                    end
++
+                 DEST_USTEP_BSWAP:
+                     write_gpr(src_reg_sel_r,
+                               {dest_value[7:0], dest_value[15:8],
+@@ -1369,6 +1421,8 @@ always_ff @(posedge clk) begin
+                 // retain the decoded width for the 486-only AC bit.
+                 if (instr.data32)
+                     eflags[18] <= dest_value[18];
++                if (P5 && instr.data32)
++                    eflags[21] <= dest_value[21];
+ 
+                 if (pe) begin
+                     eflags[7:0]   <= (dest_value[7:0] & 8'hD5) | 8'h02;
+@@ -1389,7 +1443,7 @@ always_ff @(posedge clk) begin
+             end
+ 
+             if (dest == DEST_EFLAGS)
+-                eflags <= (dest_value & 32'h0007_7fd5) | 32'h0000_0002;
++                eflags <= (dest_value & (P5 ? 32'h0027_7fd5 : 32'h0007_7fd5)) | 32'h0000_0002;
+         end
+ 
+         if (clear_rf)
+diff --git a/decoder.sv b/decoder.sv
+index c5958e3..7825e9d 100644
+--- a/decoder.sv
++++ b/decoder.sv
+@@ -6,7 +6,9 @@
+ `include "z486_platform.svh"
+ module decoder
+     import z486_pkg::*;
+-(
++#(
++    parameter bit P5 = 0                // CPUID, RDTSC, RDMSR/WRMSR (else #UD)
++) (
+     input               clk,
+     input               reset_n,
+ 
+@@ -687,6 +689,7 @@ task automatic build_struct_work(
+     logic        instr_xadd;
+     logic        instr_cmpxchg;
+     logic        instr_invd;
++    logic        instr_p5;
+     logic [11:0] entry_486;
+     logic        is_setcc;
+     logic        is_movzx_movsx;
+@@ -735,10 +738,15 @@ task automatic build_struct_work(
+         instr_xadd = prefix_0f && (opcode[7:1] == 7'b1100000);
+         instr_cmpxchg = prefix_0f && (opcode[7:1] == 7'b1011000);
+         instr_invd = prefix_0f && (opcode[7:1] == 7'b0000100);
++        // P5: CPUID (0F A2), WRMSR (0F 30), RDTSC (0F 31), RDMSR (0F 32)
++        instr_p5 = P5 && prefix_0f &&
++                   (opcode == 8'hA2 || (opcode[7:2] == 6'b001100 && opcode[1:0] != 2'b11));
+         entry_486 = instr_bswap ? UADDR_BSWAP :
+                     instr_xadd ? ((modrm[7:6] == 2'b11) ? UADDR_XADD_R : UADDR_XADD_M) :
+                     instr_cmpxchg ? ((modrm[7:6] == 2'b11) ? UADDR_CMPXCHG_R
+                                                            : UADDR_CMPXCHG_M) :
++                    instr_p5 ? (opcode == 8'hA2 ? UADDR_CPUID :
++                                opcode == 8'h31 ? UADDR_RDTSC : UADDR_MSR) :
+                     UADDR_INVD;
+         w.entry.boundary_action = invalid_lock ? BOUNDARY_ACTION_NONE :
+             decode_boundary_action(prefix_0f, opcode, has_modrm, modrm);
+@@ -785,12 +793,12 @@ task automatic build_struct_work(
+             w.entry.repeat_kind = opcode[0] ? REPEAT_KIND_LOOPE
+                                              : REPEAT_KIND_LOOPNE;
+         w.entry.entry_point = invalid_lock ? UADDR_INVALID_LOCK :
+-                              (instr_bswap || instr_xadd || instr_cmpxchg || instr_invd)
+-                                  ? entry_486 : entry_final[11:0];
++                              (instr_bswap || instr_xadd || instr_cmpxchg || instr_invd ||
++                               instr_p5) ? entry_486 : entry_final[11:0];
+         w.entry.stack_op = (invalid_lock || instr_bswap || instr_xadd || instr_cmpxchg ||
+-                            instr_invd) ? 1'b0 : entry_final[13];
++                            instr_invd || instr_p5) ? 1'b0 : entry_final[13];
+         w.entry.stack_dir = (invalid_lock || instr_bswap || instr_xadd || instr_cmpxchg ||
+-                             instr_invd) ? 1'b0 : entry_final[12];
++                             instr_invd || instr_p5) ? 1'b0 : entry_final[12];
+         // The decode ROMs hold the effective (overlay-resolved) entry and its
+         // recipe ID. A REP or LOCK prefix leaves no hardwired recipe; an
+         // invalid LOCK's #UD entry has no early kind or entry action. ADC/SBB
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index e342a28..ea0f496 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -34,6 +34,9 @@ DEST_USTEP_INVLPG = 0x70   # Optimizer-owned: invalidate one TLB page.
+ DEST_USTEP_X87_STORE = 0x71 # Optimizer-owned: x87 store command and result read.
+ DEST_USTEP_ALU = 0x7E       # Optimizer-owned: commit this word's ALU result to DSTREG.
+ DEST_USTEP_BSWAP = 0x7C     # Optimizer-owned: byte-swap SRCREG into itself.
++DEST_USTEP_CPUID = 0x72     # Optimizer-owned: P5 CPUID.
++DEST_USTEP_RDTSC = 0x73     # Optimizer-owned: P5 RDTSC.
++DEST_USTEP_MSR = 0x74       # Optimizer-owned: P5 RDMSR/WRMSR.
+ ALUJMP_JDESCA = 0x20        # Optimizer-owned: jump if descriptor A bit is set.
+ ALUJMP_USTEP_AAD_SHIFT = 0x21 # Optimizer-owned: AAD barrel result and CF clear.
+ ALUJMP_USTEP_IMUL_FLAGS = 0x1E # Optimizer-owned: IMUL CF/OF from the DSP product.
+@@ -233,6 +236,28 @@ PATCHES = [
+     Patch(0x9F5, "INVD/WBINVD: blank RNI delay slot",
+           copy_from=0x030),
+ 
++    # ---- P5 instruction extensions (the decoder's P5 parameter) ---------
++    # CPUID (0F A2), RDTSC (0F 31): one ustep writes the registers from the
++    # data unit's tables and counter. RDMSR/WRMSR (0F 32/30): CPL 0 only (as
++    # INVD), then (as CLTS, not in the jump's delay slot, which runs either
++    # way) the ustep reads or writes MSR[ECX].
++    Patch(0x9F6, "CPUID: EAX/EBX/ECX/EDX from the leaf in EAX + RNI",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_CPUID, op=0)),
++    Patch(0x9F7, "CPUID: blank RNI delay slot",
++          copy_from=0x030),
++    Patch(0x9F8, "RDTSC: EDX:EAX from the time stamp counter + RNI",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_RDTSC, op=0)),
++    Patch(0x9F9, "RDTSC: blank RNI delay slot",
++          copy_from=0x030),
++    Patch(0x9FA, "RDMSR/WRMSR: LJMPNP NO_PRIVILEGE (as CLTS)",
++          copy_from=0x0DC),
++    Patch(0x9FB, "RDMSR/WRMSR: blank jump delay slot",
++          copy_from=0x030),
++    Patch(0x9FC, "RDMSR/WRMSR: MSR[ECX] <-> EDX:EAX + RNI",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_MSR, op=0)),
++    Patch(0x9FD, "RDMSR/WRMSR: blank RNI delay slot",
++          copy_from=0x030),
++
+     # 0F 01 /7 uses an address operand but performs no data transfer. The CPU
+     # sidecar serializes this RNI word with the paging unit and invalidates the
+     # addressed TLB entry; the following blank word is its architectural delay
+diff --git a/tests/Makefile b/tests/Makefile
+index 3480948..fa9ea51 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -112,7 +112,7 @@ CPP_PLA4_SRCS := sim_main_pla4.cpp
+ PLA4_RTL := $(Z486_DIR)/protection.sv
+ 
+ # Targets
+-.PHONY: all build test-simple test-full test-386 test-186 test-protected test-pla4 test-l1-cache test-l1-icache test-memory-order test-x87-bridge test-x87-sequencer test-x87-executor test-x87-testfloat test-x87-fifo test-x87-core test-x87-integration test-x87-integer dhrystone clean help
++.PHONY: all build test-simple test-full test-386 test-186 test-protected test-pla4 test-l1-cache test-l1-icache test-memory-order test-x87-bridge test-x87-sequencer test-x87-executor test-x87-testfloat test-x87-fifo test-x87-core test-x87-integration test-x87-integer test-p5 dhrystone clean help
+ 
+ all: build
+ 
+@@ -138,6 +138,14 @@ obj_dir_x87/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PRO
+ 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Build complete: obj_dir_x87/Vtb_protected_mode"
+ 
++# The P5 additions (CPUID, RDTSC, the MSRs): Z486_TESTBENCH=obj_dir_p5/Vtb_protected_mode
++obj_dir_p5/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
++	@echo "Building P5 protected mode testbench with Verilator..."
++	cp -f ../*.hex .
++	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_p5 -GP5=1 --top-module tb_protected_mode \
++		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
++	@echo "Build complete: obj_dir_p5/Vtb_protected_mode"
++
+ obj_dir_quake/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_QUAKE_SNAPSHOT_SRCS)
+ 	@echo "Building 64MB workload snapshot replay..."
+ 	cp -f ../*.hex .
+@@ -354,6 +362,10 @@ test-x87-integration: obj_dir_x87/Vtb_protected_mode
+ 	@echo "Running x87-enabled CPU protocol tests..."
+ 	Z486_ENABLE_X87=1 Z486_TESTBENCH=$(CURDIR)/obj_dir_x87/Vtb_protected_mode ./test_protected_mode.py x87_protocol x87_env32 x87_arithmetic x87_m32_page_fault x87_heap32 x87_qemu_special x87_qemu_exceptions x87_off_sx x87_387_ops x87_trans_poly x87_bcd_alias x87_m80_multiply x87_store_rounding
+ 
++# The P5 additions (CPUID, RDTSC, RDMSR/WRMSR, EFLAGS.ID)
++test-p5: obj_dir_p5/Vtb_protected_mode
++	Z486_ENABLE_P5=1 Z486_TESTBENCH=$(CURDIR)/obj_dir_p5/Vtb_protected_mode ./test_protected_mode.py p5_cpuid p5_msr_gp
++
+ test-x87-integer: obj_dir_x87_int/Vtb_z486
+ 	@echo "Running integer regressions with x87 enabled..."
+ 	Z486_TESTBENCH=$(CURDIR)/obj_dir_x87_int/Vtb_z486 ./test_simple.py --no-color
+diff --git a/tests/programs/p5_cpuid.asm b/tests/programs/p5_cpuid.asm
+new file mode 100644
+index 0000000..b3539af
+--- /dev/null
++++ b/tests/programs/p5_cpuid.asm
+@@ -0,0 +1,133 @@
++; P5 additions (z486 P5=1): EFLAGS.ID toggles, CPUID leaves 0, 1 and
++; beyond, RDTSC counts, WRMSR/RDMSR of the TSC (MSR 10h), an unknown MSR
++; reads zero.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 the failing
++; step (kept in BP: CPUID writes the others).
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++
++start:
++    cli
++    xor ax, ax
++    mov ss, ax
++    mov sp, 0x8000
++
++    ; 1: EFLAGS.ID (bit 21) can be set and cleared
++    mov bp, 1
++    pushfd
++    pop eax
++    mov ecx, eax
++    xor eax, 0x00200000
++    push eax
++    popfd
++    pushfd
++    pop eax
++    xor eax, ecx
++    cmp eax, 0x00200000
++    jne fail
++    push ecx
++    popfd
++    pushfd
++    pop eax
++    cmp eax, ecx
++    jne fail
++
++    ; 2: leaf 0: the highest leaf, GenuineIntel
++    mov bp, 2
++    xor eax, eax
++    mov ebx, 0x11111111
++    mov ecx, 0x22222222
++    mov edx, 0x33333333
++    cpuid
++    cmp eax, 1
++    jne fail2
++    cmp ebx, 'Genu'
++    jne fail2
++    cmp edx, 'ineI'
++    jne fail2
++    cmp ecx, 'ntel'
++    jne fail2
++
++    ; 3: leaf 1: family 5, TSC and MSR
++    mov eax, 1
++    cpuid
++    mov bp, 3
++    cmp eax, 0x525
++    jne fail
++    test ebx, ebx
++    jnz fail
++    and edx, 0x30
++    cmp edx, 0x30
++    jne fail
++
++    ; 4: leaf 2 (none): zeros
++    mov bp, 4
++    mov eax, 2
++    cpuid
++    or eax, ebx
++    or eax, ecx
++    or eax, edx
++    jnz fail
++
++    ; 5: RDTSC counts up
++    mov bp, 5
++    rdtsc
++    mov esi, eax
++    mov edi, edx
++    nop
++    nop
++    rdtsc
++    sub eax, esi
++    sbb edx, edi
++    jnz fail
++    cmp eax, 2
++    jb fail
++    cmp eax, 1000
++    ja fail
++
++    ; 6: WRMSR 10h sets the TSC, RDMSR and RDTSC read it back
++    mov bp, 6
++    mov ecx, 0x10
++    mov edx, 0x12345678
++    mov eax, 0xfffff000
++    wrmsr
++    xor eax, eax
++    xor edx, edx
++    rdmsr
++    cmp edx, 0x12345678
++    jne fail
++    cmp eax, 0xfffff000
++    jb fail
++    cmp eax, 0xfffff100
++    ja fail
++    rdtsc
++    cmp edx, 0x12345678
++    jne fail
++
++    ; 7: an unknown MSR reads zero, its write does nothing
++    mov bp, 7
++    mov ecx, 0x1234
++    mov eax, 0x5555
++    mov edx, 0x6666
++    wrmsr
++    rdmsr
++    or eax, edx
++    jnz fail
++
++    mov al, 0x01
++    out STATUS_PORT, al
++    hlt
++
++fail2:
++    mov bp, 2
++fail:
++    mov ax, bp
++    out DATA_PORT, al
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
+diff --git a/tests/programs/p5_cpuid.json b/tests/programs/p5_cpuid.json
+new file mode 100644
+index 0000000..ed1d71f
+--- /dev/null
++++ b/tests/programs/p5_cpuid.json
+@@ -0,0 +1,18 @@
++{
++  "asm": "p5_cpuid.asm",
++  "requires_p5": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5
++}
+diff --git a/tests/programs/p5_msr_gp.asm b/tests/programs/p5_msr_gp.asm
+new file mode 100644
+index 0000000..7d0923d
+--- /dev/null
++++ b/tests/programs/p5_msr_gp.asm
+@@ -0,0 +1,196 @@
++; p5_msr_gp.asm - RDMSR and WRMSR at CPL 3 fault (#GP(0)) at the
++; instruction, and the WRMSR changes nothing; CPUID and RDTSC run at CPL 3.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++SEL_CODE0   equ 0x08
++SEL_DATA0   equ 0x10
++SEL_CODE3   equ 0x18    ; 16-bit code, DPL 3
++SEL_DATA3   equ 0x20
++SEL_TSS     equ 0x28
++
++SEL_CODE3_RPL3 equ (SEL_CODE3 | 3)
++SEL_DATA3_RPL3 equ (SEL_DATA3 | 3)
++
++STACK0_TOP  equ 0x3000
++STACK3_TOP  equ 0x4000
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword SEL_CODE0:pm_entry
++
++BITS 32
++pm_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, STACK0_TOP
++
++    mov ax, SEL_TSS
++    ltr ax
++
++    ; the TSC's high dword: 1
++    mov ecx, 0x10
++    mov edx, 1
++    xor eax, eax
++    wrmsr
++
++    ; IRET outer-level to 16-bit ring 3 with IOPL=0, IF=1
++    push dword SEL_DATA3_RPL3   ; SS3
++    push dword STACK3_TOP       ; ESP3
++    push dword 0x00000202       ; EFLAGS IOPL=0
++    push dword SEL_CODE3_RPL3
++    push dword ring3_entry
++    iretd
++
++BITS 16
++ring3_entry:
++    mov ax, SEL_DATA3_RPL3
++    mov ds, ax
++    ; CPUID and RDTSC run at CPL 3 (no CR4.TSD): a fault fails
++    xor eax, eax
++    cpuid
++    rdtsc
++    mov ecx, 0x10
++site1:
++    rdmsr                       ; #GP
++    mov edx, 0x55
++site2:
++    wrmsr                       ; #GP, the TSC unchanged
++done_site:
++    hlt                         ; #GP: the handler checks the TSC
++    jmp $
++
++;------------------------------------------------------------------
++; Ring 0 #GP handler via DPL0 386 interrupt gate
++;------------------------------------------------------------------
++BITS 32
++isr_gp:
++    ; frame: [esp]=err, +4 EIP, +8 CS, +12 EFLAGS, +16 ESP3, +20 SS3
++    push ds
++    push eax
++    push ebx
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov ebx, [gp_count]
++    mov eax, [esp+16]           ; EIP
++    cmp ebx, NSITES
++    je .done
++    cmp eax, [sites + ebx*4]
++    jne fail_22
++    mov eax, [esp+12]
++    cmp eax, 0
++    jne fail_21
++    inc dword [gp_count]
++    add dword [esp+16], 2       ; skip the 2-byte instruction
++    pop ebx
++    pop eax
++    pop ds
++    add esp, 4                  ; error code
++    iretd
++.done:
++    cmp eax, done_site
++    jne fail_24
++    mov ecx, 0x10
++    rdmsr
++    cmp edx, 1
++    jne fail_25
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++fail_21:
++    mov eax, 0x21
++    jmp fail
++fail_22:
++    shl eax, 16
++    mov al, 0x22
++    mov ah, bl
++    jmp fail
++fail_24:
++    shl eax, 16
++    mov al, 0x24
++    jmp fail
++fail_25:
++    mov eax, 0x25
++fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++;==================================================================
++; Data
++;==================================================================
++NSITES equ 2
++align 4
++gp_count:
++    dd 0
++sites:
++    dd site1, site2
++
++align 8
++gdt:
++    dq 0x0000000000000000
++    ; 0x08: ring0 32-bit code, base 0x10000
++    dq 0x00CF9B010000FFFF
++    ; 0x10: ring0 32-bit data, base 0x10000
++    dq 0x00CF93010000FFFF
++    ; 0x18: ring3 16-bit code, base 0x10000, limit 0xFFFF
++    dq 0x0000FB010000FFFF
++    ; 0x20: ring3 data, base 0x10000 (DPL=3)
++    dq 0x00CFF3010000FFFF
++    ; 0x28: available 386 TSS (type 9), base = tss386+0x10000, limit 0x67
++    dw 0x0067
++    dw tss386
++    db 0x01
++    db 0x89
++    db 0x00
++    db 0x00
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++
++; IDT: vector 0x0D = 386 interrupt gate, DPL0, ring0 handler
++align 8
++idt:
++    times 0x0D dq 0
++    dw isr_gp                   ; offset [15:0]
++    dw SEL_CODE0
++    db 0
++    db 10001110b                ; P=1 DPL=0 type=E (386 int gate)
++    dw 0                        ; offset [31:16]
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++; 386 TSS: ESP0 at +4, SS0 at +8
++align 4
++tss386:
++    dd 0
++    dd STACK0_TOP               ; +4  ESP0
++    dd SEL_DATA0                ; +8  SS0
++    times 23 dd 0
++tss386_end:
+diff --git a/tests/programs/p5_msr_gp.json b/tests/programs/p5_msr_gp.json
+new file mode 100644
+index 0000000..e7618fb
+--- /dev/null
++++ b/tests/programs/p5_msr_gp.json
+@@ -0,0 +1,17 @@
++{
++  "asm": "p5_msr_gp.asm",
++  "requires_p5": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": []
++}
+diff --git a/tests/tb_protected_mode.sv b/tests/tb_protected_mode.sv
+index abd14ea..75272fd 100644
+--- a/tests/tb_protected_mode.sv
++++ b/tests/tb_protected_mode.sv
+@@ -5,6 +5,7 @@
+ 
+ module tb_protected_mode #(
+     parameter ENABLE_X87 = 0,
++    parameter P5 = 0,
+     parameter ENABLE_SHARED_MAILBOX = 0,
+     parameter MEM_SIZE = 1 << 19,
+     parameter DCACHE_SET_BITS = 7,
+@@ -41,6 +42,7 @@ module tb_protected_mode #(
+     // Instantiate the z486 CPU
+     z486 #(
+         .ENABLE_X87(ENABLE_X87),
++        .P5(P5),
+         .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
+         .DCACHE_SET_BITS(DCACHE_SET_BITS),
+         .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP)
+diff --git a/tests/test_protected_mode.py b/tests/test_protected_mode.py
+index 4a8f733..4dbdf99 100755
+--- a/tests/test_protected_mode.py
++++ b/tests/test_protected_mode.py
+@@ -484,6 +484,18 @@ Examples:
+         tests_to_run = [name for name in tests_to_run
+                         if not TESTS[name].get("requires_x87", False)]
+ 
++    if os.environ.get("Z486_ENABLE_P5") != "1":
++        requested_p5 = [name for name in tests_to_run
++                        if TESTS[name].get("requires_p5", False)]
++        if args.tests and requested_p5:
++            print("Error: P5 test(s) require the P5 testbench: "
++                  + ", ".join(requested_p5))
++            print("Run `make test-p5` or set Z486_ENABLE_P5=1 "
++                  "and Z486_TESTBENCH to obj_dir_p5/Vtb_protected_mode.")
++            return 1
++        tests_to_run = [name for name in tests_to_run
++                        if not TESTS[name].get("requires_p5", False)]
++
+     # Run tests
+     passed_count = 0
+     failed_count = 0
+diff --git a/ucode.hex b/ucode.hex
+index 3089fc8..7bb5bc9 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2548,13 +2548,13 @@ BF7FFFFFFF
+ 027F8797FF
+ 1FFFFFF8FF
+ 1FFFFFFFFF
++1FF2FFF8FF
+ 1FFFFFFFFF
++1FF3FFF8FF
+ 1FFFFFFFFF
++027F8797FF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FF4FFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index 0ff6cdd..89e3f6d 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2555,13 +2555,13 @@ CONTENT BEGIN
+     9F3 : 027F8797FF;
+     9F4 : 1FFFFFF8FF;
+     9F5 : 1FFFFFFFFF;
+-    9F6 : 1FFFFFFFFF;
++    9F6 : 1FF2FFF8FF;
+     9F7 : 1FFFFFFFFF;
+-    9F8 : 1FFFFFFFFF;
++    9F8 : 1FF3FFF8FF;
+     9F9 : 1FFFFFFFFF;
+-    9FA : 1FFFFFFFFF;
++    9FA : 027F8797FF;
+     9FB : 1FFFFFFFFF;
+-    9FC : 1FFFFFFFFF;
++    9FC : 1FF4FFF8FF;
+     9FD : 1FFFFFFFFF;
+     9FE : 1FFFFFFFFF;
+     9FF : 1FFFFFFFFF;
+diff --git a/z486.sv b/z486.sv
+index c129d35..6b2d083 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -15,6 +15,9 @@ module z486
+     parameter DCACHE_LINE_WRAP = 0,
+     parameter ICACHE_SET_BITS = 7,   // icache size: 7 = 8KB, 8 = 16KB
+     parameter ENABLE_X87 = 0,
++    // 1: the Pentium's additions: CPUID (family 5), RDTSC, RDMSR/WRMSR (the
++    // TSC), EFLAGS.ID; 0: a 486 without CPUID (they are #UD)
++    parameter P5 = 0,
+     parameter ENABLE_DEVICE_MMIO = 0,
+     parameter [31:0] DEVICE_MMIO_MASK = 32'hff00_0000,
+     parameter [6:0] CLOCK_RATE_MHZ = 7'd85
+@@ -1064,7 +1067,7 @@ assign pf_spec_global_kill = pf_snoop_kill_r || cr3_write ||
+ //=============================================================================
+ // Unit 2: Decode1 (structural decode)
+ //=============================================================================
+-decoder decoder_inst (
++decoder #(.P5(P5 != 0)) decoder_inst (
+     .clk        (clk),
+     .reset_n    (reset_n),
+ 
+@@ -1482,6 +1485,10 @@ function automatic [7:0] gpr_dest_mask(input [6:0] dst);
+             gpr_dest_mask = gpr_wr_expand(i.dst_reg_sel);
+         DEST_SRCREG, DEST_USTEP_BSWAP:
+             gpr_dest_mask = gpr_wr_expand(i.src_reg_sel);
++        DEST_USTEP_CPUID:
++            gpr_dest_mask = 8'h0F;
++        DEST_USTEP_RDTSC, DEST_USTEP_MSR:
++            gpr_dest_mask = 8'h05;
+         DEST_USTEP_ALU:
+             gpr_dest_mask = gpr_wr_expand(i.dst_reg_sel);
+         DEST_IRF:
+@@ -2978,7 +2985,7 @@ always_ff @(posedge clk)
+         $fatal(1, "ALU OP SELECT MISMATCH: %h vs %h", alu_op5, map_alu_op(uc_aluop_shift));
+ // synthesis translate_on
+ 
+-data_unit data_unit_inst (
++data_unit #(.P5(P5 != 0), .P5_FPU(ENABLE_X87 != 0)) data_unit_inst (
+     // Clock and reset
+     .clk(clk),
+     .reset_n(reset_n),
+diff --git a/z486_pkg.sv b/z486_pkg.sv
+index 78cfe91..ba58e8c 100644
+--- a/z486_pkg.sv
++++ b/z486_pkg.sv
+@@ -880,6 +880,9 @@ localparam DEST_USTEP_TASK_CS = 7'h6E;  // Task load establishes full CS selecto
+ localparam DEST_USTEP_FAULT_DONE = 7'h6F; // Fault delivery completion marker
+ localparam DEST_USTEP_INVLPG = 7'h70;    // 486 single-page TLB invalidation
+ localparam DEST_USTEP_X87_STORE = 7'h71; // x87 store overlay: command + result read into OPR_R
++localparam DEST_USTEP_CPUID = 7'h72;     // P5 CPUID: EAX, EBX, ECX, EDX from the leaf in EAX
++localparam DEST_USTEP_RDTSC = 7'h73;     // P5 RDTSC: EDX:EAX from the time stamp counter
++localparam DEST_USTEP_MSR = 7'h74;       // P5 RDMSR (EDX:EAX from MSR[ECX]) / WRMSR (opcode bit 1)
+ localparam DEST_LATTTF = 7'h78;  // Faulting linear address (page fault)
+ localparam DEST_PFERRC = 7'h7A;  // Page fault error code
+ localparam DEST_PDBR = 7'h7B;    // Page directory base register (CR3) for LPCR reads
+@@ -1091,6 +1094,9 @@ localparam [11:0] UADDR_XADD_M         = 12'h9DC;  // Optimizer-owned 486 XADD m
+ localparam [11:0] UADDR_CMPXCHG_R      = 12'h9E2;  // Optimizer-owned 486 CMPXCHG r,r
+ localparam [11:0] UADDR_CMPXCHG_M      = 12'h9E9;  // Optimizer-owned 486 CMPXCHG m,r
+ localparam [11:0] UADDR_INVD           = 12'h9F3;  // Optimizer-owned 486 INVD/WBINVD
++localparam [11:0] UADDR_CPUID          = 12'h9F6;  // Optimizer-owned P5 CPUID
++localparam [11:0] UADDR_RDTSC          = 12'h9F8;  // Optimizer-owned P5 RDTSC
++localparam [11:0] UADDR_MSR            = 12'h9FA;  // Optimizer-owned P5 RDMSR/WRMSR (CPL 0)
+ localparam [11:0] UADDR_CALL_GATE_386  = 12'h5BE;  // 386 call-gate handler
+ localparam [11:0] UADDR_MORE_PRIVILEGE = 12'h5FB;  // Cross-privilege call path
+ 
