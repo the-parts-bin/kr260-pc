@@ -102,8 +102,16 @@ def main():
             port, wbyte, qbyte = bits(p, 0, 16), bits(p, 16, 8), bits(p, 24, 8)
             ior, iow = bits(p, 32, 1), bits(p, 33, 1)
             # A cycle as its strobe ends (a read's byte settles during
-            # it): the last entry with it
-            nxt = entries[samples[k + 1]][0] if k + 1 < len(samples) else 0
+            # it): the last entry with it. A filtered capture (only=) can
+            # hold the next cycle's strobe right after: the same cycle only
+            # if it follows closely, on the same port
+            same = False
+            if k + 1 < len(samples) and samples[k + 1] == i + 1:
+                n, ndt = entries[i + 1]
+                same = ndt < 32 and bits(n, 0, 16) == port and (not iow or bits(n, 16, 8) == wbyte)
+                nxt = n if same else 0
+            else:
+                nxt = 0
             if ior and not bits(nxt, 32, 1):
                 out(i, f'IOR  {port:04x} -> {qbyte:02x}')
             if iow and not bits(nxt, 33, 1):

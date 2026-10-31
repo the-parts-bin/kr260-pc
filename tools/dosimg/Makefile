@@ -278,7 +278,7 @@ gamesdisk: $(OUT)/gamesdisk.img
 $(addprefix $(CACHE)/sources/,$(GAMES_SOURCES)):
 	$(ROOT)/scripts/fetch.sh sources/$(notdir $@)
 
-$(OUT)/gamesdisk.img: mkdosimg.py stage-games.sh $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS \
+$(OUT)/gamesdisk.img: mkdosimg.py stage-games.sh sbmix/sbmix.asm $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS \
 		$(addprefix $(CACHE)/sources/,$(GAMES_SOURCES))
 	test -d $(SS1)/SSHOCK || { echo "no System Shock at SS1=$(SS1)"; exit 1; }
 	./stage-games.sh $(CACHE) $(OUT)/dos622 $(DOSGAMES) $(SS1) $(OUT)/games

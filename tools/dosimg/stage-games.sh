@@ -4,7 +4,9 @@
 # itself), the user's DOS games, System Shock from a Steam install, the
 # shareware DOOM and Descent and a few demos (scripts/fetch.manifest,
 # cache/sources) installed as their installers would, sound set for the
-# machines' Sound Blaster (220h, IRQ 5, DMA 1, high DMA 5).
+# machines' Sound Blaster (220h, IRQ 5, DMA 1, high DMA 5; master and FM
+# at their most: an SB16 starts at -14 dB, and FM music is far under the
+# effects there).
 #
 #   stage-games.sh CACHE DOS622 DOSGAMES SS1 OUT
 #
@@ -54,6 +56,9 @@ EOF
 dosbox_run "$out/DOS" -c "call x.bat"
 rm "$out/DOS/X.BAT"
 
+# SBMIX (sbmix/sbmix.asm): the mixer's volumes, set in AUTOEXEC
+nasm -f bin -o "$out/DOS/SBMIX.COM" "$(dirname "$0")/sbmix/sbmix.asm"
+
 # The CD-ROM: UDVD2 (ATAPI, PIO) and MSCDEX, for the boot menu's CD entry
 unzip -qoj "$src/udvd2.zip" BIN/UDVD2.SYS -d "$out/DOS"
 
@@ -82,6 +87,7 @@ printf '%s\r\n' \
 	'SET TEMP=C:\DOS' \
 	'SET BLASTER=A220 I5 D1 H5 T6' \
 	'IF "%CONFIG%"=="SBPRO" SET BLASTER=A220 I5 D1 T4' \
+	'C:\DOS\SBMIX M=15 F=15' \
 	'IF "%CONFIG%"=="SB16CD" C:\DOS\MSCDEX.EXE /D:CDROM1 /L:D' \
 	'C:\DOS\CTMOUSE.EXE' \
 	'TYPE C:\GAMES.TXT' > "$out/AUTOEXEC.BAT"
