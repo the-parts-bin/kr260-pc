@@ -5,7 +5,8 @@
 // the storage qualifier holds: the probes equal QMATCH where QMASK has
 // ones (a mask of zero: always). After 255 clocks or more without an entry,
 // a gap entry (its clocks 0) goes first, the clocks in its bits 31:0
-// (saturating), written through the RAM's second port in the same clock.
+// (saturating). Entries go to the RAM through a short queue, one a clock
+// (a gap and its sample are two; the gap's 255 quiet clocks drain them).
 //
 // Armed, it stores until the trigger: the probes equal MATCH where MASK
 // has ones (a mask of zero: the first clock), or FORCE. The trigger's
@@ -47,7 +48,7 @@ module logic_analyzer #(
     logic [15:0] post = 0;
     logic [63:0] match = 0, mask = 0, qmask = 0;
     logic        armed = 0, triggered = 0, done = 0, wrapped = 0, force_t = 0;
-    logic [AW-1:0] wp = 0, trig_at = 0;
+    logic [AW-1:0] wp = 0, trig_at = 0;    // wp: the next entry's index
     logic [15:0] left = 0;              // entries after the trigger still to store
 
     (* ram_style = "block" *)
@@ -64,27 +65,35 @@ module logic_analyzer #(
     wire store = armed && (qual && (cfg[2] || p != p_last) || !triggered && hit);
     wire gap = since > 32'd255;
     wire [AW-1:0] at = gap ? wp + 1'b1 : wp;       // the sample's entry
+    wire do_store = store && !cfg_we;
 
-    // Port A: the samples, and the reads; port B: the gaps
-    logic          we_a, we_b;
-    logic [AW-1:0] a_a, a_b;
-    logic [71:0]   d_a, d_b, q;
-    always_comb begin
-        we_a = store && !cfg_we;
-        a_a = we_a ? at : rd_a[AW-1:0];
-        d_a = {gap ? 8'd1 : since[7:0], p};
-        we_b = we_a && gap;
-        a_b = wp;
-        d_b = {8'd0, 32'd0, since - 1'b1};
-    end
+    // The queue to the RAM: entries with their index
+    logic [AW+71:0] qe [4];
+    logic [1:0]     qh = 0, qt = 0;
+    wire            qne = qh != qt;
     always_ff @(posedge clk) begin
-        if (we_a)
-            mem[a_a] <= d_a;
-        q <= mem[a_a];
+        if (do_store) begin
+            if (gap) begin
+                qe[qt] <= {wp, 8'd0, 32'd0, since - 1'b1};
+                qe[qt + 2'd1] <= {at, 8'd1, p};
+                qt <= qt + 2'd2;
+            end else begin
+                qe[qt] <= {at, since[7:0], p};
+                qt <= qt + 2'd1;
+            end
+        end
+        if (qne)
+            qh <= qh + 1'b1;
     end
-    always_ff @(posedge clk)
-        if (we_b)
-            mem[a_b] <= d_b;
+
+    // One port: the queue's writes, else the host's reads
+    logic [71:0] q;
+    wire  [AW-1:0] ra = qne ? qe[qh][AW+71:72] : rd_a[AW-1:0];
+    always_ff @(posedge clk) begin
+        if (qne)
+            mem[ra] <= qe[qh][71:0];
+        q <= mem[ra];
+    end
 
     always_ff @(posedge clk) begin
         if (cfg_we) begin
@@ -113,7 +122,7 @@ module logic_analyzer #(
                 default: ;
                 endcase
             endcase
-        end else if (store) begin
+        end else if (do_store) begin
             p_last <= p;
             since <= 1;
             wp <= at + 1'b1;
