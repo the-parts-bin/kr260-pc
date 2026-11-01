@@ -54,7 +54,8 @@
 //   eject fd0|fd1|cd
 //   reset                      cold reset of the machine
 //   type TEXT                  type TEXT on the machine's keyboard (a US
-//                              layout's characters; quote it for spaces)
+//                              layout's characters; quote it for spaces),
+//                              a key every 20 ms
 //   key NAME...                press and release keys in turn: enter, esc,
 //                              tab, space, backspace, up, down, left, right,
 //                              f1-f12, or a character
@@ -611,6 +612,10 @@ int main(int argc, char **argv)
 	open_inputs(inputs, grab);
 	time_t last_scan = time(nullptr);
 	std::deque<uint8_t> to_kbd, to_mouse;
+	// The type and key commands' keys, each one's codes, one every 20 ms (as
+	// typed: the BIOS's buffer holds 15 keys)
+	std::deque<std::vector<uint8_t>> typed;
+	timespec typed_next = {};
 	MouseState ms;
 	bool mouse_moved = false;
 	bool mouse_report = false;      // a complete report (EV_SYN) not sent yet
@@ -731,17 +736,19 @@ int main(int argc, char **argv)
 						return "error no key " + w[i];
 					ks.push_back({code, shift});
 				}
-			auto push = [&](unsigned code, bool down) {
-				for (uint8_t b : key_bytes(kbd, code, down))
-					to_kbd.push_back(b);
-			};
 			for (auto [code, shift] : ks) {
+				std::vector<uint8_t> v;
+				auto push = [&](unsigned c, bool down) {
+					for (uint8_t b : key_bytes(kbd, c, down))
+						v.push_back(b);
+				};
 				if (shift)
 					push(KEY_LEFTSHIFT, true);
 				push(code, true);
 				push(code, false);
 				if (shift)
 					push(KEY_LEFTSHIFT, false);
+				typed.push_back(v);
 			}
 		} else if (w[0] == "monitor" && w.size() == 2 && (w[1] == "rgb" || w[1] == "composite")) {
 			if (roms.empty())
@@ -948,6 +955,24 @@ int main(int argc, char **argv)
 				to_mouse.push_back(b);
 			mouse_moved = ms.dx || ms.dy || (mouse == MouseProtocol::PS2 && ms.dz);
 			mouse_report = mouse_moved;
+		}
+
+		// The next typed key, when due
+		if (!typed.empty()) {
+			timespec t;
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			if (t.tv_sec > typed_next.tv_sec ||
+			    (t.tv_sec == typed_next.tv_sec && t.tv_nsec >= typed_next.tv_nsec)) {
+				for (uint8_t b : typed.front())
+					to_kbd.push_back(b);
+				typed.pop_front();
+				t.tv_nsec += 20000000;
+				if (t.tv_nsec >= 1000000000) {
+					t.tv_sec++;
+					t.tv_nsec -= 1000000000;
+				}
+				typed_next = t;
+			}
 		}
 
 		// Into the machine, as far as the channels have room
