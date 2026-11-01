@@ -53,6 +53,11 @@
 //   insert cd ISO              a CD into the (first) IDE CD-ROM drive
 //   eject fd0|fd1|cd
 //   reset                      cold reset of the machine
+//   type TEXT                  type TEXT on the machine's keyboard (a US
+//                              layout's characters; quote it for spaces)
+//   key NAME...                press and release keys in turn: enter, esc,
+//                              tab, space, backspace, up, down, left, right,
+//                              f1-f12, or a character
 //   monitor rgb|composite      the CGA picture (can change any time)
 //   picture SATURATION HUE     the composite picture's settings
 //   menu 0|1                   give the input back to the machine, or take
@@ -186,6 +191,52 @@ void set_leds(const InputDev &dev, unsigned leds)
 	if (write(dev.fd, ev, sizeof(ev)) < 0) {
 		// read-only, or gone (the read finds out)
 	}
+}
+
+// The key (and whether it takes Shift) for a character of a US layout;
+// false for none
+bool char_key(char c, unsigned &code, bool &shift)
+{
+	static const char *lower = "1234567890-=qwertyuiop[]asdfghjkl;'`\\zxcvbnm,./";
+	static const char *upper = "!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"~|ZXCVBNM<>?";
+	static const unsigned codes[] = {
+		KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUAL,
+		KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_LEFTBRACE, KEY_RIGHTBRACE,
+		KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_APOSTROPHE,
+		KEY_GRAVE, KEY_BACKSLASH, KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_COMMA, KEY_DOT,
+		KEY_SLASH,
+	};
+	if (c == ' ') {
+		code = KEY_SPACE;
+		shift = false;
+		return true;
+	}
+	for (unsigned i = 0; lower[i]; i++)
+		if (c == lower[i] || c == upper[i]) {
+			code = codes[i];
+			shift = c == upper[i];
+			return true;
+		}
+	return false;
+}
+
+// A key by name (the key command's), or a character's
+bool named_key(const std::string &name, unsigned &code, bool &shift)
+{
+	static const struct { const char *name; unsigned code; } keys[] = {
+		{"enter", KEY_ENTER}, {"esc", KEY_ESC}, {"tab", KEY_TAB}, {"space", KEY_SPACE},
+		{"backspace", KEY_BACKSPACE}, {"up", KEY_UP}, {"down", KEY_DOWN}, {"left", KEY_LEFT},
+		{"right", KEY_RIGHT}, {"f1", KEY_F1}, {"f2", KEY_F2}, {"f3", KEY_F3}, {"f4", KEY_F4},
+		{"f5", KEY_F5}, {"f6", KEY_F6}, {"f7", KEY_F7}, {"f8", KEY_F8}, {"f9", KEY_F9},
+		{"f10", KEY_F10}, {"f11", KEY_F11}, {"f12", KEY_F12},
+	};
+	shift = false;
+	for (auto &k : keys)
+		if (name == k.name) {
+			code = k.code;
+			return true;
+		}
+	return name.size() == 1 && char_key(name[0], code, shift);
 }
 
 void usage()
@@ -661,6 +712,37 @@ int main(int argc, char **argv)
 			usleep(1000);
 			shell.write(reg::MACH_CTRL, 1);
 			printf("machine reset\n");
+		} else if ((w[0] == "type" && w.size() == 2) || (w[0] == "key" && w.size() >= 2)) {
+			// The keys' make and break codes, Shift around those that take it
+			std::vector<std::pair<unsigned, bool>> ks;
+			if (w[0] == "type") {
+				for (char c : w[1]) {
+					unsigned code;
+					bool shift;
+					if (!char_key(c, code, shift))
+						return "error no key for a character";
+					ks.push_back({code, shift});
+				}
+			} else
+				for (size_t i = 1; i < w.size(); i++) {
+					unsigned code;
+					bool shift;
+					if (!named_key(w[i], code, shift))
+						return "error no key " + w[i];
+					ks.push_back({code, shift});
+				}
+			auto push = [&](unsigned code, bool down) {
+				for (uint8_t b : key_bytes(kbd, code, down))
+					to_kbd.push_back(b);
+			};
+			for (auto [code, shift] : ks) {
+				if (shift)
+					push(KEY_LEFTSHIFT, true);
+				push(code, true);
+				push(code, false);
+				if (shift)
+					push(KEY_LEFTSHIFT, false);
+			}
 		} else if (w[0] == "monitor" && w.size() == 2 && (w[1] == "rgb" || w[1] == "composite")) {
 			if (roms.empty())
 				return "error no machine";
