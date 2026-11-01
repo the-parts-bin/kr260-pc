@@ -56,6 +56,7 @@ add_files -norecurse [concat [list \
     $top/rtl/video/mda/mda.sv \
     $top/rtl/video/ega/ega.sv \
     $top/rtl/video/s3/s3_trio64.sv \
+    $top/rtl/video/s3/s3_accel.sv \
     $top/rtl/chipset/xt/xt_kbd.sv \
     $top/rtl/chipset/xt/pit8253x.sv \
     $top/rtl/chipset/xt/xt_dma.sv \

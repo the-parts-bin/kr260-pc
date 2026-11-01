@@ -43,7 +43,9 @@ module s3_trio64 #(
     input  wire   [7:0] cfg_wdata,
     output logic  [7:0] cfg_q,
 
-    // Memory: the cycle's address (mem_hit: the card's), the access
+    // Memory or I/O (is_io: the engine's ports): the cycle's address
+    // (mem_hit: the card's), the access
+    input  wire         is_io,
     input  wire  [31:0] mem_addr,
     output logic        mem_hit,
     output logic        rom_hit,        // the expansion ROM's
@@ -127,16 +129,53 @@ module s3_trio64 #(
         endcase
     wire        lfb_hit = mem_on && lfb_on && cr59[7:2] != 0 &&
                           (mem_addr[31:20] & lfb_mask) == {cr59[7:2], 6'd0};
+    // The engine's MMIO: CR53 bit 4 at A0000 (64K; bit 5: B8000, 32K), CR53
+    // bit 3 (the new MMIO) at the BAR's base + 16 MB (128K); the offsets
+    // below 8000h its pixel transfer, from 8000h its registers by port
+    wire  [7:0] cr53 = s3_map[7:0];
+    wire        old_mmio = mem_on && cr53[4] &&
+                           (cr53[5] ? mem_addr[31:15] == 17'h00017 : mem_addr[31:16] == 16'h000a);
+    wire        new_mmio = mem_on && cr53[3] && cr59[7:2] != 0 &&
+                           mem_addr[31:17] == {cr59[7:2], 9'h080};
+    wire        mmio_hit = !is_io && (old_mmio || new_mmio && !mem_addr[16]);
     logic       win_sel;                // the VGA decodes the window's address
-    wire        win_hit = mem_on && !lfb_on && mem_addr[31:20] == 0 && win_sel;
-    assign mem_hit = lfb_hit || win_hit;
-    assign rom_hit = mem_on && rom_bar[0] && mem_addr[31:16] == rom_bar[31:16];
+    wire        win_hit = mem_on && !lfb_on && !(cr53[4] && !cr53[5]) && mem_addr[31:20] == 0 && win_sel;
+    // Its ports: 82E8h-FEEBh (CR40 bit 0 on), 42E8h, 4AE8h
+    logic [7:0] cr40;
+    wire        eng_io = is_io && io_on &&
+                         (mem_addr[15] && mem_addr[9:2] == 8'hba && cr40[0] ||
+                          mem_addr[15:2] == 14'(16'h42e8 >> 2) || mem_addr[15:2] == 14'(16'h4ae8 >> 2));
+    assign mem_hit = !is_io && (lfb_hit || win_hit) || mmio_hit || eng_io;
+    assign rom_hit = !is_io && mem_on && rom_bar[0] && mem_addr[31:16] == rom_bar[31:16];
 
     // ---------------------------------------------------------------------
-    // The access, a byte at a time: a write a clock; a read held three
-    // clocks (the VGA's latency), then a clock off
+    // The graphics engine (rtl/video/s3/s3_accel.sv)
 
-    typedef enum logic [1:0] { S_IDLE, S_BYTE, S_READ, S_DONE } state_t;
+    logic [31:0] s3_cfg;                // CR50, CR40, CR31, CR3A
+    logic        e_wvalid, e_wready, e_wpix, e_rready;
+    logic [15:0] e_port;
+    logic  [3:0] e_be;
+    logic [31:0] e_wdata, e_rq;
+    logic        em_req, em_we, em_ack, e_busy, e_bus32;
+    logic [19:0] em_a;
+    logic [15:0] em_wd, em_rd;
+    s3_accel accel (
+        .clk(clk), .rst(rst),
+        .cr50(s3_cfg[31:24]), .cr31_b1(s3_cfg[9]), .cr53_b3(cr53[3]), .enh(s3_cfg[4]),
+        .w_valid(e_wvalid), .w_ready(e_wready), .w_pix(e_wpix), .w_port(e_port), .w_be(e_be),
+        .w_data(e_wdata),
+        .r_port(e_port), .r_ready(e_rready), .r_q(e_rq),
+        .m_req(em_req), .m_we(em_we), .m_a(em_a), .m_wd(em_wd), .m_ack(em_ack), .m_rd(em_rd),
+        .busy(e_busy), .bus32(e_bus32)
+    );
+    assign cr40 = s3_cfg[23:16];
+
+    // ---------------------------------------------------------------------
+    // The access: to the VGA a byte at a time (a write a clock; a read held
+    // three clocks, the VGA's latency, then a clock off); to the engine
+    // whole (a write into its FIFO when it has room, a read when ready)
+
+    typedef enum logic [2:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG } state_t;
     state_t     st;
     logic [1:0] lane;
     logic [3:0] left;                   // the bytes still to do
@@ -146,23 +185,77 @@ module s3_trio64 #(
     logic [2:0] rd_cnt;
     logic       v_wr, v_rd;
     logic [7:0] v_q;
+    // The engine's video memory accesses (between the CPU's): em_st 1 the
+    // RAM's read or write, 2 the data, 3 a clock off
+    logic [1:0] em_st;
+    logic       eng_go;
+    logic [63:0] eng_q;
+    logic [19:0] em_a_r;
+    // A doubleword pixel transfer through the 16-bit I/O port: its low
+    // half kept for its high one (on the engine's 32-bit bus)
+    logic        pt_half;
+    logic [15:0] pt_lo;
 
     always_ff @(posedge clk) begin
         done <= 0;
         v_wr <= 0;
+        em_ack <= 0;
+        eng_go <= 0;
+        e_wvalid <= 0;
         if (rst) begin
             st <= S_IDLE;
             v_rd <= 0;
-        end else
+            em_st <= 0;
+            pt_half <= 0;
+        end else begin
             case (st)
             S_IDLE:
-                if (req && !done) begin
+                // (the VGA's memory between the engine's accesses; the
+                // engine's registers any time)
+                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !em_req)) begin
                     c_we <= we;
                     c_lin <= lfb_hit;
                     c_wdata <= wdata;
                     c_a <= mem_addr[19:2];
                     left <= be;
-                    st <= be == 0 ? S_DONE : S_BYTE;
+                    if (mmio_hit || eng_io) begin
+                        // The engine: its port (MMIO: the offset), a pixel
+                        // transfer below 8000h or at E2E8h-E2EBh
+                        logic [15:0] port;
+                        logic        pix;
+                        port = {mem_addr[15:2], 2'b00};
+                        pix = !port[15] || port[15:2] == 14'(16'he2e8 >> 2);
+                        e_port <= port;
+                        e_be <= be;
+                        e_wpix <= pix;
+                        e_wdata <= wdata;
+                        if (we && pix && eng_io && e_bus32 && be == 4'b0011) begin
+                            // (an I/O doubleword's low half: kept)
+                            pt_lo <= wdata[15:0];
+                            pt_half <= 1;
+                            st <= S_DONE;
+                        end else begin
+                            if (we && pix && eng_io && be == 4'b1100 && pt_half) begin
+                                e_be <= 4'hf;
+                                e_wdata <= {wdata[31:16], pt_lo};
+                            end
+                            pt_half <= 0;
+                            st <= S_ENG;
+                        end
+                    end else
+                        st <= be == 0 ? S_DONE : S_BYTE;
+                end
+            S_ENG:
+                if (c_we) begin
+                    if (e_wvalid && e_wready) begin
+                        done <= 1;
+                        st <= S_IDLE;
+                    end else
+                        e_wvalid <= 1;
+                end else if (e_rready) begin
+                    rdata <= e_rq;
+                    done <= 1;
+                    st <= S_IDLE;
                 end
             S_BYTE: begin
                 // The lowest byte left
@@ -193,7 +286,29 @@ module s3_trio64 #(
                 st <= S_IDLE;
             end
             endcase
+
+            // The engine's memory: while the CPU's accesses are not at the
+            // VGA (idle, or at the engine itself)
+            case (em_st)
+            2'd0:
+                if (em_req && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                    eng_go <= 1;
+                    em_a_r <= em_a;
+                    em_st <= 2'd1;
+                end
+            2'd1: em_st <= 2'd2;        // (the RAM's row out)
+            2'd2: begin
+                em_rd <= px16_e ? eng_q[8 * {em_a_r[2:1], 1'b0} +: 16] : {8'd0, eng_q[8 * em_a_r[2:0] +: 8]};
+                em_ack <= 1;
+                em_st <= 2'd3;
+            end
+            default: em_st <= 2'd0;     // (the engine's request down)
+            endcase
+        end
     end
+    wire px16_e = s3_cfg[29:28] == 2'd1;
+    // The engine's access as the RAM's row: its bytes
+    wire [7:0]  eng_be = !em_we ? 8'h00 : px16_e ? 8'b11 << {em_a_r[2:1], 1'b0} : 8'b1 << em_a_r[2:0];
 
     logic v_io_sel;
     assign io_sel = v_io_sel && io_on;
@@ -207,7 +322,8 @@ module s3_trio64 #(
         .io_rdata(io_rdata), .io_sel(v_io_sel), .vse46_wr(1'b0),
         .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a),
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
-        .irq(), .s3_map(s3_map), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
+        .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
+        .eng_go(eng_go), .eng_row(em_a_r[19:3]), .eng_be(eng_be), .eng_wd(px16_e ? {4{em_wd}} : {8{em_wd[7:0]}}), .eng_q(eng_q),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(dbg_q)

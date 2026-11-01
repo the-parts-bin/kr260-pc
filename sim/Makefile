@@ -539,7 +539,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
-	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/video/s3/s3_trio64.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/video/s3/s3_trio64.sv $(ROOT)/rtl/video/s3/s3_accel.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/chipset/pci/pci_chipset.sv $(ROOT)/rtl/common/logic_analyzer.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \

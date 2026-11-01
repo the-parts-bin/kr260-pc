@@ -520,10 +520,11 @@ module at_machine #(
                                     maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
     wire sel_opt = is_mem && lo16m && maddr[23:17] == 7'b0000110 && !shadow_ram && !S3;    // C0000-DFFFF
     wire sel_vga = is_mem && vga_mem_sel && maddr[31:20] == 0;     // an 8-bit card
-    // The PCI card (S3): its memory (the window, the framebuffer), its
-    // expansion ROM (the option ROM's contents)
+    // The PCI card (S3): its memory (the window, the framebuffer, the
+    // engine's MMIO), its engine's I/O ports, its expansion ROM (the option
+    // ROM's contents)
     logic card_hit, card_rom_hit;
-    wire sel_card = S3 && is_mem && card_hit && !rom_top && !sel_ram && !sel_ddr;
+    wire sel_card = S3 && (is_mem && card_hit && !rom_top && !sel_ram && !sel_ddr || is_io && card_hit);
     wire sel_rombar = S3 && is_mem && card_rom_hit && !sel_ram && !sel_ddr;
     wire lo_en = !address[0];           // D7-0: an even address
     wire hi_en = !bus_bhe_n;            // D15-8
@@ -644,7 +645,7 @@ module at_machine #(
     wire       io16_ne = NE2000 && is_io && address[15:1] == 15'h01a8 && lo_en && hi_en;
     wire       io16   = ide_on[0] && is_io && address[15:1] == 15'h00f8 && lo_en && hi_en ||
                         io16_cd || io16_ne;
-    wire       bus8   = (is_io || is_inta || sel_vga) && !io16;
+    wire       bus8   = (is_io && !sel_card || is_inta || sel_vga) && !io16;
     wire [4:0] ws     = io16 ? 5'd1 :
                         bus8 ? ((is_io || sel_vga) && lo_en && hi_en ? 5'd8 : 5'd4) : 5'd1;
     wire       a_read = bus_status == ST_MEMR || bus_status == ST_IOR || is_inta;
@@ -1210,7 +1211,7 @@ module at_machine #(
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
             .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
             .cfg_wr(slot_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot_q),
-            .mem_addr(maddr), .mem_hit(card_hit), .rom_hit(card_rom_hit),
+            .is_io(is_io), .mem_addr(maddr), .mem_hit(card_hit), .rom_hit(card_rom_hit),
             .req(card_req), .we(bus_write), .be(c_be), .wdata(wide ? data_out32 : {2{data_out}}),
             .done(card_done), .rdata(card_rdata),
             .irq(vga_irq),
@@ -1227,7 +1228,8 @@ module at_machine #(
             .vse46_wr(port == 16'h46e8 && io_wr && !io_wr_d),
             .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_lin(1'b0), .mem_a(m8_addr), .mem_wdata(wr_byte),
             .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
-            .irq(vga_irq), .s3_map(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
+            .irq(vga_irq), .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
+            .eng_go(1'b0), .eng_row(17'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
             .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)

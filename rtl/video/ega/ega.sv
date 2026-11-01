@@ -118,9 +118,18 @@ module ega #(
     // S3: the registers of its memory map, for the card's decode: CR59,
     // CR5A (the linear framebuffer's base), CR58 (its size, enable), CR53
     output logic [31:0] s3_map,
+    // S3: CR50, CR40, CR31, CR3A (the graphics engine's)
+    output logic [31:0] s3_cfg,
     // S3: a configuration write of the BAR's top byte, which is CR59
     input  wire         s3_bar_wr,
     input  wire   [7:0] s3_bar_d,
+    // S3: the graphics engine's access to video memory (eng_go a clock: the
+    // row, its bytes to write, or none to read: eng_q the row a clock later)
+    input  wire         eng_go,
+    input  wire  [16:0] eng_row,
+    input  wire   [7:0] eng_be,
+    input  wire  [63:0] eng_wd,
+    output logic [63:0] eng_q,
 
     // The raster
     output logic        ce,             // dot clock enable
@@ -590,18 +599,22 @@ module ega #(
         (* ram_style = "ultra" *) logic [63:0] vram [0:131071];
         logic [63:0] cpu_row, disp_row;
         logic        cpu_hi, disp_hi;
-        // (UltraRAM: byte writes, no read in a write's cycle)
-        wire [7:0] wr_be = !(mem_wr && mem_sel && !s3_oor) ? 8'h00 :
+        // (UltraRAM: byte writes, no read in a write's cycle; S3: the
+        // graphics engine's accesses on the same port, between the CPU's)
+        wire        e = S3 && eng_go;
+        wire [16:0] row = e ? eng_row : cpu_ram_a[17:1];
+        wire [7:0] wr_be = e ? eng_be : !(mem_wr && mem_sel && !s3_oor) ? 8'h00 :
                            cpu_ram_a[0] ? {wr_en, 4'b0000} : {4'b0000, wr_en};
-        wire [63:0] wr_q2 = {wr_q, wr_q};
+        wire [63:0] wr_q2 = e ? eng_wd : {wr_q, wr_q};
         always_ff @(posedge clk) begin
             for (int b = 0; b < 8; b++)
                 if (wr_be[b])
-                    vram[cpu_ram_a[17:1]][b*8 +: 8] <= wr_q2[b*8 +: 8];
+                    vram[row][b*8 +: 8] <= wr_q2[b*8 +: 8];
             if (wr_be == 0)
-                cpu_row <= vram[cpu_ram_a[17:1]];
+                cpu_row <= vram[row];
             cpu_hi <= cpu_ram_a[0];
         end
+        assign eng_q = cpu_row;
         always_ff @(posedge clk) begin
             disp_row <= vram[disp_a[17:1]];
             disp_hi <= disp_a[0];
@@ -621,6 +634,7 @@ module ega #(
         always_ff @(posedge clk)
             disp_q <= vram[disp_a];
         assign disp_q64 = {32'd0, disp_q};
+        assign eng_q = 0;
     end
     endgenerate
     assign test_q = cpu_q;
@@ -1424,6 +1438,7 @@ module ega #(
         endcase
     end
     assign s3_map = {s3_cr[6'h29], s3_cr[6'h2a], s3_cr[6'h28], s3_cr[6'h23]};
+    assign s3_cfg = {s3_cr[6'h20], s3_cr[6'h10], s3_cr[6'h01], s3_cr[6'h0a]};
 
     always_comb begin
         logic [1:0] diag;
