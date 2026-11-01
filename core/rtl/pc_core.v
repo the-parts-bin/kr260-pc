@@ -309,9 +309,15 @@ module pc_core (
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `elsif PC_PCI
     // The PCI board (docs/M7.md): 64 MB, all above 1 MB in DDR (and the
-    // shadow RAM after it), the ET4000 on its ISA bus
+    // shadow RAM after it), the S3 Trio64V+ on its PCI bus (PC_PCI_ET: the
+    // ET4000 on its ISA bus instead)
+`ifdef PC_PCI_ET
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .ET4000(1),
                  .PCI(1)) machine (
+`else
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1),
+                 .PCI(1)) machine (
+`endif
 `elsif PC_486
     // All its extended memory in DDR, the UltraRAM going to the ET4000's
     // 1 MB of video memory

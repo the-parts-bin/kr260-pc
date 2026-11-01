@@ -540,7 +540,7 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   or without a CMOS file; time zone data and a setting for the board's zone;
   `--rtc local|utc` (PC_RTC; default local, as DOS and Windows keep it,
   utc for a guest that wants it).
-- **M7**: started (docs/M7.md): the PCI board (430HX + PIIX3, SeaBIOS) with z486 on the board, z486 with the P5 additions (CPUID, RDTSC, the MSRs).
+- **M7**: started (docs/M7.md): the PCI board (430HX + PIIX3, SeaBIOS) with z486 on the board, z486 with the P5 additions (CPUID, RDTSC, the MSRs), the S3 Trio64V+ (its BIOS, VESA modes, the hardware cursor; not yet its graphics engine).
 
 **M0 (platform shell)**, built and simulated, not yet run on the board:
 

@@ -124,3 +124,16 @@ sources/cd2-trn.zip file  https://files.scene.org/get/demos/groups/triton/cd2-tr
 sources/heartq.zip file  https://files.scene.org/get/parties/1994/assembly94/demo/heartq.zip 6e6d52050bcffd77148da20d7c89a5b09a745af6445bb4b97d76a92ea58fd3fd
 sources/emf_vrs2.zip file  https://files.scene.org/get/parties/1994/assembly94/demo/emf_vrs2.zip dd675463c6c9e5f8313b85747a8b910376fde0ffd2aca0366f0223af524374c8
 sources/nooonstf.zip file  https://files.scene.org/get/demos/groups/nooon/nooonstf.zip 7ca9a1c0fb4bd849041d672c40f5ea80dfe24df6bb7c74c2b4da1440482cd9da
+
+# S3 Trio64V+ (86C765) PCI video BIOSes, from 86Box's ROM set (vendor
+# ROMs, not ours to commit): the PCI machine's S3 card (docs/M7.md), the
+# Phoenix one by default
+roms/s3-trio64vp-phoenix.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/s3/64V1506.ROM 20de1e7a1ed245b1a27060bfb308a44e005e31ae9ee2a4a87ec6df1b14002dd7
+roms/s3-trio64vp-diamond.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/s3/Diamond%20Stealth64%20Video%202001%20%28S3%20Trio64V%2B%20PCI%29.bin 95fd63097ca415feef6ae6c2838fb6b16fb6607d969bfc7f0629bc4e35086fee
+
+# 86Box (GPL-2.0-or-later), its S3 and SVGA emulation: a reference for the
+# S3 card's registers and its graphics engine
+ref/86box/vid_s3.c file  https://raw.githubusercontent.com/86Box/86Box/5946442384ab4a0df5e9a6545eabade28ba8ea32/src/video/vid_s3.c 7fa80878bc4a90403364c6852df51c30d67667aedd2e4fc651722d513c62be3d
+ref/86box/vid_svga.c file  https://raw.githubusercontent.com/86Box/86Box/5946442384ab4a0df5e9a6545eabade28ba8ea32/src/video/vid_svga.c 2ae003259d9224fcb978d97e046d04e754d17e593334953d18b34e40ee3b3a38
+ref/86box/vid_svga.h file  https://raw.githubusercontent.com/86Box/86Box/5946442384ab4a0df5e9a6545eabade28ba8ea32/src/include/86box/vid_svga.h 49b5bd5d6e0a408d980645bb0cf03669365608d3b6d2b8fa59bf19a5e0c4eb42
+ref/86box/vid_svga_render.c file  https://raw.githubusercontent.com/86Box/86Box/5946442384ab4a0df5e9a6545eabade28ba8ea32/src/video/vid_svga_render.c 4a6befaa72db2c7e176503f47147e77a958a4c378e75cd40c3e7a69c45811063

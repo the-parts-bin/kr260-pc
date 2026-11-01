@@ -17,6 +17,10 @@
 // enables (IDETIM 40h/42h bit 15). The rest is storage for the BIOS and
 // drivers (the DRAM row boundaries, the PIRQ routes, XBCS, ...).
 //
+// A card's function at device SLOT (with SLOT_ON): its configuration
+// accesses go out (slot_wr a pulse per byte written, slot_a the register),
+// its byte comes back in slot_q.
+//
 // I/O as the board's byte sub-cycles: port, the byte written (a pulse per
 // write), the byte read; dword: the CPU's access is a doubleword (its byte
 // enables), which CONFIG_ADDRESS needs. A hard reset (CF9h) also resets
@@ -24,7 +28,9 @@
 `default_nettype none
 
 module pci_chipset #(
-    parameter int MEM_MB = 64           // the DRB's top of memory
+    parameter int MEM_MB = 64,          // the DRB's top of memory
+    parameter bit SLOT_ON = 0,
+    parameter logic [4:0] SLOT = 5'd15  // (the card's device number: any)
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -41,7 +47,12 @@ module pci_chipset #(
     output logic  [1:0] ide_en,         // the IDE channels decoded (primary, secondary)
     output logic [15:0] elcr,
     output logic        a20,            // port 92h's
-    output logic        reset_cpu       // a pulse: CF9h or port 92h
+    output logic        reset_cpu,      // a pulse: CF9h or port 92h
+
+    output logic        slot_wr,
+    output logic  [7:0] slot_a,
+    output logic  [7:0] slot_wdata,
+    input  wire   [7:0] slot_q
 );
     localparam logic [7:0] DRB = 8'(MEM_MB / 4);
 
@@ -62,6 +73,7 @@ module pci_chipset #(
     wire       f_host = cfg_on && cfg_dev == 0 && cfg_fn == 0;
     wire       f_isa = cfg_on && cfg_dev == 7 && cfg_fn == 0;
     wire       f_ide = cfg_on && cfg_dev == 7 && cfg_fn == 1;
+    wire       f_slot = SLOT_ON && cfg_on && cfg_dev == SLOT && cfg_fn == 0;
     wire [7:0] reg_a = {cfg_addr[7:2], port[1:0]};
 
     wire p_addr = port[15:2] == 14'h033e && dword;      // CF8-CFB
@@ -110,7 +122,12 @@ module pci_chipset #(
                     reg_a[7:2] == 6'h08 ? (reg_a[1:0] == 0 ? ide_bmiba[7:0] | 8'h01 :
                                            ide_bmiba[8 * reg_a[1:0] +: 8]) :
                     header(reg_a, 16'h7010, ide_cmd, 24'h010180, 8'h00, 8'h00, 16'h0280);
+        else if (f_slot)
+            cfg_q = slot_q;
     end
+    assign slot_wr = wr && p_data && f_slot && !rst && !hard;
+    assign slot_a = reg_a;
+    assign slot_wdata = wdata;
 
     always_comb begin
         q = 8'hff;

@@ -820,9 +820,9 @@ module xt_machine #(
             .io_rdata(ega_io_q), .io_sel(ega_io_sel), .vse46_wr(1'b0),
             .mem_wr(!sel_mda && (EXACT_CPU ? x_mem_wr && cpu_ce_pos : mem_wr)),
             .mem_rd(!sel_mda && cyc_active && (cyc_type == S_MEMR || cyc_type == S_CODE)),
-            .mem_a(cyc_addr), .mem_wdata(EXACT_CPU ? wr_data_x : wr_data),
+            .mem_lin(1'b0), .mem_a(cyc_addr), .mem_wdata(EXACT_CPU ? wr_data_x : wr_data),
             .mem_rdata(ega_mem_q), .mem_sel(ega_mem_sel),
-            .irq(ega_irq),
+            .irq(ega_irq), .s3_map(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
             .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(), .dbg_a(8'd0), .dbg_q()
         );

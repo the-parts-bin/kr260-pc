@@ -55,6 +55,7 @@ add_files -norecurse [concat [list \
     $top/rtl/video/cga/cga_composite_tables.svh \
     $top/rtl/video/mda/mda.sv \
     $top/rtl/video/ega/ega.sv \
+    $top/rtl/video/s3/s3_trio64.sv \
     $top/rtl/chipset/xt/xt_kbd.sv \
     $top/rtl/chipset/xt/pit8253x.sv \
     $top/rtl/chipset/xt/xt_dma.sv \
@@ -175,6 +176,10 @@ if {[info exists ::env(PC_486)] && $::env(PC_486) == 1} {
 # The PCI board with the 486 (PC_PCI=1 from make MACHINE=pci, docs/M7.md)
 if {[info exists ::env(PC_PCI)] && $::env(PC_PCI) == 1} {
     lappend defines PC_PCI
+}
+# ... with the ET4000 in place of the S3 (PC_PCI_ET=1 from make MACHINE=pci-et)
+if {[info exists ::env(PC_PCI_ET)] && $::env(PC_PCI_ET) == 1} {
+    lappend defines PC_PCI_ET
 }
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {

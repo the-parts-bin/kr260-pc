@@ -539,7 +539,7 @@ AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/a
 	$(wildcard $(KF)/KF8259/HDL/*.svh) $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) \
 	$(filter-out %_inst.sv,$(wildcard $(KF)/KF8237/HDL/*.sv)) \
-	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
+	$(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/video/s3/s3_trio64.sv $(ROOT)/rtl/storage/ata_disk.sv $(ROOT)/rtl/storage/ide_chan.sv $(ROOT)/rtl/io/ne2000.sv $(ROOT)/rtl/io/isapnp.sv $(ROOT)/rtl/storage/xtide.sv \
 	$(ROOT)/rtl/chipset/pci/pci_chipset.sv $(ROOT)/rtl/common/logic_analyzer.sv \
 	$(ROOT)/rtl/storage/fdc_bridge.sv $(ROOT)/rtl/io/blk_arb.sv $(ROOT)/rtl/storage/floppy.v \
 	$(PCXT)/common/simple_fifo.v $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
@@ -695,8 +695,11 @@ at486: obj/at486/Vtb_at $(FONT) $(VGABIOS) $(XUB_AT)
 		--font $(FONT) --ms $(AT486_MS) --frames ../../out/at486 --every 50 $(AT486_ARGS)
 
 # The PCI board (docs/M7.md) with z486: SeaBIOS (tools/seabios) at
-# E0000-FFFFF, 16 MB (the DDR model's size), the ET4000
+# E0000-FFFFF, 16 MB (the DDR model's size), the S3 Trio64V+ with the
+# Phoenix S3 BIOS (scripts/fetch.sh roms/s3-trio64vp-phoenix.rom) as its
+# expansion ROM
 PCI_BIOS ?= $(abspath $(ROOT)/tools/seabios/out/bios.bin)
+S3_BIOS ?= $(CACHE)/roms/s3-trio64vp-phoenix.rom
 PCI_MS ?= 20000
 obj/pci/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) | $(VERILATOR_NEW)
 	mkdir -p obj/pci
@@ -704,7 +707,7 @@ obj/pci/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_R
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
 		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GEXT_KB=0 -GDDR_KB=15360 \
-		-GET4000=1 -GPCI=1 \
+		-GS3=1 -GPCI=1 \
 		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/pci \
 		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
 		at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
@@ -712,9 +715,19 @@ obj/pci/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_R
 $(PCI_BIOS):
 	$(MAKE) -C $(ROOT)/tools/seabios
 
-pci: obj/pci/Vtb_at $(FONT) $(VGABIOS) $(PCI_BIOS)
+$(S3_BIOS):
+	$(ROOT)/scripts/fetch.sh roms/s3-trio64vp-phoenix.rom
+
+# (its sign-on waits seconds after the banner: here its flags byte, 43h,
+# skips the wait, and the last byte keeps the checksum)
+obj/pci/s3-bios.rom: $(S3_BIOS)
+	mkdir -p obj/pci
+	python3 -I -c 'import sys; d = bytearray(open(sys.argv[1], "rb").read()); \
+		d[0x43] |= 8; d[-1] = (d[-1] - 8) & 0xff; open(sys.argv[2], "wb").write(d)' $< $@
+
+pci: obj/pci/Vtb_at $(FONT) obj/pci/s3-bios.rom $(PCI_BIOS)
 	mkdir -p out/pci
-	cd obj/pci && ./Vtb_at --rom $(PCI_BIOS)@e0000 --rom $(VGABIOS)@c0000 \
+	cd obj/pci && ./Vtb_at --rom $(PCI_BIOS)@e0000 --rom s3-bios.rom@c0000 \
 		--font $(FONT) --ms $(PCI_MS) --frames ../../out/pci --every 50 $(PCI_ARGS)
 
 DECDIFF_CYCLES ?= 2000000

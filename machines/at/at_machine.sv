@@ -81,6 +81,10 @@ module at_machine #(
     // The VGA with the ET4000AX's extensions (rtl/video/ega; docs/M6.md):
     // for the Tseng video BIOS
     parameter bit ET4000 = 0,
+    // The PCI board's display: an S3 Trio64V+ on its PCI bus (rtl/video/s3;
+    // docs/M7.md) in place of the ISA VGA; its BIOS the expansion ROM (the
+    // option ROM the host loads at C0000, there only through its ROM BAR)
+    parameter bit S3 = 0,
     // A Sound Blaster 16 in place of the Pro (rtl/audio/sb_pro.sv), its
     // 16-bit DMA on channel 5 (the second 8237): on the 486
     parameter bit SB16 = CPU >= 486,
@@ -514,8 +518,13 @@ module at_machine #(
     wire sel_ram = is_mem && lo16m && in_ram(maddr[23:0]) && ext_ok;
     wire sel_rom = is_mem && (PCI ? (maddr[31:17] == 15'h0007 && !shadow_ram) || rom_top :   // E0000-FFFFF
                                     maddr[23:16] == 8'h0f || maddr[23:16] == 8'hff);
-    wire sel_opt = is_mem && lo16m && maddr[23:17] == 7'b0000110 && !shadow_ram;    // C0000-DFFFF
+    wire sel_opt = is_mem && lo16m && maddr[23:17] == 7'b0000110 && !shadow_ram && !S3;    // C0000-DFFFF
     wire sel_vga = is_mem && vga_mem_sel && maddr[31:20] == 0;     // an 8-bit card
+    // The PCI card (S3): its memory (the window, the framebuffer), its
+    // expansion ROM (the option ROM's contents)
+    logic card_hit, card_rom_hit;
+    wire sel_card = S3 && is_mem && card_hit && !rom_top && !sel_ram && !sel_ddr;
+    wire sel_rombar = S3 && is_mem && card_rom_hit && !sel_ram && !sel_ddr;
     wire lo_en = !address[0];           // D7-0: an even address
     wire hi_en = !bus_bhe_n;            // D15-8
     // DDR after the UltraRAM's extended memory
@@ -551,6 +560,8 @@ module at_machine #(
         assign c_ddr_rdata = ddr_rdata;
     end
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
+    logic        card_req, card_done;   // the PCI card's cycle
+    logic [31:0] card_rdata;
     logic        wide;                  // the bus cycle is a local-bus doubleword
     logic [25:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
@@ -589,8 +600,8 @@ module at_machine #(
     // devices (and the 8259s for INTA)
 
     // B_W: a local-bus doubleword in UltraRAM (its two words), B_WT: the
-    // rest of its local bus clocks
-    typedef enum logic [2:0] { B_IDLE, B_MEM, B_DDR, B_SUB, B_TIME, B_DONE, B_W, B_WT } bstate_t;
+    // rest of its local bus clocks; B_CARD: the PCI card's cycle
+    typedef enum logic [3:0] { B_IDLE, B_MEM, B_DDR, B_SUB, B_TIME, B_DONE, B_W, B_WT, B_CARD } bstate_t;
     bstate_t     bs;
     logic  [4:0] cnt;
     logic  [4:0] bus_ticks, stall_ticks; // the cycle's clocks left; of them, CPU stalls
@@ -672,6 +683,7 @@ module at_machine #(
             m8_rd <= 0;
             m8_wr <= 0;
             bus_ddr_req <= 0;
+            card_req <= 0;
         end else
             case (bs)
             B_IDLE:
@@ -683,7 +695,7 @@ module at_machine #(
                     w16_ne <= io16_ne;
                     mem8 <= sel_vga;
                     wide <= 0;
-                    if (LOCAL_BUS && bus_wide && (sel_ram || sel_ddr)) begin
+                    if (LOCAL_BUS && bus_wide && (sel_ram || sel_ddr || sel_card)) begin
                         // The 386's or 486's own memory: the doubleword
                         // whole, in the local bus's time
                         wide <= 1;
@@ -691,10 +703,16 @@ module at_machine #(
                         w_cnt <= 0;
                         if (sel_ram) begin
                             bs <= B_W;
+                        end else if (sel_card) begin
+                            bs <= B_CARD;
+                            card_req <= 1;
                         end else begin
                             bs <= B_DDR;
                             bus_ddr_req <= 1;
                         end
+                    end else if (sel_card) begin
+                        bs <= B_CARD;
+                        card_req <= 1;
                     end else if (sel_vga) begin
                         bs <= B_SUB;
                         cnt <= 5'd12;
@@ -715,6 +733,13 @@ module at_machine #(
                         cnt <= 5'd2;
                         wr_now <= bus_write;
                     end
+                end
+            B_CARD:                     // until the card has done it
+                if (card_done) begin
+                    card_req <= 0;
+                    rd_word <= card_rdata[16 * address[1] +: 16];
+                    din32 <= card_rdata;
+                    bs <= wide ? B_WT : B_TIME;
                 end
             B_DDR:                      // until the line is read or written
                 if (c_ddr_done) begin
@@ -824,19 +849,20 @@ module at_machine #(
         .wdata({2{ld_data}}), .rdata(rom_q)
     );
     word_ram #(.WORDS(65536)) opt (
-        .clk(clk), .addr(ld_opt ? ld_addr[16:1] : maddr[16:1]), .we(ld_opt ? ld_be : 2'b00),
+        .clk(clk), .addr(ld_opt ? ld_addr[16:1] : sel_rombar ? {1'b0, maddr[15:1]} : maddr[16:1]),
+        .we(ld_opt ? ld_be : 2'b00),
         .wdata({2{ld_data}}), .rdata(opt_q)
     );
 
     always_comb begin
         din = 16'hffff;
-        if (bs == B_SUB || (bs == B_TIME || bs == B_DONE) && (is_io || is_inta || mem8 || sel_ddr))
+        if (bs == B_SUB || (bs == B_TIME || bs == B_DONE) && (is_io || is_inta || mem8 || sel_ddr || sel_card))
             din = rd_word;
         else if (sel_ram)
             din = ram_q;
         else if (sel_rom)
             din = rom_q;
-        else if (sel_opt)
+        else if (sel_opt || sel_rombar)
             din = opt_q;
     end
 
@@ -1154,7 +1180,8 @@ module at_machine #(
     assign fdc_tc_done = fdc_tc && fdc_dma_done;
 
     // =====================================================================
-    // The VGA (an 8-bit card): ports 3B0-3DF, A0000-BFFFF
+    // The VGA (an 8-bit card): ports 3B0-3DF, A0000-BFFFF; on the PCI board
+    // the S3 instead
 
     logic [7:0] vga_io_q, vga_mem_q;
     logic       vga_io_sel;
@@ -1171,18 +1198,46 @@ module at_machine #(
         m8_wr_d <= m8_wr;
     // Its memory decode on the address of the cycle (the sub-cycle's byte)
     wire [19:0] m8_addr = {maddr[19:1], two ? second : maddr[0]};
-    ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
-        .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
-        .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
-        .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
-        .vse46_wr(port == 16'h46e8 && io_wr && !io_wr_d),
-        .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_a(m8_addr), .mem_wdata(wr_byte),
-        .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
-        .irq(vga_irq),
-        .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
-        .test_en(1'b0), .test_a(16'd0), .test_q(),
-        .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
-    );
+    // The PCI card's configuration accesses (the chipset's slot)
+    logic       slot_wr;
+    logic [7:0] slot_a, slot_wdata, slot_q;
+    if (S3) begin : g_s3
+        // The S3 Trio64V+: the cycle's bytes (a doubleword, or a word on
+        // its half)
+        wire [3:0] c_be = wide ? bus_be : address[1] ? {hi_en, lo_en, 2'b00} : {2'b00, hi_en, lo_en};
+        s3_trio64 #(.CLK_HZ(14.31818e6 * OSC_DIV)) vga (
+            .clk(clk), .rst(rst), .dce25(vga25_ce), .dce28(vga28_ce),
+            .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
+            .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
+            .cfg_wr(slot_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot_q),
+            .mem_addr(maddr), .mem_hit(card_hit), .rom_hit(card_rom_hit),
+            .req(card_req), .we(bus_write), .be(c_be), .wdata(wide ? data_out32 : {2{data_out}}),
+            .done(card_done), .rdata(card_rdata),
+            .irq(vga_irq),
+            .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
+            .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
+        );
+        assign vga_mem_sel = 0;
+        assign vga_mem_q = 8'hff;
+    end else begin : g_vga
+        ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
+            .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
+            .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
+            .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
+            .vse46_wr(port == 16'h46e8 && io_wr && !io_wr_d),
+            .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_lin(1'b0), .mem_a(m8_addr), .mem_wdata(wr_byte),
+            .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
+            .irq(vga_irq), .s3_map(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
+            .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
+            .test_en(1'b0), .test_a(16'd0), .test_q(),
+            .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
+        );
+        assign card_hit = 0;
+        assign card_rom_hit = 0;
+        assign card_done = 0;
+        assign card_rdata = 0;
+        assign slot_q = 8'hff;
+    end
 
     // =====================================================================
     // XT-IDE, the floppy controller, the disk mailbox (as on the XT)
@@ -1385,17 +1440,21 @@ module at_machine #(
     logic       pci_sel, pci_reset;
     logic [7:0] pci_q;
     if (PCI) begin : g_pci
-        pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024)) chipset (
+        pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024), .SLOT_ON(S3)) chipset (
             .clk(clk), .rst(rst),
             .port(port), .dword(is_io && bus_be == 4'hf), .wr(io_wr && !io_wr_d), .wdata(wr_byte),
             .sel(pci_sel), .q(pci_q),
-            .pam(pam), .ide_en(ide_en), .elcr(), .a20(a20_pci), .reset_cpu(pci_reset)
+            .pam(pam), .ide_en(ide_en), .elcr(), .a20(a20_pci), .reset_cpu(pci_reset),
+            .slot_wr(slot_wr), .slot_a(slot_a), .slot_wdata(slot_wdata), .slot_q(slot_q)
         );
     end else begin : g_no_pci
         assign pci_sel = 0;
         assign pci_q = 8'hff;
         assign pci_reset = 0;
         assign a20_pci = 0;
+        assign slot_wr = 0;
+        assign slot_a = 0;
+        assign slot_wdata = 0;
         assign ide_en = 2'b11;
         always_comb
             for (int i = 0; i < 13; i++)
