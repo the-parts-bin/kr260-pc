@@ -152,7 +152,8 @@ module s3_trio64 #(
     // The graphics engine (rtl/video/s3/s3_accel.sv)
 
     logic [31:0] s3_cfg;                // CR50, CR40, CR31, CR3A
-    logic        e_wvalid, e_wready, e_wpix, e_rready;
+    logic  [7:0] v_dbg, e_dbg;          // the VGA's debug peek, the engine's
+    logic        e_wvalid, e_wready, e_wpix, e_rready, e_rdone;
     logic [15:0] e_port;
     logic  [3:0] e_be;
     logic [31:0] e_wdata, e_rq;
@@ -164,9 +165,9 @@ module s3_trio64 #(
         .cr50(s3_cfg[31:24]), .cr31_b1(s3_cfg[9]), .cr53_b3(cr53[3]), .enh(s3_cfg[4]),
         .w_valid(e_wvalid), .w_ready(e_wready), .w_pix(e_wpix), .w_port(e_port), .w_be(e_be),
         .w_data(e_wdata),
-        .r_port(e_port), .r_ready(e_rready), .r_q(e_rq),
+        .r_port(e_port), .r_ready(e_rready), .r_q(e_rq), .r_done(e_rdone),
         .m_req(em_req), .m_we(em_we), .m_a(em_a), .m_wd(em_wd), .m_ack(em_ack), .m_rd(em_rd),
-        .busy(e_busy), .bus32(e_bus32)
+        .busy(e_busy), .bus32(e_bus32), .dbg_a(dbg_a[4:0]), .dbg_q(e_dbg)
     );
     assign cr40 = s3_cfg[23:16];
 
@@ -180,6 +181,7 @@ module s3_trio64 #(
     logic [1:0] lane;
     logic [3:0] left;                   // the bytes still to do
     logic       c_we, c_lin;
+    assign e_rdone = st == S_ENG && !c_we && e_rready;
     logic [31:0] c_wdata;
     logic [19:2] c_a;
     logic [2:0] rd_cnt;
@@ -210,9 +212,10 @@ module s3_trio64 #(
         end else begin
             case (st)
             S_IDLE:
-                // (the VGA's memory between the engine's accesses; the
-                // engine's registers any time)
-                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !em_req)) begin
+                // (the VGA's memory when the engine is not in an access of
+                // its own, it waiting meanwhile; the engine's registers any
+                // time)
+                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go)) begin
                     c_we <= we;
                     c_lin <= lfb_hit;
                     c_wdata <= wdata;
@@ -326,8 +329,10 @@ module s3_trio64 #(
         .eng_go(eng_go), .eng_row(em_a_r[19:3]), .eng_be(eng_be), .eng_wd(px16_e ? {4{em_wd}} : {8{em_wd[7:0]}}), .eng_q(eng_q),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
-        .dbg_a(dbg_a), .dbg_q(dbg_q)
+        .dbg_a(dbg_a), .dbg_q(v_dbg)
     );
+    // (the debug peek: E0h-FFh the engine's)
+    assign dbg_q = dbg_a[7:5] == 3'b111 ? e_dbg : v_dbg;
     assign irq = 0;
 endmodule
 

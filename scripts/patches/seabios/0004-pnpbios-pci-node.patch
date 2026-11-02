@@ -1,0 +1,77 @@
+The PnP BIOS's system device nodes (functions 0 and 1), as a board's
+BIOS has them: SeaBIOS answered only function 60h, so Windows 95's PnP
+BIOS enumerator failed (code 24) and never saw the PCI bus, nor the
+PCI devices on it (docs/M7.md). One node, the PCI bus (PNP0A03); the
+system devices are left to the OS's legacy detection.
+
+diff --git a/src/pnpbios.c b/src/pnpbios.c
+index 95ce21f..21f044e 100644
+--- a/src/pnpbios.c
++++ b/src/pnpbios.c
+@@ -5,6 +5,7 @@
+ // This file may be distributed under the terms of the GNU LGPLv3 license.
+ 
+ #include "config.h" // BUILD_BIOS_ADDR
++#include "biosvar.h" // GET_GLOBAL
+ #include "farptr.h" // SET_FARVAR
+ #include "output.h" // dprintf
+ #include "std/pnpbios.h" // PNP_SIGNATURE
+@@ -41,6 +42,49 @@ handle_pnp60(u16 *args)
+     return 0;
+ }
+ 
++// The system device nodes (functions 0 and 1): the PCI bus (PNP0A03, a
++// host bridge, configuration mechanism #1 at CF8h-CFFh), for an OS that
++// takes its buses from the PnP BIOS (Windows 95: without it no PCI bus).
++// The other system devices are left to the OS's legacy detection.
++#define PNP_INVALID_HANDLE 0x83
++u8 PnpNodes[] VARFSEG = {
++    0x1a, 0x00,                 // the node's size
++    0x00,                       // its handle
++    0x41, 0xd0, 0x0a, 0x03,     // PNP0A03
++    0x06, 0x00, 0x00,           // a bridge: host
++    0x03, 0x00,                 // static: not to be disabled or configured
++    // allocated: I/O CF8h-CFFh (16-bit decode); end
++    0x47, 0x01, 0xf8, 0x0c, 0xf8, 0x0c, 0x01, 0x08, 0x79, 0x00,
++    0x79, 0x00,                 // possible: none
++    0x79, 0x00,                 // compatible IDs: none
++};
++#define PNP_NUM_NODES 1
++
++// Get Number of System Device Nodes
++static u16
++handle_pnp00(u16 *args)
++{
++    SET_FARVAR(args[2], *(u8*)(args[1]+0), PNP_NUM_NODES);
++    SET_FARVAR(args[4], *(u16*)(args[3]+0), sizeof(PnpNodes));
++    return 0;
++}
++
++// Get System Device Node (now or for the next boot: the same)
++static u16
++handle_pnp01(u16 *args)
++{
++    u16 node_ptr = args[1], node_seg = args[2];
++    u16 buf_ptr = args[3], buf_seg = args[4];
++    u8 node = GET_FARVAR(node_seg, *(u8*)(node_ptr+0));
++    if (node != 0)
++        return PNP_INVALID_HANDLE;
++    int i;
++    for (i = 0; i < sizeof(PnpNodes); i++)
++        SET_FARVAR(buf_seg, *(u8*)(buf_ptr+i), GET_GLOBAL(PnpNodes[i]));
++    SET_FARVAR(node_seg, *(u8*)(node_ptr+0), 0xff);     // (the last)
++    return 0;
++}
++
+ static u16
+ handle_pnpXX(u16 *args)
+ {
+@@ -57,6 +101,8 @@ handle_pnp(u16 *args)
+     dprintf(DEBUG_HDL_pnp, "pnp call arg1=%x\n", arg1);
+ 
+     switch (arg1) {
++    case 0x00: return handle_pnp00(args);
++    case 0x01: return handle_pnp01(args);
+     case 0x60: return handle_pnp60(args);
+     default:   return handle_pnpXX(args);
+     }

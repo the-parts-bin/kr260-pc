@@ -1,0 +1,51 @@
+The PCI board's memory-mapped devices uncached (docs/M7.md): z486 cached
+everything but the VGA window and ao486's 0F800000 aperture, so the S3's
+linear framebuffer and MMIO (at the BAR, F8000000 and up) were cached: a
+driver polling the engine's status spun on its cached copy for seconds,
+and read stale pixels back. As on the 430HX, which caches only DRAM,
+everything from 64 MB up is a device page now (the AT boards' 24-bit bus
+never reaches it).
+
+--- a/z486_pkg.sv
++++ b/z486_pkg.sv
+@@ -1556,11 +1556,13 @@
+     endcase
+ endfunction
+ 
+-// Device (uncached, direct) physical pages: the VGA window A0000-BFFFF and
+-// the 4 MB SVGA linear framebuffer at 0F800000 (248 MB, where ao486 exposes
+-// its DDR3 framebuffer and UniVBE finds the ET4000/W32 linear aperture).
++// Device (uncached, direct) physical pages: the VGA window A0000-BFFFF, the
++// 4 MB SVGA linear framebuffer at 0F800000 (248 MB, where ao486 exposes its
++// DDR3 framebuffer and UniVBE finds the ET4000/W32 linear aperture), and
++// everything from 64 MB up (a PCI board's memory-mapped devices: its
++// chipset caches only DRAM).
+ function automatic logic is_device_page(input logic [19:0] pfn);
+-    is_device_page = (pfn[19:5] == 15'h5) || (pfn[19:10] == 10'h03E);
++    is_device_page = (pfn[19:5] == 15'h5) || (pfn[19:10] == 10'h03E) || (pfn[19:14] != 0);
+ endfunction
+ 
+ endpackage
+--- a/l1_cache.sv
++++ b/l1_cache.sv
+@@ -420,9 +420,11 @@
+ assign vipt_resolve_hit = vipt_resolve_valid && cache_enable &&
+                           !shared_resolve &&
+                           // Device pages (z486_pkg::is_device_page): VGA window
+-                          // A0000-BFFFF and the SVGA linear framebuffer 0F800000.
++                          // A0000-BFFFF, the SVGA linear framebuffer 0F800000,
++                          // 64 MB and up.
+                           (vipt_resolve_phys_addr[31:17] != 15'h5) &&
+                           (vipt_resolve_phys_addr[31:22] != 10'h03E) &&
++                          (vipt_resolve_phys_addr[31:26] == 6'd0) &&
+                           (|vipt_hit_vec);
+ // Fill straight from a direct-load probe miss: the probe's preread holds the
+ // set's tags and PLRU and its translation is final, so the line is requested
+@@ -432,6 +434,7 @@
+ wire vipt_fill_start_now = vipt_resolve_valid && vipt_resolve_fill && cache_enable &&
+                            !shared_resolve &&
+                            (vipt_resolve_phys_addr[31:17] != 15'h5) &&
++                           (vipt_resolve_phys_addr[31:26] == 6'd0) &&
+                            !(|vipt_hit_vec) && !probe_in_fill_r &&
+                            (state == S_IDLE) && ready_r && !cpu_valid;
+ assign vipt_fill_start = vipt_fill_start_now;

@@ -13,8 +13,8 @@
 // CPU data (CMD bit 8) takes the pixel transfers that follow, each as
 // 86Box's s3_accel_out_pixtrans_w/l splits it into batches (mono bits by
 // the bus size and byte swap, or pixels), the rest of a batch dropped at
-// the end of a rectangle's row. Reads (r_port's four bytes) of GP_STAT
-// answer at once, the others once the engine is idle.
+// the end of a rectangle's row. Reads (r_port's four bytes) answer at once,
+// the registers as they are.
 //
 // Commands: 1 a line (Bresenham, or radial with CMD bit 3), 2 a rectangle
 // fill, 6 a BitBLT, 7 a pattern fill (an 8 x 8 source); the source by the
@@ -54,6 +54,7 @@ module s3_accel (
     // are valid
     input  wire  [15:0] r_port,
     output logic        r_ready,
+    input  wire         r_done,         // the read taken (its bytes: w_be)
     output logic [31:0] r_q,
 
     // Video memory
@@ -65,7 +66,11 @@ module s3_accel (
     input  wire  [15:0] m_rd,
 
     output logic        busy,
-    output logic        bus32           // CMD's bus: 32 bits (the card pairs I/O words)
+    output logic        bus32,          // CMD's bus: 32 bits (the card pairs I/O words)
+
+    // Debug: the registers and counters by index (the card's peek)
+    input  wire   [4:0] dbg_a,
+    output logic  [7:0] dbg_q
 );
     // ---------------------------------------------------------------------
     // Registers
@@ -88,7 +93,8 @@ module s3_accel (
         3'b000:  w = cr31_b1 ? 12'd2048 : 12'd1024;
         3'b001:  w = 12'd1152;
         3'b010:  w = 12'd640;
-        3'b100:  w = advfunc[2] ? 12'd1600 : 12'd800;
+        // (4AE8h bit 2: 1600, but not in the enhanced 8-bit modes)
+        3'b100:  w = advfunc[2] && !enh ? 12'd1600 : 12'd800;
         3'b101:  w = 12'd1600;
         3'b110:  w = 12'd1280;
         default: w = 12'd1024;
@@ -172,9 +178,10 @@ module s3_accel (
     wire        mono = (pix_sel == 2'b10 || cmd[1]) && !(frgd_mix[6:5] == 2'd2 && bkgd_mix[6:5] == 2'd2);
     wire [15:0] pmask = px16 ? 16'hffff : 16'h00ff;
 
-    // The scissors (top, left, bottom, right)
+    // The scissors (top, left, bottom, right); MULT_MISC bit 5: outside
+    // them instead
     function automatic logic in_clip(logic [11:0] x, logic [11:0] y);
-        return x >= mf[2] && x <= mf[4] && y >= mf[1] && y <= mf[3];
+        return (x >= mf[2] && x <= mf[4] && y >= mf[1] && y <= mf[3]) != mf[14][5];
     endfunction
 
     // A pixel's byte address
@@ -323,12 +330,12 @@ module s3_accel (
         16'hbee8, 16'hbeea: mf_cntl[7:0] <= v;
         16'hbee9, 16'hbeeb: begin
             mf_cntl[15:8] <= v;
-            if (v[7:4] != 4'hf)
-                mf[v[7:4]] <= {v[3:0], mf_cntl[7:0]};
+            mf[v[7:4]] <= {v[3:0], mf_cntl[7:0]};
         end
         // The Trio's packed MMIO registers that have no port
         16'h8138, 16'h8139, 16'h813a, 16'h813b, 16'h813c, 16'h813d, 16'h813e, 16'h813f,
-        16'h8140, 16'h8141, 16'h8142, 16'h8143, 16'h8144, 16'h8145, 16'h8148, 16'h8149: begin
+        16'h8140, 16'h8141, 16'h8142, 16'h8143, 16'h8144, 16'h8145, 16'h8146, 16'h8147,
+        16'h8148, 16'h8149: begin
             logic [3:0] i;
             case (p[7:1])
             7'h1c: i = 4'd1;            // 8138: SCISSORS_T
@@ -338,6 +345,7 @@ module s3_accel (
             7'h20: i = 4'd10;           // 8140: PIX_CNTL
             7'h21: i = 4'd13;           // 8142: MULT_MISC2
             7'h22: i = 4'd14;           // 8144: MULT_MISC
+            7'h23: i = 4'd15;           // 8146: READ_SEL
             default: i = 4'd0;          // 8148: MIN_AXIS_PCNT
             endcase
             if (p[0])
@@ -653,6 +661,57 @@ module s3_accel (
                     st <= E_IDLE;
                 end
             endcase
+        // Outside the enhanced modes MULT_MISC2 and MULT_MISC are cleared
+        // (86Box's s3_recalctimings): Windows 95's driver writes EFFFh to
+        // the packed 8144h while still in VGA mode
+        if (!enh) begin
+            mf[13] <= 0;
+            mf[14] <= 0;
+        end
+        // BEE8h's high byte read: READ_SEL moves on (86Box)
+        if (r_done && r_port == 16'hbee8 && (w_be[1] || w_be[3]))
+            mf[15][3:0] <= mf[15][3:0] + 1'b1;
+    end
+
+    // ---------------------------------------------------------------------
+    // Debug: commands started, pixels written, pixels clipped (16 bits
+    // each), then the registers
+
+    logic [15:0] n_cmd, n_wr, n_clip;
+    always_ff @(posedge clk)
+        if (rst) begin
+            n_cmd <= 0;
+            n_wr <= 0;
+            n_clip <= 0;
+        end else begin
+            if (st == E_START)
+                n_cmd <= n_cmd + 1'b1;
+            if (st == E_WR && m_req && m_we && m_ack)
+                n_wr <= n_wr + 1'b1;
+            if (st == E_PIX && !in_clip(px_x, px_y))
+                n_clip <= n_clip + 1'b1;
+        end
+    always_comb begin
+        logic [15:0] w;
+        case (dbg_a[4:1])
+        4'd0: w = n_cmd;
+        4'd1: w = n_wr;
+        4'd2: w = n_clip;
+        4'd3: w = cmd;
+        4'd4: w = {frgd_mix, bkgd_mix};
+        4'd5: w = wrt_mask;
+        4'd6: w = frgd_color;
+        4'd7: w = {4'(st), mf[1]};
+        4'd8: w = {4'd0, mf[2]};
+        4'd9: w = {4'd0, mf[3]};
+        4'd10: w = {4'd0, mf[4]};
+        4'd11: w = {4'd0, mf[10]};
+        4'd12: w = {4'd0, mf[14]};
+        4'd13: w = {advfunc, cr50};
+        4'd14: w = {3'd0, pitch};
+        default: w = {4'd0, cur_y};
+        endcase
+        dbg_q = dbg_a[0] ? w[15:8] : w[7:0];
     end
 
     // ---------------------------------------------------------------------
@@ -673,6 +732,24 @@ module s3_accel (
     always_comb
         for (int b = 0; b < 8; b++)
             fifo_bits[b] = (5'(FD) - f_used) < 5'(8 - b);
+
+    // BEE8h's read: the register READ_SEL (BEE8h index F) selects, its
+    // index in bits 15-12
+    logic [15:0] rd_sel;
+    always_comb
+        case (mf[15][3:0])
+        4'h0: rd_sel = {4'h0, mf[0]};
+        4'h1: rd_sel = {4'h1, mf[1]};
+        4'h2: rd_sel = {4'h2, mf[2]};
+        4'h3: rd_sel = {4'h3, mf[3]};
+        4'h4: rd_sel = {4'h4, mf[4]};
+        4'h5: rd_sel = {4'ha, mf[10]};
+        4'h6: rd_sel = {4'he, mf[14]};
+        4'h7: rd_sel = {3'd0, cmd[12:0]};
+        4'h8: rd_sel = {4'h0, subsys_cntl[11:0]};
+        4'ha: rd_sel = {4'hd, mf[13]};
+        default: rd_sel = 16'h0000;
+        endcase
 
     function automatic logic [7:0] reg_read(logic [15:0] p);
         case (p)
@@ -705,16 +782,17 @@ module s3_accel (
         16'hb2e9: return color_cmp[15:8];
         16'hb6e8: return bkgd_mix;
         16'hbae8: return frgd_mix;
+        16'hbee8, 16'hbeea: return rd_sel[7:0];
+        16'hbee9, 16'hbeeb: return rd_sel[15:8];
         default: return 8'hff;
         endcase
     endfunction
     always_comb begin
         for (int l = 0; l < 4; l++)
             r_q[8 * l +: 8] = reg_read(packed_port({r_port[15:2], 2'(l)}));
-        // (GP_STAT and the subsystem registers at once; the others once
-        // the engine is done)
-        r_ready = r_port[15:2] == 14'(16'h9ae8 >> 2) || r_port[15:2] == 14'(16'h8118 >> 2) ||
-                  r_port[15:12] == 4'h4 || !busy;
+        // (at once, as they are, but BEE8h once the FIFO's writes are in,
+        // as 86Box: the drivers write a register then read it back)
+        r_ready = r_port != 16'hbee8 || f_empty && !f_pop && (st == E_IDLE || st == E_WAIT);
     end
 endmodule
 

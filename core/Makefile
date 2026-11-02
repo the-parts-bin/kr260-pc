@@ -39,7 +39,8 @@ build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
 
 project: build/core.xpr
 
-RTL := $(wildcard rtl/*.v rtl/*.sv) $(wildcard ../rtl/*/*.sv ../rtl/*/*/*.sv ../rtl/*/*/*.svh ../machines/*/*.sv)
+RTL := $(wildcard rtl/*.v rtl/*.sv) $(wildcard ../rtl/*/*.sv ../rtl/*/*/*.sv ../rtl/*/*/*.svh ../machines/*/*.sv) \
+	$(wildcard ../cache/z386/*.sv ../cache/z486/*.sv ../cache/z486/x87/*.sv ../cache/z486/*.hex)
 
 out/core.bit: build/core.xpr $(RTL) constraints/kr260.xdc constraints/timing_impl.xdc scripts/build.tcl
 	$(VIVADO) -source scripts/build.tcl
