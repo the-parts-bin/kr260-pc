@@ -159,7 +159,7 @@ module s3_trio64 #(
     logic [31:0] e_wdata, e_rq;
     logic        em_req, em_we, em_ack, e_busy, e_bus32;
     logic [19:0] em_a;
-    logic [15:0] em_rd;
+    logic [63:0] em_rd;
     logic  [7:0] em_be;
     logic [63:0] em_wd;
     s3_accel accel (
@@ -303,7 +303,7 @@ module s3_trio64 #(
                 end
             2'd1: em_st <= 2'd2;        // (the RAM's row out)
             2'd2: begin
-                em_rd <= px16_e ? eng_q[8 * {em_a_r[2:1], 1'b0} +: 16] : {8'd0, eng_q[8 * em_a_r[2:0] +: 8]};
+                em_rd <= eng_q;
                 em_ack <= 1;
                 em_st <= 2'd3;
             end
@@ -311,7 +311,6 @@ module s3_trio64 #(
             endcase
         end
     end
-    wire px16_e = s3_cfg[29:28] == 2'd1;
     // The engine's access as the RAM's row: a write's bytes (the engine's
     // gathered pixels), none for a read
     wire [7:0]  eng_be = em_we ? em_be : 8'h00;

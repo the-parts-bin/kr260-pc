@@ -25,9 +25,8 @@
 // short-stroke vectors, polygons, reads through the pixel transfer, 24-
 // and 32-bit colour, the source and destination bases (1 MB).
 //
-// Video memory: m_req a pixel's read (byte address, one byte in 8-bit
-// colour, two in 16; m_rd the pixel) or a row's write (m_a's row of 8
-// bytes, m_be its bytes: the pixels gathered there), m_ack when done.
+// Video memory: m_req a row's read (m_a's row of 8 bytes, m_rd) or write
+// (m_be its bytes: the pixels gathered there), m_ack when done.
 `default_nettype none
 
 module s3_accel (
@@ -65,7 +64,7 @@ module s3_accel (
     output logic  [7:0] m_be,
     output logic [63:0] m_wd,
     input  wire         m_ack,
-    input  wire  [15:0] m_rd,
+    input  wire  [63:0] m_rd,
 
     output logic        busy,
     output logic        bus32,          // CMD's bus: 32 bits (the card pairs I/O words)
@@ -174,6 +173,11 @@ module s3_accel (
     logic  [7:0] wc_be;
     logic [63:0] wc_data;
     estate_t     ret;
+    // The row last read (its pixels the next reads', in the command; the
+    // gathered writes kept in it)
+    logic        rc_valid;
+    logic [19:3] rc_row;
+    logic [63:0] rc_data;
     logic        px_wr;                 // (debug: a pixel written)
 
     wire  [2:0] op = cmd[15:13];
@@ -407,6 +411,29 @@ module s3_accel (
             st <= E_FLUSH; \
         end
 
+    // Into the row being gathered: pixel value v at address a
+    `define S3_GATHER(a, v) \
+        begin \
+            if (px16) begin \
+                wc_data[16 * (a[2:1]) +: 16] <= (v); \
+                wc_be[2 * (a[2:1]) +: 2] <= 2'b11; \
+            end else begin \
+                wc_data[8 * (a[2:0]) +: 8] <= 8'(v); \
+                wc_be[a[2:0]] <= 1'b1; \
+            end \
+            wc_valid <= 1; \
+            wc_row <= (a[19:3]); \
+            px_wr <= 1; \
+        end
+
+    // The pixel at address a of a row; a read the cached row has
+    function automatic logic [15:0] row_px(logic [63:0] row, logic [19:0] a);
+        return px16 ? row[16 * a[2:1] +: 16] : {8'd0, row[8 * a[2:0] +: 8]};
+    endfunction
+    function automatic logic rc_hit(logic [19:0] a);
+        return rc_valid && rc_row == a[19:3];
+    endfunction
+
     // The mixes that ignore the destination (0, 1, ~S, S): with all of the
     // write mask, no read of it
     wire need_dst = !(mix_f == 4'h1 || mix_f == 4'h2 || mix_f == 4'h4 || mix_f == 4'h7) ||
@@ -422,6 +449,7 @@ module s3_accel (
             m_req <= 0;
             wc_valid <= 0;
             wc_be <= 0;
+            rc_valid <= 0;
             cmd <= 0;
             advfunc <= 0;
             subsys_stat <= 0;
@@ -473,8 +501,10 @@ module s3_accel (
                 end
             end
             E_START: begin
-                // The command's set-up (86Box's !cpu_input pass)
+                // The command's set-up (86Box's !cpu_input pass; the CPU
+                // may have written the cached row since the last)
                 running <= 1;
+                rc_valid <= 0;
                 cpu_in <= 0;
                 mix_dat <= 32'hffffffff;
                 cpu_dat <= 0;
@@ -521,7 +551,7 @@ module s3_accel (
                     if (wc_valid && wc_row == src_a[19:3])
                         `S3_FLUSH(E_PIX)
                     else begin
-                    m_req <= 1;
+                    m_req <= !rc_hit(src_a);
                     m_we <= 0;
                     m_a <= src_a;
                     st <= E_SRC;
@@ -530,12 +560,20 @@ module s3_accel (
                     st <= E_DST;
             end
             E_SRC:
-                if (m_ack) begin
+                // (from the cached row, or read: then cached)
+                if (!m_req || m_ack) begin
+                    logic [15:0] px;
+                    px = row_px(m_req ? m_rd : rc_data, m_a);
+                    if (m_req) begin
+                        rc_valid <= 1;
+                        rc_row <= m_a[19:3];
+                        rc_data <= m_rd;
+                    end
                     m_req <= 0;
-                    src_dat <= m_rd & pmask;
+                    src_dat <= px & pmask;
                     // (display memory as the mono bits: all of RD_MASK's)
                     if (vram_mask)
-                        fg <= ((m_rd & rd_mask & pmask) == (rd_mask & pmask));
+                        fg <= ((px & rd_mask & pmask) == (rd_mask & pmask));
                     st <= E_DST;
                 end
             E_DST:
@@ -557,21 +595,36 @@ module s3_accel (
                 if (mf[14][8] && ((s == (color_cmp & pmask)) != mf[14][7]))
                     st <= E_NEXT;       // (compare: not updated)
                 else if (!need_dst) begin
+                    // (into the row at once when it is the one gathered)
+                    logic [19:0] a;
+                    a = px_addr(px_x, px_y);
                     old_dst <= 0;
                     dst_dat <= mix_fn(mix_f, s, 16'd0);
-                    st <= E_WR;
+                    if ((draw || op == 3'd1) && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0) &&
+                        (!wc_valid || wc_row == a[19:3])) begin
+                        `S3_GATHER(a, mix_fn(mix_f, s, 16'd0) & pmask)
+                        st <= E_NEXT;
+                    end else
+                        st <= E_WR;
                 end else begin
-                    m_req <= 1;
+                    m_req <= !rc_hit(px_addr(px_x, px_y));
                     m_we <= 0;
                     m_a <= px_addr(px_x, px_y);
                     st <= E_DSTW;
                 end
                 end
             E_DSTW:
-                if (m_ack) begin
+                if (!m_req || m_ack) begin
+                    logic [15:0] px;
+                    px = row_px(m_req ? m_rd : rc_data, m_a) & pmask;
+                    if (m_req) begin
+                        rc_valid <= 1;
+                        rc_row <= m_a[19:3];
+                        rc_data <= m_rd;
+                    end
                     m_req <= 0;
-                    old_dst <= m_rd & pmask;
-                    dst_dat <= mix_fn(mix_f, src_dat, m_rd & pmask);
+                    old_dst <= px;
+                    dst_dat <= mix_fn(mix_f, src_dat, px);
                     st <= E_WR;
                 end
             E_WR:
@@ -582,18 +635,7 @@ module s3_accel (
                 else if (wc_valid && wc_row != w_a[19:3])
                     `S3_FLUSH(E_WR)
                 else begin
-                    logic [15:0] v;
-                    v = ((dst_dat & wrt_mask) | (old_dst & ~wrt_mask)) & pmask;
-                    if (px16) begin
-                        wc_data[16 * w_a[2:1] +: 16] <= v;
-                        wc_be[2 * w_a[2:1] +: 2] <= 2'b11;
-                    end else begin
-                        wc_data[8 * w_a[2:0] +: 8] <= v[7:0];
-                        wc_be[w_a[2:0]] <= 1'b1;
-                    end
-                    wc_valid <= 1;
-                    wc_row <= w_a[19:3];
-                    px_wr <= 1;
+                    `S3_GATHER(w_a, ((dst_dat & wrt_mask) | (old_dst & ~wrt_mask)) & pmask)
                     st <= E_NEXT;
                 end
             E_FLUSH:
@@ -601,6 +643,11 @@ module s3_accel (
                     m_req <= 0;
                     wc_valid <= 0;
                     wc_be <= 0;
+                    // (the cached row: the bytes written)
+                    if (rc_row == wc_row)
+                        for (int i = 0; i < 8; i++)
+                            if (wc_be[i])
+                                rc_data[8 * i +: 8] <= wc_data[8 * i +: 8];
                     st <= ret;
                 end
             E_NEXT: begin
