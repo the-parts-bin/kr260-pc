@@ -159,14 +159,16 @@ module s3_trio64 #(
     logic [31:0] e_wdata, e_rq;
     logic        em_req, em_we, em_ack, e_busy, e_bus32;
     logic [19:0] em_a;
-    logic [15:0] em_wd, em_rd;
+    logic [15:0] em_rd;
+    logic  [7:0] em_be;
+    logic [63:0] em_wd;
     s3_accel accel (
         .clk(clk), .rst(rst),
         .cr50(s3_cfg[31:24]), .cr31_b1(s3_cfg[9]), .cr53_b3(cr53[3]), .enh(s3_cfg[4]),
         .w_valid(e_wvalid), .w_ready(e_wready), .w_pix(e_wpix), .w_port(e_port), .w_be(e_be),
         .w_data(e_wdata),
         .r_port(e_port), .r_ready(e_rready), .r_q(e_rq), .r_done(e_rdone),
-        .m_req(em_req), .m_we(em_we), .m_a(em_a), .m_wd(em_wd), .m_ack(em_ack), .m_rd(em_rd),
+        .m_req(em_req), .m_we(em_we), .m_a(em_a), .m_be(em_be), .m_wd(em_wd), .m_ack(em_ack), .m_rd(em_rd),
         .busy(e_busy), .bus32(e_bus32), .dbg_a(dbg_a[4:0]), .dbg_q(e_dbg)
     );
     assign cr40 = s3_cfg[23:16];
@@ -310,8 +312,9 @@ module s3_trio64 #(
         end
     end
     wire px16_e = s3_cfg[29:28] == 2'd1;
-    // The engine's access as the RAM's row: its bytes
-    wire [7:0]  eng_be = !em_we ? 8'h00 : px16_e ? 8'b11 << {em_a_r[2:1], 1'b0} : 8'b1 << em_a_r[2:0];
+    // The engine's access as the RAM's row: a write's bytes (the engine's
+    // gathered pixels), none for a read
+    wire [7:0]  eng_be = em_we ? em_be : 8'h00;
 
     logic v_io_sel;
     assign io_sel = v_io_sel && io_on;
@@ -326,7 +329,7 @@ module s3_trio64 #(
         .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a),
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
         .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
-        .eng_go(eng_go), .eng_row(em_a_r[19:3]), .eng_be(eng_be), .eng_wd(px16_e ? {4{em_wd}} : {8{em_wd[7:0]}}), .eng_q(eng_q),
+        .eng_go(eng_go), .eng_row(em_a_r[19:3]), .eng_be(eng_be), .eng_wd(em_wd), .eng_q(eng_q),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(v_dbg)

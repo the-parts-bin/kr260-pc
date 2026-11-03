@@ -25,8 +25,9 @@
 // short-stroke vectors, polygons, reads through the pixel transfer, 24-
 // and 32-bit colour, the source and destination bases (1 MB).
 //
-// Video memory: m_req a pixel's read or write (byte address, one byte in
-// 8-bit colour, two in 16), m_ack when done (m_rd the read pixel).
+// Video memory: m_req a pixel's read (byte address, one byte in 8-bit
+// colour, two in 16; m_rd the pixel) or a row's write (m_a's row of 8
+// bytes, m_be its bytes: the pixels gathered there), m_ack when done.
 `default_nettype none
 
 module s3_accel (
@@ -61,7 +62,8 @@ module s3_accel (
     output logic        m_req,
     output logic        m_we,
     output logic [19:0] m_a,
-    output logic [15:0] m_wd,
+    output logic  [7:0] m_be,
+    output logic [63:0] m_wd,
     input  wire         m_ack,
     input  wire  [15:0] m_rd,
 
@@ -146,8 +148,9 @@ module s3_accel (
         E_SRC,          // waiting for the source pixel
         E_DST,          // the destination's read
         E_DSTW,         // waiting for it
-        E_WR,           // the write
-        E_NEXT          // on to the next pixel
+        E_WR,           // the write (into the row being gathered)
+        E_NEXT,         // on to the next pixel
+        E_FLUSH         // the gathered row's write, then back (ret)
     } estate_t;
     estate_t st;
 
@@ -162,6 +165,16 @@ module s3_accel (
     logic [11:0] cx, cy, dx, dy;        // source (or the position), destination
     logic [19:0] pattern;               // the pattern's origin (bytes)
     logic [15:0] src_dat, dst_dat, old_dst;
+    logic [19:0] w_a;                   // the pixel's address
+    // The writes gathered into one row of video memory (8 bytes), written
+    // when a pixel falls in another row, before a read of the row, and
+    // before the engine waits or idles
+    logic        wc_valid;
+    logic [19:3] wc_row;
+    logic  [7:0] wc_be;
+    logic [63:0] wc_data;
+    estate_t     ret;
+    logic        px_wr;                 // (debug: a pixel written)
 
     wire  [2:0] op = cmd[15:13];
     wire        cmd_cpu = cmd[8];       // CPU data (the Trio64V+: always a source)
@@ -382,13 +395,33 @@ module s3_accel (
     // ---------------------------------------------------------------------
     // The sequencer
 
+    // The gathered row's write, then back to state r
+    `define S3_FLUSH(r) \
+        begin \
+            m_req <= 1; \
+            m_we <= 1; \
+            m_a <= {wc_row, 3'd0}; \
+            m_be <= wc_be; \
+            m_wd <= wc_data; \
+            ret <= r; \
+            st <= E_FLUSH; \
+        end
+
+    // The mixes that ignore the destination (0, 1, ~S, S): with all of the
+    // write mask, no read of it
+    wire need_dst = !(mix_f == 4'h1 || mix_f == 4'h2 || mix_f == 4'h4 || mix_f == 4'h7) ||
+                    (wrt_mask & pmask) != pmask;
+
     always_ff @(posedge clk) begin
         f_pop <= 0;
+        px_wr <= 0;
         if (rst) begin
             st <= E_IDLE;
             running <= 0;
             cpu_in <= 0;
             m_req <= 0;
+            wc_valid <= 0;
+            wc_be <= 0;
             cmd <= 0;
             advfunc <= 0;
             subsys_stat <= 0;
@@ -405,7 +438,9 @@ module s3_accel (
             case (st)
             E_IDLE, E_WAIT:
                 // (f_pop pulses: the FIFO's head moves the clock after)
-                if (!f_empty && !f_pop) begin
+                if (wc_valid)
+                    `S3_FLUSH(st)
+                else if (!f_empty && !f_pop) begin
                     if (q_pix) begin
                         f_pop <= 1;
                         if (st == E_WAIT) begin
@@ -483,10 +518,14 @@ module s3_accel (
                 if (!in_clip(px_x, px_y))
                     st <= E_NEXT;
                 else if (two && (vram_mask || ((mix_dat & mix_mask) != 0 ? frgd_mix[6:5] : bkgd_mix[6:5]) == 2'd3)) begin
+                    if (wc_valid && wc_row == src_a[19:3])
+                        `S3_FLUSH(E_PIX)
+                    else begin
                     m_req <= 1;
                     m_we <= 0;
                     m_a <= src_a;
                     st <= E_SRC;
+                    end
                 end else
                     st <= E_DST;
             end
@@ -499,8 +538,12 @@ module s3_accel (
                         fg <= ((m_rd & rd_mask & pmask) == (rd_mask & pmask));
                     st <= E_DST;
                 end
-            E_DST: begin
+            E_DST:
                 // The source; the colour compare; the destination's read
+                // (the gathered row first, if it is the destination's)
+                if (need_dst && wc_valid && wc_row == px_addr(px_x, px_y)[19:3])
+                    `S3_FLUSH(E_DST)
+                else begin
                 logic [15:0] s;
                 case (src_sel)
                 2'd0: s = bkgd_color & pmask;
@@ -510,15 +553,20 @@ module s3_accel (
                                  : 16'd0;
                 endcase
                 src_dat <= s;
+                w_a <= px_addr(px_x, px_y);
                 if (mf[14][8] && ((s == (color_cmp & pmask)) != mf[14][7]))
                     st <= E_NEXT;       // (compare: not updated)
-                else begin
+                else if (!need_dst) begin
+                    old_dst <= 0;
+                    dst_dat <= mix_fn(mix_f, s, 16'd0);
+                    st <= E_WR;
+                end else begin
                     m_req <= 1;
                     m_we <= 0;
                     m_a <= px_addr(px_x, px_y);
                     st <= E_DSTW;
                 end
-            end
+                end
             E_DSTW:
                 if (m_ack) begin
                     m_req <= 0;
@@ -527,22 +575,33 @@ module s3_accel (
                     st <= E_WR;
                 end
             E_WR:
-                // The write (lines always; the others with CMD bit 4)
-                if (!m_req) begin
-                    if (draw || op == 3'd1) begin
-                        m_req <= 1;
-                        m_we <= 1;
-                        m_wd <= ((dst_dat & wrt_mask) | (old_dst & ~wrt_mask)) & pmask;
-                        // (radial lines: the last pixel off with CMD bit 2)
-                        if (op == 3'd1 && cmd[3] && cmd[2] && sy == 0) begin
-                            m_req <= 0;
-                            st <= E_NEXT;
-                        end
-                    end else
-                        st <= E_NEXT;
-                end else if (m_ack) begin
-                    m_req <= 0;
+                // The write (lines always; the others with CMD bit 4; radial
+                // lines' last pixel off with CMD bit 2), into the row
+                if (!(draw || op == 3'd1) || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)
                     st <= E_NEXT;
+                else if (wc_valid && wc_row != w_a[19:3])
+                    `S3_FLUSH(E_WR)
+                else begin
+                    logic [15:0] v;
+                    v = ((dst_dat & wrt_mask) | (old_dst & ~wrt_mask)) & pmask;
+                    if (px16) begin
+                        wc_data[16 * w_a[2:1] +: 16] <= v;
+                        wc_be[2 * w_a[2:1] +: 2] <= 2'b11;
+                    end else begin
+                        wc_data[8 * w_a[2:0] +: 8] <= v[7:0];
+                        wc_be[w_a[2:0]] <= 1'b1;
+                    end
+                    wc_valid <= 1;
+                    wc_row <= w_a[19:3];
+                    px_wr <= 1;
+                    st <= E_NEXT;
+                end
+            E_FLUSH:
+                if (m_ack) begin
+                    m_req <= 0;
+                    wc_valid <= 0;
+                    wc_be <= 0;
+                    st <= ret;
                 end
             E_NEXT: begin
                 // On: the mono bits, the CPU's pixels, the position
@@ -686,7 +745,7 @@ module s3_accel (
         end else begin
             if (st == E_START)
                 n_cmd <= n_cmd + 1'b1;
-            if (st == E_WR && m_req && m_we && m_ack)
+            if (px_wr)
                 n_wr <= n_wr + 1'b1;
             if (st == E_PIX && !in_clip(px_x, px_y))
                 n_clip <= n_clip + 1'b1;
@@ -717,7 +776,7 @@ module s3_accel (
     // ---------------------------------------------------------------------
     // Reads
 
-    assign busy = running || !f_empty || st != E_IDLE;
+    assign busy = running || !f_empty || st != E_IDLE || wc_valid;
     // (as written into the FIFO: the card pairs the transfers that follow)
     always_ff @(posedge clk)
         if (rst)
