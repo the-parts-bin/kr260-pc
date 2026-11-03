@@ -880,8 +880,11 @@ module ega #(
     // ET4000 interlace (CRTC 35h bit 7): the vertical timing is a field's;
     // field 0 shows rows 0, 2, 4 ..., field 1 rows 1, 3, 5 ..., a line two
     // rows on, and field 1's vsync comes half a line late (as interlaced
-    // video marks its fields: the capture weaves them by it)
-    wire         ilace = ET4000 && et_crtc[5][7];
+    // video marks its fields: the capture weaves them by it). S3: CR42 bit
+    // 5, the same, its registers already the field's (the BIOS's 1024 x 768
+    // at 87 Hz: 384 lines a field)
+    wire         et_ilace = ET4000 && et_crtc[5][7];
+    wire         ilace = et_ilace || S3 && s3_cr[6'h12][5];
     logic        field;
     logic        vs_mid;                // vsync, half a line later
     logic [4:0]  frame;                 // blink counter
@@ -1006,7 +1009,7 @@ module ega #(
                     // 1024 x 768 starts it at the display end and shows 768 lines)
                     if (nvc == svb + 11'(ET4000))
                         nvb = 1;
-                    else if (vblank && (ilace ? {nvc[6:0], 1'b0} == crtc[22] || {nvc[6:0], 1'b1} == crtc[22] ||
+                    else if (vblank && (et_ilace ? {nvc[6:0], 1'b0} == crtc[22] || {nvc[6:0], 1'b1} == crtc[22] ||
                                                 // (the field's start, too: the BIOS's 1024 x 768
                                                 // sets the end past the total)
                                                 nvc == 0 :
@@ -1017,7 +1020,7 @@ module ega #(
                         sa_latch <= start_a;
                         if (!crtc[17][5] && crtc[17][4])
                             vint <= 1;
-                    end else if (vsync && (ilace ? {nvc[2:0], 1'b0} == crtc[17][3:0] ||
+                    end else if (vsync && (et_ilace ? {nvc[2:0], 1'b0} == crtc[17][3:0] ||
                                                    {nvc[2:0], 1'b1} == crtc[17][3:0] :
                                                    nvc[3:0] == crtc[17][3:0]))
                         nvs = 0;
@@ -1156,6 +1159,10 @@ module ega #(
         else if (hblank_rise) begin
             logic [10:0] nl, j;
             nl = vc == vt ? 11'd0 : vc + 1'b1;
+            // (interlaced: the frame's line, the field's two apart; the
+            // field changes with line 0)
+            if (ilace)
+                nl = {nl[9:0], vc == vt ? !field : field};
             j = nl - hc_y + 11'(s3_cr[6'h1f][5:0]);
             hc_buf_vis <= hc_on && nl >= hc_y && j < 11'd64;
             hc_line_a <= 16'({s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]));
