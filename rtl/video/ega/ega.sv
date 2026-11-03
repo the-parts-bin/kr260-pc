@@ -856,8 +856,10 @@ module ega #(
     // registers, not chain 4: that is the CPU's mapping, and drivers turn
     // it off for unchained fills mid-frame: Windows 95's lines came from
     // elsewhere in its 256-colour modes.)
-    // (S3: the enhanced modes, CR3A bit 4 in graphics)
-    wire       et_linear = ET4000 && shift256 && crtc[20][6] || s3_enh && ac_mode[0];
+    // (S3 the same, its chain 4 the same linear bytes, as 86Box's
+    // force_old_addr: mode 13h came out as four quarter-width copies; and
+    // the enhanced modes, CR3A bit 4 in graphics)
+    wire       et_linear = (ET4000 || S3) && shift256 && crtc[20][6] || s3_enh && ac_mode[0];
     assign     et_hires8 = ET4000 && shift256 && !ac_mode[6] || s3_enh && ac_mode[0];
     wire [15:0] cursor_a = {crtc[14], crtc[15]};
     wire [7:0] mode_ctl = crtc[23];
