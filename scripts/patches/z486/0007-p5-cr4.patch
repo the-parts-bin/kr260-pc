@@ -1,0 +1,329 @@
+CR4 for the P5 additions: MOV to and from CR4 (0F 22, 0F 20 /4) faulted as on
+a 486, but we report a Pentium, and Pentium-aware code may touch it. It takes
+RDMSR/WRMSR's microcode (CPL 0, then one ustep), so no new words. VME, PVI,
+TSD, DE, PSE and MCE are held and read back, and do nothing: CPUID reports
+none of them. The bits a Pentium faults on are dropped, not faulted.
+
+diff --git a/data_unit.sv b/data_unit.sv
+index 349c326..ca48410 100644
+--- a/data_unit.sv
++++ b/data_unit.sv
+@@ -974,6 +974,9 @@ end
+ // younger and therefore win when two producers target the same register.
+ // P5: the time stamp counter (MSR 10h), a count of the CPU's clocks
+ logic [63:0] tsc;
++// CR4: what software writes, read back; VME, PVI, TSD, DE, PSE and MCE do
++// nothing here, and CPUID reports none of them
++logic [31:0] cr4;
+ // CPUID (Pentium P54C: family 5, model 2, stepping 5): leaf 0 the highest
+ // leaf and the vendor, leaf 1 the signature and the features (FPU, TSC,
+ // MSR), others zero
+@@ -993,6 +996,7 @@ always_ff @(posedge clk) begin
+         esi     <= 32'd0;
+         edi     <= 32'd0;
+         tsc     <= 64'd0;
++        cr4     <= 32'd0;
+     end else begin
+         tsc <= tsc + 1'b1;
+         if (recipe_shift_write.valid)
+@@ -1072,7 +1076,12 @@ always_ff @(posedge clk) begin
+                 // as zero and ignore writes
+                 DEST_USTEP_MSR:
+                     if (P5) begin
+-                        if (instr.opcode[1])
++                        if (instr.opcode[7:4] == 4'h2) begin
++                            if (instr.opcode[1])
++                                cr4 <= read_gpr_load_forwarded(src_reg_sel_r, 2'd2) & 32'h0000_005f;
++                            else
++                                write_gpr(dst_reg_sel_r, cr4, 2'd2);
++                        end else if (instr.opcode[1])
+                             {edx, eax} <= msr_ecx == 32'h10 ? tsc : 64'd0;
+                         else if (msr_ecx == 32'h10)
+                             tsc <= msr_wdata;
+diff --git a/decoder.sv b/decoder.sv
+index 7825e9d..c763a44 100644
+--- a/decoder.sv
++++ b/decoder.sv
+@@ -738,9 +738,11 @@ task automatic build_struct_work(
+         instr_xadd = prefix_0f && (opcode[7:1] == 7'b1100000);
+         instr_cmpxchg = prefix_0f && (opcode[7:1] == 7'b1011000);
+         instr_invd = prefix_0f && (opcode[7:1] == 7'b0000100);
+-        // P5: CPUID (0F A2), WRMSR (0F 30), RDTSC (0F 31), RDMSR (0F 32)
++        // P5: CPUID (0F A2), WRMSR (0F 30), RDTSC (0F 31), RDMSR (0F 32);
++        // MOV to and from CR4 (0F 22, 0F 20 /4), which go as RDMSR/WRMSR
+         instr_p5 = P5 && prefix_0f &&
+-                   (opcode == 8'hA2 || (opcode[7:2] == 6'b001100 && opcode[1:0] != 2'b11));
++                   (opcode == 8'hA2 || (opcode[7:2] == 6'b001100 && opcode[1:0] != 2'b11) ||
++                    ((opcode == 8'h20 || opcode == 8'h22) && modrm[5:3] == 3'd4));
+         entry_486 = instr_bswap ? UADDR_BSWAP :
+                     instr_xadd ? ((modrm[7:6] == 2'b11) ? UADDR_XADD_R : UADDR_XADD_M) :
+                     instr_cmpxchg ? ((modrm[7:6] == 2'b11) ? UADDR_CMPXCHG_R
+diff --git a/tests/Makefile b/tests/Makefile
+index fa9ea51..c3b5978 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -364,7 +364,7 @@ test-x87-integration: obj_dir_x87/Vtb_protected_mode
+ 
+ # The P5 additions (CPUID, RDTSC, RDMSR/WRMSR, EFLAGS.ID)
+ test-p5: obj_dir_p5/Vtb_protected_mode
+-	Z486_ENABLE_P5=1 Z486_TESTBENCH=$(CURDIR)/obj_dir_p5/Vtb_protected_mode ./test_protected_mode.py p5_cpuid p5_msr_gp
++	Z486_ENABLE_P5=1 Z486_TESTBENCH=$(CURDIR)/obj_dir_p5/Vtb_protected_mode ./test_protected_mode.py p5_cpuid p5_msr_gp p5_cr4
+ 
+ test-x87-integer: obj_dir_x87_int/Vtb_z486
+ 	@echo "Running integer regressions with x87 enabled..."
+diff --git a/tests/programs/p5_cr4.asm b/tests/programs/p5_cr4.asm
+new file mode 100644
+index 0000000..0bd1ae4
+--- /dev/null
++++ b/tests/programs/p5_cr4.asm
+@@ -0,0 +1,211 @@
++; p5_cr4.asm - CR4 at CPL 0 (reads zero at reset; DE, MCE and the others hold
++; what is written, through any register) and #GP(0) at CPL 3.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4 code.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++SEL_CODE0   equ 0x08
++SEL_DATA0   equ 0x10
++SEL_CODE3   equ 0x18    ; 16-bit code, DPL 3
++SEL_DATA3   equ 0x20
++SEL_TSS     equ 0x28
++
++SEL_CODE3_RPL3 equ (SEL_CODE3 | 3)
++SEL_DATA3_RPL3 equ (SEL_DATA3 | 3)
++
++STACK0_TOP  equ 0x3000
++STACK3_TOP  equ 0x4000
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword SEL_CODE0:pm_entry
++
++BITS 32
++pm_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, STACK0_TOP
++
++    mov ax, SEL_TSS
++    ltr ax
++
++    ; at reset
++    mov ebx, 0x12345678
++    mov ebx, cr4
++    test ebx, ebx
++    jnz fail_31
++    ; written from one register, read into another; bits past 6 and bit 5
++    ; (PAE) not held
++    mov edx, 0xffffffff
++    mov cr4, edx
++    mov esi, cr4
++    cmp esi, 0x5f
++    jne fail_32
++    mov eax, 0x48
++    mov cr4, eax
++    mov ecx, cr4
++    cmp ecx, 0x48
++    jne fail_33
++
++    ; IRET outer-level to 16-bit ring 3 with IOPL=0, IF=1
++    push dword SEL_DATA3_RPL3   ; SS3
++    push dword STACK3_TOP       ; ESP3
++    push dword 0x00000202       ; EFLAGS IOPL=0
++    push dword SEL_CODE3_RPL3
++    push dword ring3_entry
++    iretd
++
++BITS 16
++ring3_entry:
++    mov ax, SEL_DATA3_RPL3
++    mov ds, ax
++    xor eax, eax
++site1:
++    mov eax, cr4                ; #GP
++site2:
++    mov cr4, eax                ; #GP, CR4 unchanged
++done_site:
++    hlt                         ; #GP: the handler checks the TSC
++    jmp $
++
++;------------------------------------------------------------------
++; Ring 0 #GP handler via DPL0 386 interrupt gate
++;------------------------------------------------------------------
++BITS 32
++isr_gp:
++    ; frame: [esp]=err, +4 EIP, +8 CS, +12 EFLAGS, +16 ESP3, +20 SS3
++    push ds
++    push eax
++    push ebx
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov ebx, [gp_count]
++    mov eax, [esp+16]           ; EIP
++    cmp ebx, NSITES
++    je .done
++    cmp eax, [sites + ebx*4]
++    jne fail_22
++    mov eax, [esp+12]
++    cmp eax, 0
++    jne fail_21
++    inc dword [gp_count]
++    add dword [esp+16], 3       ; skip the 3-byte instruction
++    pop ebx
++    pop eax
++    pop ds
++    add esp, 4                  ; error code
++    iretd
++.done:
++    cmp eax, done_site
++    jne fail_24
++    mov ecx, cr4
++    cmp ecx, 0x48
++    jne fail_25
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++fail_31:
++    mov al, 0x31
++    jmp fail
++fail_32:
++    mov al, 0x32
++    jmp fail
++fail_33:
++    mov al, 0x33
++    jmp fail
++fail_21:
++    mov eax, 0x21
++    jmp fail
++fail_22:
++    shl eax, 16
++    mov al, 0x22
++    mov ah, bl
++    jmp fail
++fail_24:
++    shl eax, 16
++    mov al, 0x24
++    jmp fail
++fail_25:
++    mov eax, 0x25
++fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++
++;==================================================================
++; Data
++;==================================================================
++NSITES equ 2
++align 4
++gp_count:
++    dd 0
++sites:
++    dd site1, site2
++
++align 8
++gdt:
++    dq 0x0000000000000000
++    ; 0x08: ring0 32-bit code, base 0x10000
++    dq 0x00CF9B010000FFFF
++    ; 0x10: ring0 32-bit data, base 0x10000
++    dq 0x00CF93010000FFFF
++    ; 0x18: ring3 16-bit code, base 0x10000, limit 0xFFFF
++    dq 0x0000FB010000FFFF
++    ; 0x20: ring3 data, base 0x10000 (DPL=3)
++    dq 0x00CFF3010000FFFF
++    ; 0x28: available 386 TSS (type 9), base = tss386+0x10000, limit 0x67
++    dw 0x0067
++    dw tss386
++    db 0x01
++    db 0x89
++    db 0x00
++    db 0x00
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++
++; IDT: vector 0x0D = 386 interrupt gate, DPL0, ring0 handler
++align 8
++idt:
++    times 0x0D dq 0
++    dw isr_gp                   ; offset [15:0]
++    dw SEL_CODE0
++    db 0
++    db 10001110b                ; P=1 DPL=0 type=E (386 int gate)
++    dw 0                        ; offset [31:16]
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++; 386 TSS: ESP0 at +4, SS0 at +8
++align 4
++tss386:
++    dd 0
++    dd STACK0_TOP               ; +4  ESP0
++    dd SEL_DATA0                ; +8  SS0
++    times 23 dd 0
++tss386_end:
+diff --git a/tests/programs/p5_cr4.json b/tests/programs/p5_cr4.json
+new file mode 100644
+index 0000000..f6ed3b2
+--- /dev/null
++++ b/tests/programs/p5_cr4.json
+@@ -0,0 +1,17 @@
++{
++  "asm": "p5_cr4.asm",
++  "requires_p5": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": []
++}
+diff --git a/z486.sv b/z486.sv
+index 6b2d083..03d4b58 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -1487,8 +1487,10 @@ function automatic [7:0] gpr_dest_mask(input [6:0] dst);
+             gpr_dest_mask = gpr_wr_expand(i.src_reg_sel);
+         DEST_USTEP_CPUID:
+             gpr_dest_mask = 8'h0F;
+-        DEST_USTEP_RDTSC, DEST_USTEP_MSR:
++        DEST_USTEP_RDTSC:
+             gpr_dest_mask = 8'h05;
++        DEST_USTEP_MSR:
++            gpr_dest_mask = i.opcode[7:4] == 4'h2 ? gpr_wr_expand(i.dst_reg_sel) : 8'h05;
+         DEST_USTEP_ALU:
+             gpr_dest_mask = gpr_wr_expand(i.dst_reg_sel);
+         DEST_IRF:
