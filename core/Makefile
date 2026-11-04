@@ -10,7 +10,8 @@ all: bitstream
 # MACHINE=at: the AT with SPK286 and the VGA (docs/M4.md); MACHINE=386:
 # the same board with z386 (docs/M5.md); MACHINE=486: with z486
 # (docs/M6.md); MACHINE=pci: z486 on the PCI board with the S3 (docs/M7.md),
-# MACHINE=pci-et: with the ET4000 instead (its ISA VGA until the S3); otherwise
+# MACHINE=pci-et: with the ET4000 instead (its ISA VGA until the S3);
+# MACHINE=pci-voodoo: the S3 and the Voodoo Graphics; otherwise
 # the XT: EXACT=1, the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA
 # or the VGA in place of the CGA (docs/M3.md). OSC_DIV: the machine clock in
 # multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). Changing
@@ -34,13 +35,14 @@ endif
 
 build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
 	mkdir -p build
-	PC_AT=$(if $(filter at 386 486 pci pci-et,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486 pci pci-et,$(MACHINE)),1,0) PC_PCI=$(if $(filter pci pci-et,$(MACHINE)),1,0) PC_PCI_ET=$(if $(filter pci-et,$(MACHINE)),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) PC_OSC_DIV=$(OSC_DIV) \
+	PC_AT=$(if $(filter at 386 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI=$(if $(filter pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI_ET=$(if $(filter pci-et,$(MACHINE)),1,0) PC_VOODOO=$(if $(filter pci-voodoo,$(MACHINE)),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) PC_OSC_DIV=$(OSC_DIV) \
 		$(VIVADO) -source $<
 
 project: build/core.xpr
 
 RTL := $(wildcard rtl/*.v rtl/*.sv) $(wildcard ../rtl/*/*.sv ../rtl/*/*/*.sv ../rtl/*/*/*.svh ../machines/*/*.sv) \
-	$(wildcard ../cache/z386/*.sv ../cache/z486/*.sv ../cache/z486/x87/*.sv ../cache/z486/*.hex)
+	$(wildcard ../cache/z386/*.sv ../cache/z486/*.sv ../cache/z486/x87/*.sv ../cache/z486/*.hex) \
+	$(wildcard ../cache/zsst/*.sv ../cache/zsst/*/*.sv)
 
 out/core.bit: build/core.xpr $(RTL) constraints/kr260.xdc constraints/timing_impl.xdc scripts/build.tcl
 	$(VIVADO) -source scripts/build.tcl

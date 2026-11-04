@@ -123,6 +123,7 @@ module pc_shell (
     // Machine state the host reads (MACH_PEEK_*)
     output wire  [15:0] m_peek_addr,
     input  wire  [31:0] m_peek_data,
+    output wire  [39:0] m_mem_base,     // guest RAM's base (the Voodoo's after it)
 
     // Guest RAM in DDR (m_clk domain): the machine's 16-byte lines (see
     // rtl/mem/ddr_port.sv) and their AXI master (to a PS HP port, in m_clk),
@@ -309,7 +310,6 @@ module pc_shell (
     // (an AXI transaction is never cut short); the machine's reset only
     // makes it forget the line it keeps.
     wire        m_srst;
-    wire [39:0] m_mem_base;
     cdc_sync srst_sync (.clk(m_clk), .d(rst), .q(m_srst));
     cdc_sync #(.W(40)) mem_sync (.clk(m_clk), .d(mem_base), .q(m_mem_base));
     ddr_port ddr (

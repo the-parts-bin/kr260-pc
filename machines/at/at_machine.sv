@@ -115,7 +115,11 @@ module at_machine #(
     // shadow RAM at C0000-FFFFF (the PAM registers), a 128K BIOS ROM at
     // E0000-FFFFF and at the top of 4 GB; the ISA world behind the PIIX3 as
     // on the AT board
-    parameter bit PCI = 0
+    parameter bit PCI = 0,
+    // The Voodoo Graphics on the PCI board's second slot, by the S3
+    // (rtl/video/voodoo, docs/M7.md): its memory through m_axi_r, the
+    // scanout's through m_axi_s, from vd_base on
+    parameter bit VOODOO = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -154,6 +158,58 @@ module at_machine #(
     // output to the host
     output logic        e9_valid,
     output logic  [7:0] e9_data,
+
+    // The Voodoo's memory
+    input  wire  [39:0] vd_base,
+    output logic [3:0]  m_axi_r_awid,
+    output logic [39:0]  m_axi_r_awaddr,
+    output logic [7:0]  m_axi_r_awlen,
+    output logic [2:0]  m_axi_r_awsize,
+    output logic [1:0]  m_axi_r_awburst,
+    output logic  m_axi_r_awlock,
+    output logic [3:0]  m_axi_r_awcache,
+    output logic [2:0]  m_axi_r_awprot,
+    output logic [3:0]  m_axi_r_awqos,
+    output logic  m_axi_r_awvalid,
+    input  wire  m_axi_r_awready,
+    output logic [127:0]  m_axi_r_wdata,
+    output logic [15:0]  m_axi_r_wstrb,
+    output logic  m_axi_r_wlast,
+    output logic  m_axi_r_wvalid,
+    input  wire  m_axi_r_wready,
+    input  wire [3:0]  m_axi_r_bid,
+    input  wire [1:0]  m_axi_r_bresp,
+    input  wire  m_axi_r_bvalid,
+    output logic  m_axi_r_bready,
+    output logic [3:0]  m_axi_r_arid,
+    output logic [39:0]  m_axi_r_araddr,
+    output logic [7:0]  m_axi_r_arlen,
+    output logic [2:0]  m_axi_r_arsize,
+    output logic [1:0]  m_axi_r_arburst,
+    output logic  m_axi_r_arlock,
+    output logic [3:0]  m_axi_r_arcache,
+    output logic [2:0]  m_axi_r_arprot,
+    output logic [3:0]  m_axi_r_arqos,
+    output logic  m_axi_r_arvalid,
+    input  wire  m_axi_r_arready,
+    input  wire [3:0]  m_axi_r_rid,
+    input  wire [127:0]  m_axi_r_rdata,
+    input  wire [1:0]  m_axi_r_rresp,
+    input  wire  m_axi_r_rlast,
+    input  wire  m_axi_r_rvalid,
+    output logic  m_axi_r_rready,
+    output logic [39:0]  m_axi_s_araddr,
+    output logic [7:0]  m_axi_s_arlen,
+    output logic [2:0]  m_axi_s_arsize,
+    output logic [1:0]  m_axi_s_arburst,
+    output logic [3:0]  m_axi_s_arcache,
+    output logic [2:0]  m_axi_s_arprot,
+    output logic  m_axi_s_arvalid,
+    input  wire  m_axi_s_arready,
+    input  wire [127:0]  m_axi_s_rdata,
+    input  wire  m_axi_s_rlast,
+    input  wire  m_axi_s_rvalid,
+    output logic  m_axi_s_rready,
 
     // Raster (the VGA's dot clock enable)
     output logic        vid_ce,
@@ -523,8 +579,8 @@ module at_machine #(
     // The PCI card (S3): its memory (the window, the framebuffer, the
     // engine's MMIO), its engine's I/O ports, its expansion ROM (the option
     // ROM's contents)
-    logic card_hit, card_rom_hit;
-    wire sel_card = S3 && (is_mem && card_hit && !rom_top && !sel_ram && !sel_ddr || is_io && card_hit);
+    logic card_hit, card_rom_hit, vd_hit;
+    wire sel_card = S3 && (is_mem && (card_hit || vd_hit) && !rom_top && !sel_ram && !sel_ddr || is_io && card_hit);
     wire sel_rombar = S3 && is_mem && card_rom_hit && !sel_ram && !sel_ddr;
     wire lo_en = !address[0];           // D7-0: an even address
     wire hi_en = !bus_bhe_n;            // D15-8
@@ -561,8 +617,10 @@ module at_machine #(
         assign c_ddr_rdata = ddr_rdata;
     end
     logic        bus_ddr_req, dma_ddr_req, dma_ddr_we;
-    logic        card_req, card_done;   // the PCI card's cycle
+    logic        card_req, card_done;   // the PCI cards' cycle
     logic [31:0] card_rdata;
+    logic        s3_done, vd_done;
+    logic [31:0] s3_rdata, vd_rdata;
     logic        wide;                  // the bus cycle is a local-bus doubleword
     logic [25:0] dma_ddr_off;
     logic  [7:0] dma_ddr_wbyte;
@@ -1009,13 +1067,14 @@ module at_machine #(
     // MC146818
     logic [7:0] rtc_q, rtc_peek;
     // 00-3F the RTC's RAM, 100-1FF the video card's registers (ega's dbg_*)
-    logic [7:0] vga_dbg;
+    logic [7:0] vga_dbg, vd_dbg;
     // (1000-17FF the NE2000's access log, 40 the keyboard's LEDs, 41-42 and
     // 4000-FFFF the logic analyzer's)
     logic [7:0] ne_dbg;
     logic [2:0] kbd_leds;
     logic [31:0] la_q;
     assign peek_data = peek_addr[15:6] == 0 ? 32'(rtc_peek) : peek_addr[15:8] == 8'h01 ? 32'(vga_dbg) :
+                       peek_addr[15:4] == 12'h020 ? 32'(vd_dbg) :
                        peek_addr[15:11] == 5'b00010 ? 32'(ne_dbg) :
                        peek_addr == 16'h0040 ? 32'(kbd_leds) :
                        peek_addr[15:14] != 0 || peek_addr == 16'h0041 || peek_addr == 16'h0042 ?
@@ -1202,6 +1261,18 @@ module at_machine #(
     // The PCI card's configuration accesses (the chipset's slot)
     logic       slot_wr;
     logic [7:0] slot_a, slot_wdata, slot_q;
+    logic       slot2_wr;
+    logic [7:0] slot2_q;
+    // (the raster: the VGA's, or the Voodoo's when it is on)
+    logic        vga_ce, vga_hs, vga_vs, vga_blank;
+    logic [23:0] vga_rgb;
+    logic        vd_active, vd_ce, vd_hs, vd_vs, vd_blank;
+    logic [23:0] vd_rgb;
+    assign vid_ce = vd_active ? vd_ce : vga_ce;
+    assign vid_hs = vd_active ? vd_hs : vga_hs;
+    assign vid_vs = vd_active ? vd_vs : vga_vs;
+    assign vid_blank = vd_active ? vd_blank : vga_blank;
+    assign vid_rgb = vd_active ? vd_rgb : vga_rgb;
     if (S3) begin : g_s3
         // The S3 Trio64V+: the cycle's bytes (a doubleword, or a word on
         // its half)
@@ -1212,14 +1283,91 @@ module at_machine #(
             .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
             .cfg_wr(slot_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot_q),
             .is_io(is_io), .mem_addr(maddr), .mem_hit(card_hit), .rom_hit(card_rom_hit),
-            .req(card_req), .we(bus_write), .be(c_be), .wdata(wide ? data_out32 : {2{data_out}}),
-            .done(card_done), .rdata(card_rdata),
+            .req(card_req && !vd_hit), .we(bus_write), .be(c_be), .wdata(wide ? data_out32 : {2{data_out}}),
+            .done(s3_done), .rdata(s3_rdata),
             .irq(vga_irq),
-            .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
+            .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
         assign vga_mem_sel = 0;
         assign vga_mem_q = 8'hff;
+        assign card_done = s3_done || vd_done;
+        assign card_rdata = vd_hit ? vd_rdata : s3_rdata;
+        if (VOODOO) begin : g_voodoo
+            voodoo_card voodoo (
+                .clk(clk), .rst(rst),
+                .cfg_wr(slot2_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot2_q),
+                .mem_addr(maddr), .is_mem(is_mem), .mem_hit(vd_hit),
+                .req(card_req && vd_hit), .we(bus_write), .be(c_be),
+                .wdata(wide ? data_out32 : {2{data_out}}), .done(vd_done), .rdata(vd_rdata),
+                .mem_base(vd_base), .video_active(vd_active),
+                .ce(vd_ce), .hs(vd_hs), .vs(vd_vs), .blank(vd_blank), .rgb(vd_rgb),
+                .m_axi_r_awid(m_axi_r_awid), .m_axi_r_awaddr(m_axi_r_awaddr), .m_axi_r_awlen(m_axi_r_awlen), 
+                .m_axi_r_awsize(m_axi_r_awsize), .m_axi_r_awburst(m_axi_r_awburst), .m_axi_r_awlock(m_axi_r_awlock), 
+                .m_axi_r_awcache(m_axi_r_awcache), .m_axi_r_awprot(m_axi_r_awprot), .m_axi_r_awqos(m_axi_r_awqos), 
+                .m_axi_r_awvalid(m_axi_r_awvalid), .m_axi_r_awready(m_axi_r_awready), .m_axi_r_wdata(m_axi_r_wdata), 
+                .m_axi_r_wstrb(m_axi_r_wstrb), .m_axi_r_wlast(m_axi_r_wlast), .m_axi_r_wvalid(m_axi_r_wvalid), 
+                .m_axi_r_wready(m_axi_r_wready), .m_axi_r_bid(m_axi_r_bid), .m_axi_r_bresp(m_axi_r_bresp), 
+                .m_axi_r_bvalid(m_axi_r_bvalid), .m_axi_r_bready(m_axi_r_bready), .m_axi_r_arid(m_axi_r_arid), 
+                .m_axi_r_araddr(m_axi_r_araddr), .m_axi_r_arlen(m_axi_r_arlen), .m_axi_r_arsize(m_axi_r_arsize), 
+                .m_axi_r_arburst(m_axi_r_arburst), .m_axi_r_arlock(m_axi_r_arlock), .m_axi_r_arcache(m_axi_r_arcache), 
+                .m_axi_r_arprot(m_axi_r_arprot), .m_axi_r_arqos(m_axi_r_arqos), .m_axi_r_arvalid(m_axi_r_arvalid), 
+                .m_axi_r_arready(m_axi_r_arready), .m_axi_r_rid(m_axi_r_rid), .m_axi_r_rdata(m_axi_r_rdata), 
+                .m_axi_r_rresp(m_axi_r_rresp), .m_axi_r_rlast(m_axi_r_rlast), .m_axi_r_rvalid(m_axi_r_rvalid), 
+                .m_axi_r_rready(m_axi_r_rready), .m_axi_s_araddr(m_axi_s_araddr), .m_axi_s_arlen(m_axi_s_arlen), 
+                .m_axi_s_arsize(m_axi_s_arsize), .m_axi_s_arburst(m_axi_s_arburst), .m_axi_s_arcache(m_axi_s_arcache), 
+                .m_axi_s_arprot(m_axi_s_arprot), .m_axi_s_arvalid(m_axi_s_arvalid), .m_axi_s_arready(m_axi_s_arready), 
+                .m_axi_s_rdata(m_axi_s_rdata), .m_axi_s_rlast(m_axi_s_rlast), .m_axi_s_rvalid(m_axi_s_rvalid), 
+                .m_axi_s_rready(m_axi_s_rready),
+                .dbg_a(peek_addr[3:0]), .dbg_q(vd_dbg)
+            );
+        end else begin : g_no_voodoo
+            assign vd_hit = 0;
+            assign vd_done = 0;
+            assign vd_rdata = 0;
+            assign vd_active = 0;
+            assign vd_ce = 0;
+            assign vd_hs = 0;
+            assign vd_vs = 0;
+            assign vd_blank = 0;
+            assign vd_rgb = 0;
+            assign slot2_q = 8'hff;
+            assign vd_dbg = 0;
+            assign m_axi_r_awid = 0;
+            assign m_axi_r_awaddr = 0;
+            assign m_axi_r_awlen = 0;
+            assign m_axi_r_awsize = 0;
+            assign m_axi_r_awburst = 0;
+            assign m_axi_r_awlock = 0;
+            assign m_axi_r_awcache = 0;
+            assign m_axi_r_awprot = 0;
+            assign m_axi_r_awqos = 0;
+            assign m_axi_r_awvalid = 0;
+            assign m_axi_r_wdata = 0;
+            assign m_axi_r_wstrb = 0;
+            assign m_axi_r_wlast = 0;
+            assign m_axi_r_wvalid = 0;
+            assign m_axi_r_bready = 0;
+            assign m_axi_r_arid = 0;
+            assign m_axi_r_araddr = 0;
+            assign m_axi_r_arlen = 0;
+            assign m_axi_r_arsize = 0;
+            assign m_axi_r_arburst = 0;
+            assign m_axi_r_arlock = 0;
+            assign m_axi_r_arcache = 0;
+            assign m_axi_r_arprot = 0;
+            assign m_axi_r_arqos = 0;
+            assign m_axi_r_arvalid = 0;
+            assign m_axi_r_rready = 0;
+            assign m_axi_s_araddr = 0;
+            assign m_axi_s_arlen = 0;
+            assign m_axi_s_arsize = 0;
+            assign m_axi_s_arburst = 0;
+            assign m_axi_s_arcache = 0;
+            assign m_axi_s_arprot = 0;
+            assign m_axi_s_arvalid = 0;
+            assign m_axi_s_rready = 0;
+        end
     end else begin : g_vga
         ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
             .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
@@ -1230,7 +1378,7 @@ module at_machine #(
             .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
             .irq(vga_irq), .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
             .eng_go(1'b0), .eng_row(17'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
-            .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .blank(vid_blank), .rgb(vid_rgb),
+            .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
@@ -1238,6 +1386,49 @@ module at_machine #(
         assign card_rom_hit = 0;
         assign card_done = 0;
         assign card_rdata = 0;
+        assign vd_hit = 0;
+        assign vd_active = 0;
+        assign vd_ce = 0;
+        assign vd_hs = 0;
+        assign vd_vs = 0;
+        assign vd_blank = 0;
+        assign vd_rgb = 0;
+        assign slot2_q = 8'hff;
+        assign vd_dbg = 0;
+        assign m_axi_r_awid = 0;
+        assign m_axi_r_awaddr = 0;
+        assign m_axi_r_awlen = 0;
+        assign m_axi_r_awsize = 0;
+        assign m_axi_r_awburst = 0;
+        assign m_axi_r_awlock = 0;
+        assign m_axi_r_awcache = 0;
+        assign m_axi_r_awprot = 0;
+        assign m_axi_r_awqos = 0;
+        assign m_axi_r_awvalid = 0;
+        assign m_axi_r_wdata = 0;
+        assign m_axi_r_wstrb = 0;
+        assign m_axi_r_wlast = 0;
+        assign m_axi_r_wvalid = 0;
+        assign m_axi_r_bready = 0;
+        assign m_axi_r_arid = 0;
+        assign m_axi_r_araddr = 0;
+        assign m_axi_r_arlen = 0;
+        assign m_axi_r_arsize = 0;
+        assign m_axi_r_arburst = 0;
+        assign m_axi_r_arlock = 0;
+        assign m_axi_r_arcache = 0;
+        assign m_axi_r_arprot = 0;
+        assign m_axi_r_arqos = 0;
+        assign m_axi_r_arvalid = 0;
+        assign m_axi_r_rready = 0;
+        assign m_axi_s_araddr = 0;
+        assign m_axi_s_arlen = 0;
+        assign m_axi_s_arsize = 0;
+        assign m_axi_s_arburst = 0;
+        assign m_axi_s_arcache = 0;
+        assign m_axi_s_arprot = 0;
+        assign m_axi_s_arvalid = 0;
+        assign m_axi_s_rready = 0;
         assign slot_q = 8'hff;
     end
 
@@ -1442,12 +1633,13 @@ module at_machine #(
     logic       pci_sel, pci_reset;
     logic [7:0] pci_q;
     if (PCI) begin : g_pci
-        pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024), .SLOT_ON(S3)) chipset (
+        pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024), .SLOT_ON(S3), .SLOT2_ON(VOODOO)) chipset (
             .clk(clk), .rst(rst),
             .port(port), .dword(is_io && bus_be == 4'hf), .wr(io_wr && !io_wr_d), .wdata(wr_byte),
             .sel(pci_sel), .q(pci_q),
             .pam(pam), .ide_en(ide_en), .elcr(), .a20(a20_pci), .reset_cpu(pci_reset),
-            .slot_wr(slot_wr), .slot_a(slot_a), .slot_wdata(slot_wdata), .slot_q(slot_q)
+            .slot_wr(slot_wr), .slot_a(slot_a), .slot_wdata(slot_wdata), .slot_q(slot_q),
+            .slot2_wr(slot2_wr), .slot2_q(slot2_q)
         );
     end else begin : g_no_pci
         assign pci_sel = 0;

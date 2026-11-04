@@ -182,6 +182,22 @@ if {[info exists ::env(PC_PCI)] && $::env(PC_PCI) == 1} {
 if {[info exists ::env(PC_PCI_ET)] && $::env(PC_PCI_ET) == 1} {
     lappend defines PC_PCI_ET
 }
+# ... with the Voodoo Graphics by the S3 (PC_VOODOO=1 from make
+# MACHINE=pci-voodoo): zSST and z486 XL's memory bridge
+set voodoo [expr {[info exists ::env(PC_VOODOO)] && $::env(PC_VOODOO) == 1}]
+if {$voodoo} {
+    lappend defines PC_VOODOO
+    set zsst $cache/zsst
+    set zb $cache/z486_xl/platform/kv260/rtl/zsst
+    if {![file exists $zsst/sst1_device.sv] || ![file exists $zb/sst1_axi_bridge.sv]} {
+        error "zSST missing: run scripts/fetch.sh zsst z486_xl"
+    }
+    add_files -norecurse [concat \
+        [glob $zsst/*.sv $zsst/generated/*.sv $zsst/frontend/*.sv $zsst/fbi/*.sv \
+              $zsst/tmu/*.sv $zsst/video/*.sv] \
+        [list $zb/sst1_axi_bridge.sv $zb/zsst_mem_request_fifo.sv $zb/zsst_reset_guard.sv \
+              $top/rtl/video/voodoo/voodoo_card.sv]]
+}
 # The EGA in place of the CGA (PC_EGA=1 from make EGA=1, docs/M3.md)
 if {[info exists ::env(PC_EGA)] && $::env(PC_EGA) == 1} {
     lappend defines PC_EGA
@@ -226,6 +242,17 @@ set_property -dict [list \
     CONFIG.PSU__FPGA_PL0_ENABLE 1 \
     CONFIG.PSU__CRL_APB__PL0_REF_CTRL__FREQMHZ 100 \
 ] [get_bd_cells zynq_ps]
+
+# The Voodoo's two more: S_AXI_HP2_FPD (GP4) rendering, S_AXI_HP3_FPD (GP5)
+# its scanout
+if {$voodoo} {
+    set_property -dict [list \
+        CONFIG.PSU__USE__S_AXI_GP4 1 \
+        CONFIG.PSU__SAXIGP4__DATA_WIDTH 128 \
+        CONFIG.PSU__USE__S_AXI_GP5 1 \
+        CONFIG.PSU__SAXIGP5__DATA_WIDTH 128 \
+    ] [get_bd_cells zynq_ps]
+}
 
 # Reset comes from proc_sys_reset's own power-on sequence after
 # configuration, independent of whoever loads the bitstream (JTAG, FSBL or
@@ -303,6 +330,12 @@ set_property range 8K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
 # Guest RAM through S_AXI_HP0_FPD, in the machine's clock
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_mem] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
+# The Voodoo's, in the same clock
+if {$voodoo} {
+    connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
+    connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gr] [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
+    connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gs] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
+}
 # Machine audio to the DP live audio input (paced by its TREADY)
 connect_bd_intf_net [get_bd_intf_pins shell/m_axis_aud] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
 # (the stream clock is also the DP audio clock: 512 x 48 kHz = 24.576 MHz,
@@ -310,6 +343,10 @@ connect_bd_intf_net [get_bd_intf_pins shell/m_axis_aud] [get_bd_intf_pins zynq_p
 connect_bd_net [get_bd_pins mclk/clk_out2] [get_bd_pins zynq_ps/dp_s_axis_audio_clk] [get_bd_pins shell/aud_clk]
 assign_bd_address -target_address_space /shell/m_axi_vid [get_bd_addr_segs zynq_ps/SAXIGP3/*]
 assign_bd_address -target_address_space /shell/m_axi_mem [get_bd_addr_segs zynq_ps/SAXIGP2/*]
+if {$voodoo} {
+    assign_bd_address -target_address_space /shell/m_axi_gr [get_bd_addr_segs zynq_ps/SAXIGP4/*]
+    assign_bd_address -target_address_space /shell/m_axi_gs [get_bd_addr_segs zynq_ps/SAXIGP5/*]
+}
 # Video control/status at 0x8001_0000 (owned by R5 core 1):
 #   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio vpg_ctl

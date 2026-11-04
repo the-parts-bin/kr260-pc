@@ -19,7 +19,8 @@
 //
 // A card's function at device SLOT (with SLOT_ON): its configuration
 // accesses go out (slot_wr a pulse per byte written, slot_a the register),
-// its byte comes back in slot_q.
+// its byte comes back in slot_q. A second card the same at SLOT2 (with
+// SLOT2_ON).
 //
 // I/O as the board's byte sub-cycles: port, the byte written (a pulse per
 // write), the byte read; dword: the CPU's access is a doubleword (its byte
@@ -30,7 +31,9 @@
 module pci_chipset #(
     parameter int MEM_MB = 64,          // the DRB's top of memory
     parameter bit SLOT_ON = 0,
-    parameter logic [4:0] SLOT = 5'd15  // (the card's device number: any)
+    parameter logic [4:0] SLOT = 5'd15, // (the card's device number: any)
+    parameter bit SLOT2_ON = 0,
+    parameter logic [4:0] SLOT2 = 5'd16
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -52,7 +55,9 @@ module pci_chipset #(
     output logic        slot_wr,
     output logic  [7:0] slot_a,
     output logic  [7:0] slot_wdata,
-    input  wire   [7:0] slot_q
+    input  wire   [7:0] slot_q,
+    output logic        slot2_wr,
+    input  wire   [7:0] slot2_q
 );
     localparam logic [7:0] DRB = 8'(MEM_MB / 4);
 
@@ -74,6 +79,7 @@ module pci_chipset #(
     wire       f_isa = cfg_on && cfg_dev == 7 && cfg_fn == 0;
     wire       f_ide = cfg_on && cfg_dev == 7 && cfg_fn == 1;
     wire       f_slot = SLOT_ON && cfg_on && cfg_dev == SLOT && cfg_fn == 0;
+    wire       f_slot2 = SLOT2_ON && cfg_on && cfg_dev == SLOT2 && cfg_fn == 0;
     wire [7:0] reg_a = {cfg_addr[7:2], port[1:0]};
 
     wire p_addr = port[15:2] == 14'h033e && dword;      // CF8-CFB
@@ -124,8 +130,11 @@ module pci_chipset #(
                     header(reg_a, 16'h7010, ide_cmd, 24'h010180, 8'h00, 8'h00, 16'h0280);
         else if (f_slot)
             cfg_q = slot_q;
+        else if (f_slot2)
+            cfg_q = slot2_q;
     end
     assign slot_wr = wr && p_data && f_slot && !rst && !hard;
+    assign slot2_wr = wr && p_data && f_slot2 && !rst && !hard;
     assign slot_a = reg_a;
     assign slot_wdata = wdata;
 

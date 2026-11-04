@@ -11,8 +11,60 @@
 
 module pc_core (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem:m_axi_gr:m_axi_gs" *)
     input  wire         m_clk,
+
+    // The Voodoo's memory (PC_VOODOO: rendering to S_AXI_HP2_FPD, the
+    // scanout to S_AXI_HP3_FPD), in the m_clk domain
+    output wire [3:0]  m_axi_gr_awid,
+    output wire [39:0]  m_axi_gr_awaddr,
+    output wire [7:0]  m_axi_gr_awlen,
+    output wire [2:0]  m_axi_gr_awsize,
+    output wire [1:0]  m_axi_gr_awburst,
+    output wire  m_axi_gr_awlock,
+    output wire [3:0]  m_axi_gr_awcache,
+    output wire [2:0]  m_axi_gr_awprot,
+    output wire [3:0]  m_axi_gr_awqos,
+    output wire  m_axi_gr_awvalid,
+    input  wire  m_axi_gr_awready,
+    output wire [127:0]  m_axi_gr_wdata,
+    output wire [15:0]  m_axi_gr_wstrb,
+    output wire  m_axi_gr_wlast,
+    output wire  m_axi_gr_wvalid,
+    input  wire  m_axi_gr_wready,
+    input  wire [3:0]  m_axi_gr_bid,
+    input  wire [1:0]  m_axi_gr_bresp,
+    input  wire  m_axi_gr_bvalid,
+    output wire  m_axi_gr_bready,
+    output wire [3:0]  m_axi_gr_arid,
+    output wire [39:0]  m_axi_gr_araddr,
+    output wire [7:0]  m_axi_gr_arlen,
+    output wire [2:0]  m_axi_gr_arsize,
+    output wire [1:0]  m_axi_gr_arburst,
+    output wire  m_axi_gr_arlock,
+    output wire [3:0]  m_axi_gr_arcache,
+    output wire [2:0]  m_axi_gr_arprot,
+    output wire [3:0]  m_axi_gr_arqos,
+    output wire  m_axi_gr_arvalid,
+    input  wire  m_axi_gr_arready,
+    input  wire [3:0]  m_axi_gr_rid,
+    input  wire [127:0]  m_axi_gr_rdata,
+    input  wire [1:0]  m_axi_gr_rresp,
+    input  wire  m_axi_gr_rlast,
+    input  wire  m_axi_gr_rvalid,
+    output wire  m_axi_gr_rready,
+    output wire [39:0]  m_axi_gs_araddr,
+    output wire [7:0]  m_axi_gs_arlen,
+    output wire [2:0]  m_axi_gs_arsize,
+    output wire [1:0]  m_axi_gs_arburst,
+    output wire [3:0]  m_axi_gs_arcache,
+    output wire [2:0]  m_axi_gs_arprot,
+    output wire  m_axi_gs_arvalid,
+    input  wire  m_axi_gs_arready,
+    input  wire [127:0]  m_axi_gs_rdata,
+    input  wire  m_axi_gs_rlast,
+    input  wire  m_axi_gs_rvalid,
+    output wire  m_axi_gs_rready,
 
     // Guest RAM in DDR (to S_AXI_HP0_FPD), in the m_clk domain
     output wire  [39:0] m_axi_mem_awaddr,
@@ -165,6 +217,7 @@ module pc_core (
     wire        m_aud_valid;
     wire [15:0] m_aud_l, m_aud_r;
     wire        m_ddr_req, m_ddr_we, m_ddr_done;
+    wire [39:0] m_mem_base;
     wire [15:0] m_peek_addr;
     wire [31:0] m_peek_data;
     wire [25:4] m_ddr_line;
@@ -246,6 +299,7 @@ module pc_core (
         .m_post(m_post),
         .m_ld_we(m_ld_we), .m_ld_font(m_ld_font), .m_ld_addr(m_ld_addr), .m_ld_data(m_ld_data),
         .m_peek_addr(m_peek_addr), .m_peek_data(m_peek_data),
+        .m_mem_base(m_mem_base),
         .m_ddr_req(m_ddr_req), .m_ddr_we(m_ddr_we), .m_ddr_line(m_ddr_line),
         .m_ddr_wbe(m_ddr_wbe), .m_ddr_wdata(m_ddr_wdata), .m_ddr_done(m_ddr_done),
         .m_ddr_rdata(m_ddr_rdata),
@@ -314,6 +368,10 @@ module pc_core (
 `ifdef PC_PCI_ET
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .ET4000(1),
                  .PCI(1)) machine (
+`elsif PC_VOODOO
+    // (PC_VOODOO: the Voodoo Graphics by the S3)
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1),
+                 .PCI(1), .VOODOO(1)) machine (
 `else
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1),
                  .PCI(1)) machine (
@@ -326,6 +384,26 @@ module pc_core (
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .DDR_KB(14208)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
+`ifdef PC_PCI
+        .vd_base(m_mem_base),
+        .m_axi_r_awid(m_axi_gr_awid), .m_axi_r_awaddr(m_axi_gr_awaddr), .m_axi_r_awlen(m_axi_gr_awlen),
+        .m_axi_r_awsize(m_axi_gr_awsize), .m_axi_r_awburst(m_axi_gr_awburst), .m_axi_r_awlock(m_axi_gr_awlock),
+        .m_axi_r_awcache(m_axi_gr_awcache), .m_axi_r_awprot(m_axi_gr_awprot), .m_axi_r_awqos(m_axi_gr_awqos),
+        .m_axi_r_awvalid(m_axi_gr_awvalid), .m_axi_r_awready(m_axi_gr_awready), .m_axi_r_wdata(m_axi_gr_wdata),
+        .m_axi_r_wstrb(m_axi_gr_wstrb), .m_axi_r_wlast(m_axi_gr_wlast), .m_axi_r_wvalid(m_axi_gr_wvalid),
+        .m_axi_r_wready(m_axi_gr_wready), .m_axi_r_bid(m_axi_gr_bid), .m_axi_r_bresp(m_axi_gr_bresp),
+        .m_axi_r_bvalid(m_axi_gr_bvalid), .m_axi_r_bready(m_axi_gr_bready), .m_axi_r_arid(m_axi_gr_arid),
+        .m_axi_r_araddr(m_axi_gr_araddr), .m_axi_r_arlen(m_axi_gr_arlen), .m_axi_r_arsize(m_axi_gr_arsize),
+        .m_axi_r_arburst(m_axi_gr_arburst), .m_axi_r_arlock(m_axi_gr_arlock), .m_axi_r_arcache(m_axi_gr_arcache),
+        .m_axi_r_arprot(m_axi_gr_arprot), .m_axi_r_arqos(m_axi_gr_arqos), .m_axi_r_arvalid(m_axi_gr_arvalid),
+        .m_axi_r_arready(m_axi_gr_arready), .m_axi_r_rid(m_axi_gr_rid), .m_axi_r_rdata(m_axi_gr_rdata),
+        .m_axi_r_rresp(m_axi_gr_rresp), .m_axi_r_rlast(m_axi_gr_rlast), .m_axi_r_rvalid(m_axi_gr_rvalid),
+        .m_axi_r_rready(m_axi_gr_rready),
+        .m_axi_s_araddr(m_axi_gs_araddr), .m_axi_s_arlen(m_axi_gs_arlen), .m_axi_s_arsize(m_axi_gs_arsize),
+        .m_axi_s_arburst(m_axi_gs_arburst), .m_axi_s_arcache(m_axi_gs_arcache), .m_axi_s_arprot(m_axi_gs_arprot),
+        .m_axi_s_arvalid(m_axi_gs_arvalid), .m_axi_s_arready(m_axi_gs_arready), .m_axi_s_rdata(m_axi_gs_rdata),
+        .m_axi_s_rlast(m_axi_gs_rlast), .m_axi_s_rvalid(m_axi_gs_rvalid), .m_axi_s_rready(m_axi_gs_rready),
+`endif
         .ld_we(m_ld_we), .ld_font(m_ld_font), .ld_addr({4'h0, m_ld_addr}), .ld_data(m_ld_data),
         .peek_addr(m_peek_addr), .peek_data(m_peek_data),
         .sw1(m_cfg0[7:0]), .ext_kb(m_cfg0[31:16]),
