@@ -1,0 +1,189 @@
+INTR's latch released at the next instruction, not only when INTR falls: CINTLA
+kept it off until then, but an 8259 (KF8259: a new request wins over the end of
+the acknowledge) keeps INT up through the acknowledge when a request of higher
+priority waits, so INT never fell and no interrupt was taken again: Windows 95
+and its keyboard stopped under a Voodoo demo, an earlier Doom hung with INTR
+high and no INTA. Test: intr_queued, the testbench's INTR held through INTA.
+
+diff --git a/interrupt_controller.sv b/interrupt_controller.sv
+index 76a0bd7..84015bd 100644
+--- a/interrupt_controller.sv
++++ b/interrupt_controller.sv
+@@ -45,8 +45,10 @@ always_ff @(posedge clk) begin
+             nmi_pending <= 1'b1;
+ 
+         // INTR is level-sensitive. CINTLA suppresses re-latching until the
+-        // external request is deasserted.
+-        if (!intr)
++        // external request is deasserted, or the entry's microcode is done:
++        // an 8259 keeps INT up through the acknowledge when a request of
++        // higher priority waits, and INT high then is that new request.
++        if (!intr || i_rni)
+             intr_latch_inhibit <= 1'b0;
+         if (intr && iflag && !intr_latch_inhibit)
+             intr_pending <= 1'b1;
+diff --git a/tests/programs/intr_queued.asm b/tests/programs/intr_queued.asm
+new file mode 100644
+index 0000000..90c8c67
+--- /dev/null
++++ b/tests/programs/intr_queued.asm
+@@ -0,0 +1,97 @@
++; intr_queued.asm - Three requests behind one another, INTR high throughout: an
++; 8259 keeps INT up through the acknowledge with a request of higher priority
++; waiting. All three are taken.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++SIGNAL_PORT equ 0xE8
++SIGNAL_CYCLES_PORT equ 0xEC
++SIGNAL_INSTR_PORT  equ 0xF0
++SIGNAL_VECTOR_PORT equ 0xF4
++
++STATUS_PASS equ 0x01
++STATUS_FAIL equ 0xFF
++
++INTR_VECTOR equ 0x20
++
++start:
++    cli
++    cld
++
++    mov ax, cs
++    mov ds, ax
++
++    ; IVT[0x20] -> ISR.
++    xor ax, ax
++    mov es, ax
++    mov word [es:INTR_VECTOR*4], isr_intr
++    mov word [es:INTR_VECTOR*4+2], 0x1000
++
++    mov word [intr_count], 0
++    mov byte [after_hlt], 0
++
++    ; Configure INTR vector and cycle-based delay.
++    mov dx, SIGNAL_VECTOR_PORT
++    mov al, INTR_VECTOR
++    out dx, al
++
++    mov dx, SIGNAL_INSTR_PORT
++    mov ax, 0               ; disable instruction-delay mode
++    out dx, ax
++
++    mov dx, SIGNAL_CYCLES_PORT
++    mov ax, 40              ; assert while CPU is halted
++    out dx, ax
++
++    sti
++    mov dx, SIGNAL_PORT
++    mov al, 5               ; request INTR, two more behind it
++    out dx, al
++
++    hlt                     ; should wake when INTR is delivered
++
++    mov byte [after_hlt], 1
++    nop
++
++    mov cx, 10000
++.wait_intr:
++    cmp word [intr_count], 3
++    je .intr_ok
++    dec cx
++    jnz .wait_intr
++    mov eax, 0x00000001
++    jmp fail
++
++.intr_ok:
++    cmp byte [after_hlt], 1
++    jne .fail_resume
++
++    mov al, STATUS_PASS
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++    jmp $
++
++.fail_resume:
++    mov eax, 0x00000002     ; did not resume after HLT
++    jmp fail
++
++isr_intr:
++    inc word [cs:intr_count]
++    iret
++
++fail:
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, STATUS_FAIL
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++    jmp $
++
++align 2
++intr_count: dw 0
++after_hlt:  db 0
+diff --git a/tests/programs/intr_queued.json b/tests/programs/intr_queued.json
+new file mode 100644
+index 0000000..359384c
+--- /dev/null
++++ b/tests/programs/intr_queued.json
+@@ -0,0 +1,17 @@
++{
++  "asm": "intr_queued.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "continue_on_hlt": true
++}
+diff --git a/tests/tb_protected_mode.sv b/tests/tb_protected_mode.sv
+index 75272fd..01beda9 100644
+--- a/tests/tb_protected_mode.sv
++++ b/tests/tb_protected_mode.sv
+@@ -621,6 +621,10 @@ module tb_protected_mode #(
+     int unsigned fuzz_irq_period = 0;  // +fuzz_irq_period=N: random INTR
+     initial void'($value$plusargs("fuzz_irq_period=%d", fuzz_irq_period));
+     reg       intr_request = 0;        // Pending INTR request from signal port
++    // Further requests waiting at the interrupt controller: INTR stays high
++    // through the second INTA, as KF8259's does with a request of higher
++    // priority than the one just acknowledged
++    reg [3:0] intr_queued = 0;
+     reg       nmi_request = 0;         // Pending NMI request from signal port
+     int       intr_delay = 0;          // Cycles to delay before asserting intr/nmi
+     int       signal_delay_cycles = 50;// Configurable cycle delay for signal trigger
+@@ -720,7 +724,10 @@ module tb_protected_mode #(
+                 end else begin
+                     inta_first <= 1'b0;
+                     inta_resp_data <= {24'h0, intr_vector};
+-                    intr <= 1'b0;
++                    if (intr_queued != 0)
++                        intr_queued <= intr_queued - 1'b1;
++                    else
++                        intr <= 1'b0;
+                     if ($test$plusargs("trace_io"))
+                         $display("INTA cycle 2: vector=0x%02X", intr_vector);
+                 end
+@@ -844,7 +851,10 @@ module tb_protected_mode #(
+                 // 4 = assert INTR during the next hardwired absolute load,
+                 //     so it becomes pending at the load's retirement boundary
+                 if (port == 16'h00E8) begin
+-                    if (dout[7:0] == 8'h01 || dout[7:0] == 8'h03) begin
++                    // (5: as 1, two more waiting behind it)
++                    if (dout[7:0] == 8'h05)
++                        intr_queued <= 4'd2;
++                    if (dout[7:0] == 8'h01 || dout[7:0] == 8'h03 || dout[7:0] == 8'h05) begin
+                         if (signal_delay_instr > 0) begin
+                             intr_instr_remaining <= signal_delay_instr;
+                             intr_request <= 1'b1;
