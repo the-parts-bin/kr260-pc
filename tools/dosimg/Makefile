@@ -18,7 +18,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk gamesdisk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk win98disk gamesdisk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -262,6 +262,26 @@ $(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
 	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN95\\SMARTDRV.EXE\r\nECHO Windows 95 OSR2: C:\\WIN95\\SETUP (product key: C:\\WIN95\\MSDNREAD.TXT)\r\n' > $(OUT)/win95disk/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --size $(WIN95DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win95disk/boot.bin \
 		$(addprefix $(OUT)/win95disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN95)
+
+# Windows 98 SE to install on MS-DOS 6.22, as win95disk, from the MSDN CD
+# (user-supplied; W98CD is where it is mounted): its setup files in C:\WIN98
+# (SETUP there). Its product key is not on the disk.
+W98CD ?= /run/media/$(USER)/WIN98
+WIN98DISK_MB ?= 500
+
+win98disk: $(OUT)/win98disk.img
+
+$(OUT)/win98disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
+	@test -d $(W98CD)/win98_se/setup/win98 || { echo "mount the Windows 98 CD (W98CD=$(W98CD))"; exit 1; }
+	if [ -d $(OUT)/win98disk ]; then chmod -R u+w $(OUT)/win98disk; fi
+	rm -rf $(OUT)/win98disk && mkdir -p $(OUT)/win98disk
+	cp -r $(OUT)/dos622/. $(OUT)/win98disk/
+	cp -r $(W98CD)/win98_se/setup/win98 $(OUT)/win98disk/WIN98
+	chmod -R u+w $(OUT)/win98disk
+	printf 'DEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/win98disk/CONFIG.SYS
+	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN98\\SMARTDRV.EXE\r\nECHO Windows 98 SE: C:\\WIN98\\SETUP\r\n' > $(OUT)/win98disk/AUTOEXEC.BAT
+	python3 -I mkdosimg.py $@ --size $(WIN98DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win98disk/boot.bin \
+		$(addprefix $(OUT)/win98disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN98)
 
 # The games disk: MS-DOS 6.22 with HIMEM.SYS only (stage-games.sh), the
 # user's installed DOS games (DOSGAMES: a directory of game directories,
