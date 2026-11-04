@@ -1068,6 +1068,7 @@ module at_machine #(
     logic [7:0] rtc_q, rtc_peek;
     // 00-3F the RTC's RAM, 100-1FF the video card's registers (ega's dbg_*)
     logic [7:0] vga_dbg, vd_dbg;
+    logic [31:0] vd_perf;
     // (1000-17FF the NE2000's access log, 40 the keyboard's LEDs, 41-42 and
     // 4000-FFFF the logic analyzer's)
     logic [7:0] ne_dbg;
@@ -1075,6 +1076,7 @@ module at_machine #(
     logic [31:0] la_q;
     assign peek_data = peek_addr[15:6] == 0 ? 32'(rtc_peek) : peek_addr[15:8] == 8'h01 ? 32'(vga_dbg) :
                        peek_addr[15:4] == 12'h020 ? 32'(vd_dbg) :
+                       peek_addr[15:8] == 8'h03 ? vd_perf :
                        peek_addr[15:11] == 5'b00010 ? 32'(ne_dbg) :
                        peek_addr == 16'h0040 ? 32'(kbd_leds) :
                        peek_addr[15:14] != 0 || peek_addr == 16'h0041 || peek_addr == 16'h0042 ?
@@ -1319,7 +1321,7 @@ module at_machine #(
                 .m_axi_s_arprot(m_axi_s_arprot), .m_axi_s_arvalid(m_axi_s_arvalid), .m_axi_s_arready(m_axi_s_arready), 
                 .m_axi_s_rdata(m_axi_s_rdata), .m_axi_s_rlast(m_axi_s_rlast), .m_axi_s_rvalid(m_axi_s_rvalid), 
                 .m_axi_s_rready(m_axi_s_rready),
-                .dbg_a(peek_addr[3:0]), .dbg_q(vd_dbg)
+                .dbg_a(peek_addr[3:0]), .dbg_q(vd_dbg), .perf_a(peek_addr), .perf_q(vd_perf)
             );
         end else begin : g_no_voodoo
             assign vd_hit = 0;
@@ -1333,6 +1335,7 @@ module at_machine #(
             assign vd_rgb = 0;
             assign slot2_q = 8'hff;
             assign vd_dbg = 0;
+            assign vd_perf = 0;
             assign m_axi_r_awid = 0;
             assign m_axi_r_awaddr = 0;
             assign m_axi_r_awlen = 0;
@@ -1395,6 +1398,7 @@ module at_machine #(
         assign vd_rgb = 0;
         assign slot2_q = 8'hff;
         assign vd_dbg = 0;
+        assign vd_perf = 0;
         assign m_axi_r_awid = 0;
         assign m_axi_r_awaddr = 0;
         assign m_axi_r_awlen = 0;

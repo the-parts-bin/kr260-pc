@@ -127,7 +127,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: voodoo-w et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: voodoo-w voodoo-up et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -852,3 +852,9 @@ obj/voodoo-w/Vtb_voodoo_w: voodoo/tb_voodoo_w.sv $(ZSST_PKG) $(ZSST_RTL) | $(VER
 		$(ZSST_PKG) $(ZSST_RTL) voodoo/tb_voodoo_w.sv
 voodoo-w: obj/voodoo-w/Vtb_voodoo_w
 	obj/voodoo-w/Vtb_voodoo_w
+obj/voodoo-up/Vtb_voodoo_up: voodoo/tb_voodoo_up.sv $(ZSST_PKG) $(ZSST_RTL) | $(VERILATOR_NEW)
+	$(VERILATOR_NEW) --binary --timing -Wno-fatal -Wno-lint -Wno-style -Wno-UNOPTFLAT --timescale 1ns/1ps \
+		--top-module tb_voodoo_up --Mdir obj/voodoo-up -o Vtb_voodoo_up \
+		$(ZSST_PKG) $(ZSST_RTL) voodoo/tb_voodoo_up.sv
+voodoo-up: obj/voodoo-up/Vtb_voodoo_up
+	obj/voodoo-up/Vtb_voodoo_up

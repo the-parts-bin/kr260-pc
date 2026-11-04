@@ -1,0 +1,59 @@
+A 1024-entry host FIFO: the real chip's 64 spill into its memory FIFO (up to
+65536 writes), zSST had the 64 alone, so a CPU that got ahead stopped at once:
+3dfx's Demo Room held the CPU on a store about half of the time. Status still
+says at most 63 free.
+
+diff --git a/frontend/sst1_frontend.sv b/frontend/sst1_frontend.sv
+index 4a04798..7af5239 100644
+--- a/frontend/sst1_frontend.sv
++++ b/frontend/sst1_frontend.sv
+@@ -56,6 +56,11 @@ module sst1_frontend (
+     import sst1_pkg::*;
+     import sst1_regs_pkg::*;
+ 
++    // The real chip's 64 entries spill into its memory FIFO (up to 65536);
++    // here a deeper queue of its own. Status still says at most 63 free.
++    localparam int FIFO_DEPTH = 1024;
++    localparam int FIFO_COUNT_BITS = $clog2(FIFO_DEPTH + 1);
++
+     localparam int RENDER_STATE_WIDTH = $bits(sst1_render_state_t);
+     localparam int RENDER_STATE_CHUNK_WIDTH = 256;
+     localparam int RENDER_STATE_CHUNKS =
+@@ -86,7 +91,7 @@ module sst1_frontend (
+     logic fifo_pop_valid;
+     logic fifo_pop_ready;
+     sst1_fifo_entry_t fifo_pop_entry;
+-    logic [6:0] fifo_occupancy;
++    logic [FIFO_COUNT_BITS-1:0] fifo_occupancy;
+     logic fifo_empty;
+ 
+     logic response_slot_available;
+@@ -122,7 +127,7 @@ module sst1_frontend (
+     logic [31:0] read_result;
+     logic [31:0] status_value;
+     logic [31:0] transaction_id;
+-    logic [6:0] raw_fifo_free;
++    logic [FIFO_COUNT_BITS-1:0] raw_fifo_free;
+     logic lfb_read_request;
+     logic lfb_read_pending;
+     logic render_capture;
+@@ -156,7 +161,7 @@ module sst1_frontend (
+         .float_width(decoded_float_width)
+     );
+ 
+-    sst1_pci_fifo fifo (
++    sst1_pci_fifo #(.DEPTH(FIFO_DEPTH)) fifo (
+         .clk,
+         .reset_n,
+         .push_valid(fifo_push_valid),
+@@ -381,8 +386,8 @@ module sst1_frontend (
+     end
+ 
+     always_comb begin
+-        raw_fifo_free = 7'd64 - fifo_occupancy;
+-        fifo_free = raw_fifo_free > 63 ? 7'd63 : raw_fifo_free;
++        raw_fifo_free = FIFO_COUNT_BITS'(FIFO_DEPTH) - fifo_occupancy;
++        fifo_free = raw_fifo_free > 63 ? 7'd63 : 7'(raw_fifo_free);
+         frontend_busy = !fifo_empty || render_cmd_valid || !pipeline_idle;
+         status_value = 32'd0;
+         status_value[5:0] = fifo_free[5:0];

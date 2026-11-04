@@ -1,0 +1,134 @@
+Texture writes gathered by 16 bytes: each 32 bits was a write of memory of its
+own, a slot on the port rendering shares. The row goes out when full, for
+another row, before a sample (none is taken until then), and after 32 clocks
+without one; the texture unit is not idle meanwhile.
+
+diff --git a/tmu/sst1_tmu.sv b/tmu/sst1_tmu.sv
+index 27a10ad..7a3e04e 100644
+--- a/tmu/sst1_tmu.sv
++++ b/tmu/sst1_tmu.sv
+@@ -101,11 +101,19 @@ module sst1_tmu #(
+     sst1_cache_perf_events_t cache_perf_events;
+     sst1_mem_req_t cache_mem_req;
+ 
++    // Texture writes gathered 16 bytes at a time (a write of memory for each
++    // 32 bits was a slot on the shared port each): written out when full,
++    // for another row, before a sample, and after a pause
+     logic upload_pending;
+-    logic [22:0] upload_offset;
+-    logic [31:0] upload_data;
+-    logic [3:0] upload_enable;
++    logic [22:4] upload_row;
++    logic [127:0] upload_data;
++    logic [15:0] upload_enable;
+     logic upload_fire;
++    logic gather_valid;
++    logic [22:4] gather_row;
++    logic [127:0] gather_data;
++    logic [15:0] gather_enable;
++    logic [4:0] gather_idle;
+ 
+     logic command_table_number;
+     logic [3:0] command_table_index;
+@@ -165,7 +173,8 @@ module sst1_tmu #(
+         (command.register_address -
+          (command_table_number ? 12'h354 : 12'h324)) >> 2;
+ 
+-    assign sample_ready = !command_valid && !upload_pending && rob_count < ROB_DEPTH;
++    assign sample_ready = !command_valid && !upload_pending && !gather_valid &&
++                          rob_count < ROB_DEPTH;
+     assign sample_fire = sample_valid && sample_ready;
+     assign front_start = sample_fire;
+ 
+@@ -223,7 +232,7 @@ module sst1_tmu #(
+         .response_id(cache_response_id),
+         .response_error(cache_response_error),
+         .invalidate_valid(upload_fire),
+-        .invalidate_address(upload_offset[21:0]),
++        .invalidate_address({upload_row[21:4], 4'd0}),
+         .mem_req_valid(cache_mem_req_valid),
+         .mem_req_ready(cache_mem_req_ready), .mem_req(cache_mem_req),
+         .mem_rsp_valid, .mem_rsp_ready(cache_mem_rsp_ready), .mem_rsp,
+@@ -311,7 +320,7 @@ module sst1_tmu #(
+     assign command_ready = rob_count == 0 && !front_busy && !address_valid &&
+                            !upload_pending && cache_idle;
+     assign upload_fire = upload_pending && mem_req_valid && mem_req_ready;
+-    assign idle = command_ready;
++    assign idle = command_ready && !gather_valid;
+     always_comb begin
+         perf_events = '0;
+         perf_events.sample_accept = sample_fire;
+@@ -326,9 +335,9 @@ module sst1_tmu #(
+         mem_req.beats = 8'd1;
+         mem_req.order_class = SST1_ORDER_SOURCE;
+         if (upload_pending) begin
+-            mem_req.addr = memory_base + {17'd0, upload_offset[22:4], 4'd0};
+-            mem_req.wdata = 128'(upload_data) << (upload_offset[3:0] * 8);
+-            mem_req.wstrb = 16'(upload_enable) << upload_offset[3:0];
++            mem_req.addr = memory_base + {17'd0, upload_row, 4'd0};
++            mem_req.wdata = upload_data;
++            mem_req.wstrb = upload_enable;
+             mem_req.tag = 8'h80;
+             mem_req.source = SST1_MEM_TEX_UPLOAD;
+             mem_req.write = 1'b1;
+@@ -346,6 +355,9 @@ module sst1_tmu #(
+             rob_count <= '0;
+             active_tmu_state <= '0;
+             upload_pending <= 1'b0;
++            gather_valid <= 1'b0;
++            gather_enable <= '0;
++            gather_idle <= '0;
+             decode0_valid <= 1'b0;
+             decode1_valid <= 1'b0;
+             filter_valid <= 1'b0;
+@@ -475,6 +487,19 @@ module sst1_tmu #(
+             if (upload_fire)
+                 upload_pending <= 1'b0;
+ 
++            // (no command this clock: out when full, for a sample, or idle)
++            if (gather_valid && !upload_pending && !(command_valid && command_ready)) begin
++                gather_idle <= gather_idle + 1'b1;
++                if (&gather_enable || sample_valid || &gather_idle) begin
++                    upload_row <= gather_row;
++                    upload_data <= gather_data;
++                    upload_enable <= gather_enable;
++                    upload_pending <= 1'b1;
++                    gather_valid <= 1'b0;
++                    gather_enable <= '0;
++                end
++            end
++
+             if (command_valid && command_ready) begin
+                 if (command.table_write) begin
+                     if (!command_table_number && command_table_index >= 4 &&
+@@ -489,10 +514,26 @@ module sst1_tmu #(
+                     end
+                 end else if (layout_valid && memory_enable &&
+                              layout_offset + 4 <= memory_size) begin
+-                    upload_offset <= layout_offset;
+-                    upload_data <= layout_data;
+-                    upload_enable <= layout_enable;
+-                    upload_pending <= 1'b1;
++                    // Into the row; another row sends this one on first
++                    logic [127:0] word;
++                    logic [15:0] word_enable;
++                    logic same_row;
++                    word = 128'(layout_data) << (layout_offset[3:0] * 8);
++                    word_enable = 16'(layout_enable) << layout_offset[3:0];
++                    same_row = gather_valid && gather_row == layout_offset[22:4];
++                    if (gather_valid && !same_row) begin
++                        upload_row <= gather_row;
++                        upload_data <= gather_data;
++                        upload_enable <= gather_enable;
++                        upload_pending <= 1'b1;
++                    end
++                    gather_valid <= 1'b1;
++                    gather_row <= layout_offset[22:4];
++                    gather_idle <= '0;
++                    gather_enable <= (same_row ? gather_enable : 16'd0) | word_enable;
++                    for (int b = 0; b < 16; b++)
++                        if (word_enable[b])
++                            gather_data[8 * b +: 8] <= word[8 * b +: 8];
+                 end
+             end
+         end

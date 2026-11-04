@@ -105,7 +105,13 @@ module voodoo_card (
     // Debug: by index (the machine's peek): 0-3 the status bits, the
     // accepted writes and reads, the frames
     input  wire   [3:0] dbg_a,
-    output logic  [7:0] dbg_q
+    output logic  [7:0] dbg_q,
+
+    // The counters (the machine's peek address): 300h-34Fh zSST's, as of the
+    // last snapshot, a read of 380h taking one and of 381h clearing them;
+    // 37Eh the clocks the bus has waited for the card, 37Fh all clocks
+    input  wire  [15:0] perf_a,
+    output logic [31:0] perf_q
 );
     import sst1_pkg::*;
 
@@ -197,6 +203,24 @@ module voodoo_card (
     assign host_req.write = we;
 
     logic [15:0] n_wr, n_rd;
+    logic [31:0] n_wait, n_clk;
+    logic [63:0] perf_data;
+    logic        perf_a_snap, perf_a_clear;
+    wire         perf_snap = perf_a == 16'h0380 && !perf_a_snap;
+    wire         perf_clear = perf_a == 16'h0381 && !perf_a_clear;
+    assign perf_q = perf_a[6:0] == 7'h7e ? n_wait : perf_a[6:0] == 7'h7f ? n_clk : perf_data[31:0];
+    always_ff @(posedge clk) begin
+        perf_a_snap <= perf_a == 16'h0380;
+        perf_a_clear <= perf_a == 16'h0381;
+        if (rst || perf_clear) begin
+            n_wait <= 0;
+            n_clk <= 0;
+        end else begin
+            n_clk <= n_clk + 1'b1;
+            if (hst != H_IDLE)
+                n_wait <= n_wait + 1'b1;
+        end
+    end
     always_ff @(posedge clk) begin
         done <= 0;
         if (rst) begin
@@ -277,8 +301,8 @@ module voodoo_card (
         .debug_host_event_valid(), .debug_host_event(), .fifo_free(), .busy(busy),
         .pixels_in(), .chroma_fail(), .zfunc_fail(), .afunc_fail(), .pixels_out(),
         .last_alpha(), .last_w(),
-        .perf_snapshot(1'b0), .perf_clear(1'b0), .perf_read_index(7'd0), .perf_read_data(),
-        .perf_pending()
+        .perf_snapshot(perf_snap), .perf_clear(perf_clear), .perf_read_index(perf_a[6:0]),
+        .perf_read_data(perf_data), .perf_pending()
     );
 
     zsst_mem_request_fifo #(.DEPTH(4)) request_fifo (
