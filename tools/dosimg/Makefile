@@ -263,25 +263,34 @@ $(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
 	python3 -I mkdosimg.py $@ --size $(WIN95DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win95disk/boot.bin \
 		$(addprefix $(OUT)/win95disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN95)
 
-# Windows 98 SE to install on MS-DOS 6.22, as win95disk, from the MSDN CD
-# (user-supplied; W98CD is where it is mounted): its setup files in C:\WIN98
-# (SETUP there). Its product key is not on the disk.
+# Windows 98 SE to install, from the MSDN CD (user-supplied; W98CD is where it
+# is mounted): FAT32, so its own DOS and boot sectors rather than MS-DOS 6.22's
+# (mkfat32.py; all from the CD, not committed): SETUP in C:\WIN98. Its product
+# key is not on the disk. 128 heads as SeaBIOS translates 2 GB (patch 0005).
 W98CD ?= /run/media/$(USER)/WIN98
-WIN98DISK_MB ?= 500
+WIN98DISK_MB ?= 2048
+WIN98DISK_HEADS ?= 128
 
 win98disk: $(OUT)/win98disk.img
 
-$(OUT)/win98disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
+$(OUT)/win98disk.img: mkfat32.py mkdosimg.py $(OUT)/mbr.bin
 	@test -d $(W98CD)/win98_se/setup/win98 || { echo "mount the Windows 98 CD (W98CD=$(W98CD))"; exit 1; }
 	if [ -d $(OUT)/win98disk ]; then chmod -R u+w $(OUT)/win98disk; fi
-	rm -rf $(OUT)/win98disk && mkdir -p $(OUT)/win98disk
-	cp -r $(OUT)/dos622/. $(OUT)/win98disk/
+	rm -rf $(OUT)/win98disk && mkdir -p $(OUT)/win98disk/DOS
 	cp -r $(W98CD)/win98_se/setup/win98 $(OUT)/win98disk/WIN98
 	chmod -R u+w $(OUT)/win98disk
-	printf 'DEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/win98disk/CONFIG.SYS
+	cabextract -q -d $(OUT)/win98disk/DOS -F winboot.sys -F command.com -F sys.com -F format.com \
+		-F fdisk.exe -F himem.sys -F ifshlp.sys $(W98CD)/win98_se/setup/win98/base4.cab
+	mv $(OUT)/win98disk/DOS/winboot.sys $(OUT)/win98disk/IO.SYS
+	cp $(OUT)/win98disk/DOS/command.com $(OUT)/win98disk/COMMAND.COM
+	mv $(OUT)/win98disk/DOS/ifshlp.sys $(OUT)/win98disk/IFSHLP.SYS
+	(printf '[Paths]\r\nWinDir=C:\\DOS\r\nWinBootDir=C:\\\r\nHostWinBootDrv=C\r\n[Options]\r\nBootGUI=0\r\nLogo=0\r\nNetwork=0\r\n'; \
+	 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do printf ';xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n'; done) > $(OUT)/win98disk/MSDOS.SYS
+	printf 'SHELL=C:\\COMMAND.COM C:\\ /P\r\nDEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/win98disk/CONFIG.SYS
 	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN98\\SMARTDRV.EXE\r\nECHO Windows 98 SE: C:\\WIN98\\SETUP\r\n' > $(OUT)/win98disk/AUTOEXEC.BAT
-	python3 -I mkdosimg.py $@ --size $(WIN98DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win98disk/boot.bin \
-		$(addprefix $(OUT)/win98disk/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT DOS WIN98)
+	python3 mkfat32.py $@ --size $(WIN98DISK_MB) --heads $(WIN98DISK_HEADS) --mbr $(OUT)/mbr.bin \
+		--format $(OUT)/win98disk/DOS/format.com \
+		$(addprefix $(OUT)/win98disk/,IO.SYS MSDOS.SYS COMMAND.COM IFSHLP.SYS CONFIG.SYS AUTOEXEC.BAT DOS WIN98)
 
 # The games disk: MS-DOS 6.22 with HIMEM.SYS only (stage-games.sh), the
 # user's installed DOS games (DOSGAMES: a directory of game directories,

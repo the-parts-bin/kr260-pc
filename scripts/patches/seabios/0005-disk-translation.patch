@@ -1,0 +1,25 @@
+Disk translation by SeaBIOS's heuristic, not by a CMOS byte: CONFIG_QEMU takes
+it from CMOS 39h, as QEMU fills it in, and pc-run does not, so every disk went
+untranslated and MS-DOS reached 504 MB (the BIOS's 1024 cylinders of 16 heads).
+Disks up to there keep their geometry; a 2 GB one has 128 heads.
+
+diff --git a/src/block.c b/src/block.c
+index 1f600b8..be8e14f 100644
+--- a/src/block.c
++++ b/src/block.c
+@@ -81,15 +81,6 @@ get_translation(struct drive_s *drive)
+ {
+     if (host_lchs_supplied(drive))
+         return TRANSLATION_HOST;
+-    u8 type = drive->type;
+-    if (CONFIG_QEMU && type == DTYPE_ATA) {
+-        // Emulators pass in the translation info via nvram.
+-        u8 translation = rtc_read(CMOS_BIOS_DISKTRANSFLAG + drive->cntl_id/4);
+-        translation >>= 2 * (drive->cntl_id % 4);
+-        translation &= 0x03;
+-        return translation;
+-    }
+-
+     // Otherwise use a heuristic to determine translation type.
+     u16 heads = drive->pchs.head;
+     u16 cylinders = drive->pchs.cylinder;

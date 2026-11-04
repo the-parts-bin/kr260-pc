@@ -3,10 +3,11 @@
 copied into the root directory and a boot sector installed (its BPB is the
 one computed here).
 
-    mkdosimg.py OUT --size MB --mbr MBR.BIN --boot BOOT.BIN FILE[=NAME] ...
+    mkdosimg.py OUT --size MB [--heads N] --mbr MBR.BIN --boot BOOT.BIN FILE[=NAME] ...
         hard disk: an MBR with one active FAT16 partition; geometry 16 heads,
         63 sectors per track (as rtl/storage/ata_disk.sv reports), the
-        partition starting at sector 63
+        partition starting at sector 63. --heads: the BIOS's translated
+        geometry for a disk past 504 MB (SeaBIOS: 32, 64, 128 by the size)
     mkdosimg.py OUT --floppy KB --boot BOOT.BIN FILE[=NAME] ...
         floppy (FAT12, no partition table): KB = 360, 720, 1200 or 1440
 
@@ -233,14 +234,17 @@ def build_floppy(out, kb, boot, files):
 
 
 def main(argv):
+    global HEADS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("out")
     ap.add_argument("--size", type=int, default=32, help="hard disk size in MiB")
+    ap.add_argument("--heads", type=int, default=HEADS, help="hard disk heads")
     ap.add_argument("--floppy", type=int, choices=sorted(FLOPPIES), help="floppy size in KB")
     ap.add_argument("--mbr", help="master boot record (hard disk)")
     ap.add_argument("--boot", required=True)
     ap.add_argument("files", nargs="*")
     a = ap.parse_args(argv)
+    HEADS = a.heads
     files = [node(spec) for spec in a.files]
     boot = open(a.boot, "rb").read()
     if a.floppy:
