@@ -159,7 +159,8 @@ module at_machine #(
     output logic        e9_valid,
     output logic  [7:0] e9_data,
 
-    // The Voodoo's memory
+    // The Voodoo's clock (100 MHz) and memory
+    input  wire         vd_clk,
     input  wire  [39:0] vd_base,
     output logic [3:0]  m_axi_r_awid,
     output logic [39:0]  m_axi_r_awaddr,
@@ -1297,7 +1298,7 @@ module at_machine #(
         assign card_rdata = vd_hit ? vd_rdata : s3_rdata;
         if (VOODOO) begin : g_voodoo
             voodoo_card voodoo (
-                .clk(clk), .rst(rst),
+                .clk(clk), .rst(rst), .gclk(vd_clk),
                 .cfg_wr(slot2_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot2_q),
                 .mem_addr(maddr), .is_mem(is_mem), .mem_hit(vd_hit),
                 .req(card_req && vd_hit), .we(bus_write), .be(c_be),

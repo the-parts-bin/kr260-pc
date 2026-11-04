@@ -11,11 +11,11 @@
 
 module pc_core (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem:m_axi_gr:m_axi_gs" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem" *)
     input  wire         m_clk,
 
     // The Voodoo's memory (PC_VOODOO: rendering to S_AXI_HP2_FPD, the
-    // scanout to S_AXI_HP3_FPD), in the m_clk domain
+    // scanout to S_AXI_HP3_FPD), in the clk domain
     output wire [3:0]  m_axi_gr_awid,
     output wire [39:0]  m_axi_gr_awaddr,
     output wire [7:0]  m_axi_gr_awlen,
@@ -97,7 +97,7 @@ module pc_core (
     input  wire         m_axi_mem_rvalid,
     output wire         m_axi_mem_rready,
 
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_vid, ASSOCIATED_RESET resetn" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi_vid:m_axi_gr:m_axi_gs, ASSOCIATED_RESET resetn" *)
     input  wire         clk,
     input  wire         resetn,
 
@@ -385,7 +385,7 @@ module pc_core (
 `endif
         .clk(m_clk), .rst(m_rst),
 `ifdef PC_PCI
-        .vd_base(m_mem_base),
+        .vd_clk(clk), .vd_base(m_mem_base),
         .m_axi_r_awid(m_axi_gr_awid), .m_axi_r_awaddr(m_axi_gr_awaddr), .m_axi_r_awlen(m_axi_gr_awlen),
         .m_axi_r_awsize(m_axi_gr_awsize), .m_axi_r_awburst(m_axi_gr_awburst), .m_axi_r_awlock(m_axi_gr_awlock),
         .m_axi_r_awcache(m_axi_gr_awcache), .m_axi_r_awprot(m_axi_gr_awprot), .m_axi_r_awqos(m_axi_gr_awqos),

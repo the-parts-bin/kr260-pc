@@ -15,12 +15,18 @@
 // wide and high with fixed blanking (the capture is a multisync monitor; the
 // registers' sync widths and the DAC's PLL are not looked at), lines read
 // from the front buffer one ahead into two line buffers, through zSST's gamma
-// CLUT. 640 x 480 runs at 85 Hz at 71.6 MHz.
+// CLUT. 640 x 480 runs at 119 Hz.
+//
+// Clocks: the bus and configuration space on the machine's clk, all else on
+// gclk (100 MHz, the real chip's was 50): the CPU's cycles cross in an
+// asynchronous FIFO, a write done once it is in there, a read when answered;
+// the raster crosses back in another.
 `default_nettype none
 
 module voodoo_card (
     input  wire         clk,
     input  wire         rst,
+    input  wire         gclk,
 
     // Configuration (the chipset's slot)
     input  wire         cfg_wr,
@@ -175,87 +181,132 @@ module voodoo_card (
 
     logic [3:0] por = 0;
     wire        aresetn = &por;
-    always_ff @(posedge clk)
+    always_ff @(posedge gclk)
         if (!aresetn)
             por <= por + 1'b1;
+    logic [3:0] por_m = 0;
+    wire        m_ready = &por_m;
+    always_ff @(posedge clk)
+        if (!m_ready)
+            por_m <= por_m + 1'b1;
+
+    // The machine's to the card's clock (each set long before it matters)
+    logic        g_rst, g_mem_on;
+    logic [31:0] g_init;
+    logic [39:0] g_base;
+    logic [15:0] g_perf_a;
+    cdc_sync #(.W(1), .INIT(1'b1)) rst_sync (.clk(gclk), .d(rst), .q(g_rst));
+    cdc_sync #(.W(1)) mem_sync (.clk(gclk), .d(cmd[1]), .q(g_mem_on));
+    cdc_sync #(.W(32)) init_sync (.clk(gclk), .d(init_enable), .q(g_init));
+    cdc_sync #(.W(40)) base_sync (.clk(gclk), .d(mem_base), .q(g_base));
+    cdc_sync #(.W(16)) perf_sync (.clk(gclk), .d(perf_a), .q(g_perf_a));
 
     logic device_reset_n, reset_busy;
     logic bridge_idle, bridge_writes_idle, request_fifo_empty;
     zsst_reset_guard reset_guard (
-        .clk(clk), .reset_n(aresetn), .soft_reset(rst),
+        .clk(gclk), .reset_n(aresetn), .soft_reset(g_rst),
         .bus_idle(bridge_idle), .client_reset_n(device_reset_n), .reset_busy(reset_busy)
     );
 
     // ---------------------------------------------------------------------
-    // The bus to the device: a write done once accepted (its FIFO's), a read
-    // when answered
+    // The bus to the device, through the FIFOs: a write is done once in the
+    // first, a read when its answer comes back in the second. A machine reset
+    // leaves them: what is in there goes, and its answer is dropped.
 
-    typedef enum logic [1:0] { H_IDLE, H_REQ, H_RSP } hstate_t;
-    hstate_t hst;
+    typedef enum logic { M_IDLE, M_READ } mstate_t;
+    mstate_t mst;
+    logic [60:0] h_q;
+    logic        h_full, h_empty, h_pop;
+    logic [31:0] a_q;
+    logic        a_empty, a_push;
+    logic [31:0] a_d;
+    wire         m_take = mst == M_IDLE && req && !done && be != 0 && !h_full;
 
-    sst1_host_req_t host_req;
-    sst1_host_rsp_t host_rsp;
-    logic host_req_valid, host_req_ready, host_rsp_valid;
-    assign host_req_valid = hst == H_REQ;
-    assign host_req.addr = 24'({mem_addr[23:2], 2'b00});
-    assign host_req.wdata = wdata;
-    assign host_req.be = be;
-    assign host_req.write = we;
+    async_fifo #(.W(61), .DEPTH_LOG2(4)) host_fifo (
+        .wr_clk(clk), .wr_rst(!m_ready), .wr_en(m_take),
+        .wr_data({mem_addr[23:2], 2'b00, wdata, be, we}),
+        .wr_full(h_full), .wr_count(),
+        .rd_clk(gclk), .rd_rst(!aresetn), .rd_en(h_pop), .rd_data(h_q), .rd_empty(h_empty)
+    );
+    async_fifo #(.W(32), .DEPTH_LOG2(2)) answer_fifo (
+        .wr_clk(gclk), .wr_rst(!aresetn), .wr_en(a_push), .wr_data(a_d), .wr_full(), .wr_count(),
+        .rd_clk(clk), .rd_rst(!m_ready), .rd_en(!a_empty), .rd_data(a_q), .rd_empty(a_empty)
+    );
 
-    logic [15:0] n_wr, n_rd;
     logic [31:0] n_wait, n_clk;
-    logic [63:0] perf_data;
-    logic        perf_a_snap, perf_a_clear;
-    wire         perf_snap = perf_a == 16'h0380 && !perf_a_snap;
-    wire         perf_clear = perf_a == 16'h0381 && !perf_a_clear;
-    assign perf_q = perf_a[6:0] == 7'h7e ? n_wait : perf_a[6:0] == 7'h7f ? n_clk : perf_data[31:0];
     always_ff @(posedge clk) begin
-        perf_a_snap <= perf_a == 16'h0380;
-        perf_a_clear <= perf_a == 16'h0381;
-        if (rst || perf_clear) begin
+        done <= 0;
+        if (rst)
+            mst <= M_IDLE;
+        else if (mst == M_IDLE) begin
+            if (req && !done && be == 0) begin
+                rdata <= 32'hffffffff;
+                done <= 1;
+            end else if (m_take) begin
+                if (we)
+                    done <= 1;
+                else
+                    mst <= M_READ;
+            end
+        end else if (!a_empty) begin
+            rdata <= a_q;
+            done <= 1;
+            mst <= M_IDLE;
+        end
+        // (an answer not waited for is taken and dropped)
+        if (rst) begin
             n_wait <= 0;
             n_clk <= 0;
         end else begin
             n_clk <= n_clk + 1'b1;
-            if (hst != H_IDLE)
+            if (req && !done)
                 n_wait <= n_wait + 1'b1;
         end
     end
-    always_ff @(posedge clk) begin
-        done <= 0;
-        if (rst) begin
-            hst <= H_IDLE;
+
+    wire [23:0] h_addr = h_q[60:37];
+    wire [31:0] h_data = h_q[36:5];
+    wire  [3:0] h_be = h_q[4:1];
+    wire        h_we = h_q[0];
+
+    logic g_wait;                       // a read's answer
+    sst1_host_req_t host_req;
+    sst1_host_rsp_t host_rsp;
+    logic host_req_valid, host_req_ready, host_rsp_valid;
+    assign host_req_valid = !h_empty && !g_wait && device_reset_n;
+    assign host_req.addr = h_addr;
+    assign host_req.wdata = h_data;
+    assign host_req.be = h_be;
+    assign host_req.write = h_we;
+    // (held in reset: nothing there, and reads answered at once)
+    assign h_pop = !h_empty && !g_wait && (!device_reset_n || host_req_ready);
+    assign a_push = g_wait && host_rsp_valid || !h_empty && !g_wait && !device_reset_n && !h_we;
+    assign a_d = g_wait ? host_rsp.rdata : 32'hffffffff;
+
+    logic [15:0] n_wr, n_rd;
+    logic [63:0] perf_data;
+    logic        perf_a_snap, perf_a_clear;
+    wire         perf_snap = g_perf_a == 16'h0380 && !perf_a_snap;
+    wire         perf_clear = g_perf_a == 16'h0381 && !perf_a_clear;
+    always_ff @(posedge gclk) begin
+        perf_a_snap <= g_perf_a == 16'h0380;
+        perf_a_clear <= g_perf_a == 16'h0381;
+        if (!aresetn || g_rst) begin
+            g_wait <= 0;
             n_wr <= 0;
             n_rd <= 0;
-        end else
-            case (hst)
-            H_IDLE:
-                if (req && !done) begin
-                    if (be == 0 || !device_reset_n) begin
-                        // (nothing to do; held in reset: nothing there)
-                        rdata <= 32'hffffffff;
-                        done <= 1;
-                    end else
-                        hst <= H_REQ;
+        end else begin
+            if (host_req_valid && host_req_ready) begin
+                if (h_we)
+                    n_wr <= n_wr + 1'b1;
+                else begin
+                    n_rd <= n_rd + 1'b1;
+                    g_wait <= 1;
                 end
-            H_REQ:
-                if (host_req_ready) begin
-                    if (we) begin
-                        n_wr <= n_wr + 1'b1;
-                        done <= 1;
-                        hst <= H_IDLE;
-                    end else begin
-                        n_rd <= n_rd + 1'b1;
-                        hst <= H_RSP;
-                    end
-                end
-            default:
-                if (host_rsp_valid) begin
-                    rdata <= host_rsp.rdata;
-                    done <= 1;
-                    hst <= H_IDLE;
-                end
-            endcase
+            end
+            if (g_wait && host_rsp_valid)
+                g_wait <= 0;
+        end
     end
 
     // ---------------------------------------------------------------------
@@ -269,8 +320,8 @@ module voodoo_card (
     wire  memory_writes_idle = request_fifo_empty && bridge_writes_idle;
     logic memory_error, busy;
 
-    wire [39:0] fbi_base = mem_base + FBI_OFFSET;
-    wire [39:0] tmu_base = mem_base + TMU_OFFSET;
+    wire [39:0] fbi_base = g_base + FBI_OFFSET;
+    wire [39:0] tmu_base = g_base + TMU_OFFSET;
 
     logic        v_retrace;
     logic [11:0] v_count;
@@ -281,9 +332,9 @@ module voodoo_card (
     logic [31:0] frame_count;
 
     sst1_device #(.PERF_COUNTER_BITS(32), .PERF_SNAPSHOT_WHILE_BUSY(1)) device (
-        .clk(clk), .reset_n(device_reset_n),
-        .init_write_enable(init_enable[0]), .init_remap_enable(init_enable[2]),
-        .memory_enable(cmd[1]), .memory_writes_idle(memory_writes_idle),
+        .clk(gclk), .reset_n(device_reset_n),
+        .init_write_enable(g_init[0]), .init_remap_enable(g_init[2]),
+        .memory_enable(g_mem_on), .memory_writes_idle(memory_writes_idle),
         .fbi_memory_base(fbi_base), .fbi_memory_size(FBI_SIZE),
         .texture_memory_base(tmu_base), .texture_memory_size(TMU_SIZE),
         .v_retrace(v_retrace), .v_retrace_count(v_count),
@@ -291,7 +342,7 @@ module voodoo_card (
         .displayed_buffer(displayed_buffer), .swaps_pending(), .swap_event(),
         .video_frame_count(frame_count), .video_hsync_register(), .video_vsync_register(),
         .video_backporch_register(), .video_dimensions_register(dimensions),
-        .video_active(video_active), .perf_fbi_active(),
+        .video_active(g_active), .perf_fbi_active(),
         .host_req_valid(host_req_valid), .host_req_ready(host_req_ready), .host_req(host_req),
         .host_rsp_valid(host_rsp_valid), .host_rsp_ready(1'b1), .host_rsp(host_rsp),
         .mem_req_valid(device_mem_req_valid), .mem_req_ready(device_mem_req_ready),
@@ -301,12 +352,12 @@ module voodoo_card (
         .debug_host_event_valid(), .debug_host_event(), .fifo_free(), .busy(busy),
         .pixels_in(), .chroma_fail(), .zfunc_fail(), .afunc_fail(), .pixels_out(),
         .last_alpha(), .last_w(),
-        .perf_snapshot(perf_snap), .perf_clear(perf_clear), .perf_read_index(perf_a[6:0]),
+        .perf_snapshot(perf_snap), .perf_clear(perf_clear), .perf_read_index(g_perf_a[6:0]),
         .perf_read_data(perf_data), .perf_pending()
     );
 
     zsst_mem_request_fifo #(.DEPTH(4)) request_fifo (
-        .clk(clk), .reset_n(device_reset_n),
+        .clk(gclk), .reset_n(device_reset_n),
         .in_valid(device_mem_req_valid), .in_ready(device_mem_req_ready),
         .in_req(device_mem_req), .empty(request_fifo_empty),
         .out_valid(queued_mem_req_valid), .out_ready(queued_mem_req_ready),
@@ -314,7 +365,7 @@ module voodoo_card (
     );
 
     sst1_axi_bridge memory_bridge (
-        .aclk(clk), .aresetn(aresetn), .req_valid(queued_mem_req_valid && device_reset_n),
+        .aclk(gclk), .aresetn(aresetn), .req_valid(queued_mem_req_valid && device_reset_n),
         .req_ready(queued_mem_req_ready), .req(queued_mem_req),
         .rsp_valid(bridge_rsp_valid), .rsp_ready(device_reset_n ? device_mem_rsp_ready : 1'b1),
         .rsp(device_mem_rsp), .read_requests(), .read_beats(), .write_requests(),
@@ -344,14 +395,14 @@ module voodoo_card (
 
     logic [15:0] stride;
     logic [23:0] buffer_size;
-    always_ff @(posedge clk)
+    always_ff @(posedge gclk)
         if (!device_reset_n) begin
             stride <= 16'd1280;
             buffer_size <= 24'h10_0000;
-        end else if (host_req_valid && host_req_ready && we && init_enable[0])
+        end else if (host_req_valid && host_req_ready && h_we && g_init[0])
             case (host_req.addr)
-            24'h000214: stride <= {5'd0, wdata[7:4], 7'd0};
-            24'h000218: buffer_size <= {15'd0, wdata[19:11]} << 12;
+            24'h000214: stride <= {5'd0, h_data[7:4], 7'd0};
+            24'h000218: buffer_size <= {15'd0, h_data[19:11]} << 12;
             default: ;
             endcase
 
@@ -380,28 +431,46 @@ module voodoo_card (
     assign v_count = 12'(vc);
     assign scan_rgb565 = rd_q[16 * rd_dot +: 16];
 
-    always_ff @(posedge clk) begin
+    logic        r_ce, r_hs, r_vs, r_blank;
+    logic [23:0] r_rgb;
+    always_ff @(posedge gclk) begin
         rd_q <= line_buf[rd_a];
         ph <= !ph;
-        ce <= 0;
-        if (rst) begin
+        r_ce <= 0;
+        if (g_rst) begin
             ph <= 0;
             hc <= 0;
             vc <= 0;
         end else if (!ph) begin
             // A dot: this one out (its line buffer's word read since the
             // last dot), on to the next
-            ce <= 1;
-            blank <= hc >= width || vc >= height;
-            hs <= hc >= width + 11'd16 && hc < width + 11'd80;
-            vs <= vc >= height + 11'd10 && vc < height + 11'd12;
-            rgb <= scan_rgb888;
+            r_ce <= 1;
+            r_blank <= hc >= width || vc >= height;
+            r_hs <= hc >= width + 11'd16 && hc < width + 11'd80;
+            r_vs <= vc >= height + 11'd10 && vc < height + 11'd12;
+            r_rgb <= scan_rgb888;
             hc <= next_h;
             vc <= next_v;
             rd_a <= {next_v[0], next_h[9:3]};
             rd_dot <= next_h[2:0];
         end
     end
+
+    // To the machine's clock, for the capture: a dot a clock while there are
+    // any (50 MHz of them: the machine's clock must be faster)
+    logic        v_empty;
+    logic [26:0] v_q;
+    async_fifo #(.W(27), .DEPTH_LOG2(4)) raster_fifo (
+        .wr_clk(gclk), .wr_rst(!aresetn), .wr_en(r_ce),
+        .wr_data({r_hs, r_vs, r_blank, r_rgb}), .wr_full(), .wr_count(),
+        .rd_clk(clk), .rd_rst(!m_ready), .rd_en(!v_empty), .rd_data(v_q), .rd_empty(v_empty)
+    );
+    always_ff @(posedge clk) begin
+        ce <= !v_empty;
+        {hs, vs, blank, rgb} <= v_q;
+    end
+    logic g_active;
+    cdc_sync #(.W(1)) active_sync (.clk(clk), .d(g_active), .q(video_active));
 
     // ---------------------------------------------------------------------
     // The line after this one into the other line buffer, at the start of
@@ -431,7 +500,7 @@ module voodoo_card (
     // (only ever on the first dot's clock of a line: once a line)
     wire line_start = !ph && hc == 0;
 
-    always_ff @(posedge clk) begin
+    always_ff @(posedge gclk) begin
         if (m_axi_s_rvalid) begin
             line_buf[{f_buf, f_word}] <= m_axi_s_rdata;
             f_word <= f_word + 1'b1;
@@ -439,7 +508,7 @@ module voodoo_card (
         // The front buffer, a frame at a time (swaps come at the retrace)
         if (vc == height + 11'd20)
             front <= fbi_base + (displayed_buffer[0] ? 40'(buffer_size) : 40'd0);
-        if (rst)
+        if (g_rst)
             fst <= F_IDLE;
         else
             case (fst)
@@ -470,23 +539,32 @@ module voodoo_card (
     // ---------------------------------------------------------------------
     // Debug
 
+    logic  [7:0] g_dbg;
+    wire   [3:0] dbg_a_g = g_perf_a[3:0];
+    logic [31:0] g_perf;
     always_comb
-        case (dbg_a)
-        4'd0: dbg_q = {memory_error, busy, reset_busy, device_reset_n, video_active, hst == H_IDLE,
+        case (dbg_a_g)
+        4'd0: g_dbg = {memory_error, busy, reset_busy, device_reset_n, g_active, !g_wait && h_empty,
                        displayed_buffer};
-        4'd1: dbg_q = n_wr[7:0];
-        4'd2: dbg_q = n_wr[15:8];
-        4'd3: dbg_q = n_rd[7:0];
-        4'd4: dbg_q = n_rd[15:8];
-        4'd5: dbg_q = frame_count[7:0];
-        4'd6: dbg_q = dimensions[7:0];
-        4'd7: dbg_q = {6'd0, dimensions[9:8]};
-        4'd8: dbg_q = dimensions[23:16];
-        4'd9: dbg_q = stride[7:0];
-        4'd10: dbg_q = stride[15:8];
-        4'd11: dbg_q = buffer_size[19:12];
-        default: dbg_q = 8'h00;
+        4'd1: g_dbg = n_wr[7:0];
+        4'd2: g_dbg = n_wr[15:8];
+        4'd3: g_dbg = n_rd[7:0];
+        4'd4: g_dbg = n_rd[15:8];
+        4'd5: g_dbg = frame_count[7:0];
+        4'd6: g_dbg = dimensions[7:0];
+        4'd7: g_dbg = {6'd0, dimensions[9:8]};
+        4'd8: g_dbg = dimensions[23:16];
+        4'd9: g_dbg = stride[7:0];
+        4'd10: g_dbg = stride[15:8];
+        4'd11: g_dbg = buffer_size[19:12];
+        default: g_dbg = 8'h00;
         endcase
+    assign g_perf = perf_data[31:0];
+    // (a counter that moves can read torn: they are read from a snapshot)
+    logic [31:0] m_perf;
+    cdc_sync #(.W(8)) dbg_sync (.clk(clk), .d(g_dbg), .q(dbg_q));
+    cdc_sync #(.W(32)) perf_q_sync (.clk(clk), .d(g_perf), .q(m_perf));
+    assign perf_q = perf_a[6:0] == 7'h7e ? n_wait : perf_a[6:0] == 7'h7f ? n_clk : m_perf;
 endmodule
 
 `default_nettype wire

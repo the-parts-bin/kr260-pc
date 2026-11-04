@@ -330,9 +330,9 @@ set_property range 8K [get_bd_addr_segs zynq_ps/Data/SEG_shell_reg0]
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vid] [get_bd_intf_pins zynq_ps/S_AXI_HP1_FPD]
 # Guest RAM through S_AXI_HP0_FPD, in the machine's clock
 connect_bd_intf_net [get_bd_intf_pins shell/m_axi_mem] [get_bd_intf_pins zynq_ps/S_AXI_HP0_FPD]
-# The Voodoo's, in the same clock
+# The Voodoo's, in the shell's clock (100 MHz), which the card runs on
 if {$voodoo} {
-    connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
+    connect_bd_net [get_bd_pins zynq_ps/pl_clk0] [get_bd_pins zynq_ps/saxihp2_fpd_aclk] [get_bd_pins zynq_ps/saxihp3_fpd_aclk]
     connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gr] [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
     connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gs] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
 }
