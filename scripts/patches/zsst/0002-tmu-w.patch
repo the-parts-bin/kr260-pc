@@ -1,0 +1,177 @@
+The texture chip's W of its own: the real chips iterate W separately, and
+Glide, for projected textures (GR_STWHINT_W_DIFF_TMU0), writes startW,
+dWdX and dWdY to both, then others to the TREX alone (chip select in the
+address). zSST kept one copy, so the TREX's replaced the FBI's: depth and
+fog ran on the texture's W, and the multi-pass light of 3dfx's Demo Room
+was never seen. Writes go by chip select now (none: both), and the texture
+unit gets its own per-pixel W.
+
+diff --git a/fbi/sst1_fbi.sv b/fbi/sst1_fbi.sv
+index d574c45..aac3a6d 100644
+--- a/fbi/sst1_fbi.sv
++++ b/fbi/sst1_fbi.sv
+@@ -106,6 +106,7 @@ module sst1_fbi #(
+     logic [7:0] triangle_iter_alpha;
+     logic signed [47:0] triangle_iter_z;
+     logic signed [63:0] triangle_iter_w;
++    logic signed [63:0] triangle_iter_tw;   // the texture chip's W
+     logic signed [63:0] triangle_iter_s;
+     logic signed [63:0] triangle_iter_t;
+     logic [23:0] triangle_texture_rgb;
+@@ -222,6 +223,7 @@ module sst1_fbi #(
+     logic [7:0] stream_iter_alpha;
+     logic signed [47:0] stream_iter_z;
+     logic signed [63:0] stream_iter_w;
++    logic signed [63:0] stream_iter_tw;
+     logic signed [63:0] stream_iter_s, stream_iter_t;
+     logic [23:0] stream_color_address;
+     logic [23:0] stream_address_pipe [0:5];
+@@ -613,7 +615,7 @@ module sst1_fbi #(
+         texture_sample.pixel_y = stream_output ? stream_pixel_y : raster_y[9:0];
+         texture_sample.s_over_w = stream_output ? stream_iter_s : triangle_iter_s;
+         texture_sample.t_over_w = stream_output ? stream_iter_t : triangle_iter_t;
+-        texture_sample.one_over_w = stream_output ? stream_iter_w : triangle_iter_w;
++        texture_sample.one_over_w = stream_output ? stream_iter_tw : triangle_iter_tw;
+         texture_sample.dsdx = work.triangle_parameters[19];
+         texture_sample.dtdx = work.triangle_parameters[20];
+         texture_sample.dsdy = work.triangle_parameters[27];
+@@ -880,6 +882,7 @@ module sst1_fbi #(
+         logic signed [47:0] z_value;
+         logic signed [47:0] alpha_value;
+         logic signed [63:0] w_value;
++        logic signed [63:0] tw_value;
+         logic signed [63:0] s_value;
+         logic signed [63:0] t_value;
+         logic signed [17:0] dx_subpixel;
+@@ -940,6 +943,7 @@ module sst1_fbi #(
+             stream_iter_alpha <= '0;
+             stream_iter_z <= '0;
+             stream_iter_w <= '0;
++            stream_iter_tw <= '0;
+             stream_iter_s <= '0;
+             stream_iter_t <= '0;
+             stream_color_address <= '0;
+@@ -1398,6 +1402,9 @@ module sst1_fbi #(
+                             w_value = stw_parameter(work, 13) +
+                                 ((stw_parameter(work, 21) * dx_subpixel +
+                                   stw_parameter(work, 29) * dy_subpixel) >>> 4);
++                            tw_value = tmu_w_parameter(work, 0) +
++                                ((tmu_w_parameter(work, 1) * dx_subpixel +
++                                  tmu_w_parameter(work, 2) * dy_subpixel) >>> 4);
+                             s_value = stw_parameter(work, 11) +
+                                 ((stw_parameter(work, 19) * dx_subpixel +
+                                   stw_parameter(work, 27) * dy_subpixel) >>> 4);
+@@ -1413,6 +1420,7 @@ module sst1_fbi #(
+                             stream_iter_alpha <= clamp_color(alpha_value);
+                             stream_iter_z <= z_value;
+                             stream_iter_w <= w_value;
++                            stream_iter_tw <= tw_value;
+                             stream_iter_s <= s_value;
+                             stream_iter_t <= t_value;
+                             stream_color_address <= draw_base +
+@@ -1480,6 +1488,9 @@ module sst1_fbi #(
+                         w_value = stw_parameter(work, 13) +
+                             ((stw_parameter(work, 21) * dx_subpixel +
+                               stw_parameter(work, 29) * dy_subpixel) >>> 4);
++                        tw_value = tmu_w_parameter(work, 0) +
++                            ((tmu_w_parameter(work, 1) * dx_subpixel +
++                              tmu_w_parameter(work, 2) * dy_subpixel) >>> 4);
+                         s_value = stw_parameter(work, 11) +
+                             ((stw_parameter(work, 19) * dx_subpixel +
+                               stw_parameter(work, 27) * dy_subpixel) >>> 4);
+@@ -1493,6 +1504,7 @@ module sst1_fbi #(
+                         triangle_iter_alpha <= clamp_color(alpha_value);
+                         triangle_iter_z <= z_value;
+                         triangle_iter_w <= w_value;
++                        triangle_iter_tw <= tw_value;
+                         triangle_iter_s <= s_value;
+                         triangle_iter_t <= t_value;
+                         pixel_stipple_latched <= stipple_candidate;
+diff --git a/frontend/sst1_frontend.sv b/frontend/sst1_frontend.sv
+index f9f78ef..4a04798 100644
+--- a/frontend/sst1_frontend.sv
++++ b/frontend/sst1_frontend.sv
+@@ -187,6 +187,7 @@ module sst1_frontend (
+         .write_extended_valid(!direct_write_valid && fifo_pop_entry.float_alias),
+         .write_extended_data(converted_float_extended),
+         .write_byte_enable(regfile_write_be),
++        .write_chip_select(direct_write_valid ? 4'd0 : fifo_pop_entry.chip_select),
+         .read_enable(regfile_read_enable),
+         .read_address(decoded_register),
+         .read_data(reg_read_data),
+diff --git a/frontend/sst1_regfile.sv b/frontend/sst1_regfile.sv
+index 0e722fa..b2473fb 100644
+--- a/frontend/sst1_regfile.sv
++++ b/frontend/sst1_regfile.sv
+@@ -10,6 +10,7 @@ module sst1_regfile (
+     input  logic                          write_extended_valid,
+     input  logic [63:0]                   write_extended_data,
+     input  logic [3:0]                    write_byte_enable,
++    input  logic [3:0]                    write_chip_select,
+     input  logic                          read_enable,
+     input  logic [11:0]                   read_address,
+     output logic [31:0]                   read_data,
+@@ -70,13 +71,27 @@ module sst1_regfile (
+ 
+                 for (state_index = 0; state_index < 30; state_index = state_index + 1)
+                     if (write_address == 12'h008 + 12'(state_index * 4)) begin
+-                        render_state.triangle_parameters[state_index] <=
+-                            merge_bytes(render_state.triangle_parameters[state_index],
+-                                        write_data, write_byte_enable);
+-                        if (stw_slot(state_index) >= 0) begin
+-                            render_state.stw_extended[stw_slot(state_index)] <=
++                        // W by chip: the FBI's here, the TREX's below
++                        if (!(state_index == 13 || state_index == 21 || state_index == 29) ||
++                            write_chip_select == 0 || write_chip_select[0]) begin
++                            render_state.triangle_parameters[state_index] <=
++                                merge_bytes(render_state.triangle_parameters[state_index],
++                                            write_data, write_byte_enable);
++                            if (stw_slot(state_index) >= 0) begin
++                                render_state.stw_extended[stw_slot(state_index)] <=
++                                    write_extended_valid;
++                                render_state.stw_high[stw_slot(state_index)] <=
++                                    write_extended_data[63:32];
++                            end
++                        end
++                        if ((state_index == 13 || state_index == 21 || state_index == 29) &&
++                            (write_chip_select == 0 || write_chip_select[3:1] != 0)) begin
++                            render_state.tmu_w[(state_index - 13) / 8] <=
++                                merge_bytes(render_state.tmu_w[(state_index - 13) / 8],
++                                            write_data, write_byte_enable);
++                            render_state.tmu_w_extended[(state_index - 13) / 8] <=
+                                 write_extended_valid;
+-                            render_state.stw_high[stw_slot(state_index)] <=
++                            render_state.tmu_w_high[(state_index - 13) / 8] <=
+                                 write_extended_data[63:32];
+                         end
+                     end
+diff --git a/sst1_pkg.sv b/sst1_pkg.sv
+index 3d0cdc4..bf9802a 100644
+--- a/sst1_pkg.sv
++++ b/sst1_pkg.sv
+@@ -157,6 +157,11 @@ package sst1_pkg;
+         logic [31:0] fbi_init2;
+         logic [31:0] video_dimensions;
+         logic [8:0][31:0] tmu_state;
++        // The texture chip's own W (startW, dWdX, dWdY): the real chips
++        // iterate separately, and Glide gives them different values
++        logic [2:0][31:0] tmu_w;
++        logic [2:0][31:0] tmu_w_high;
++        logic [2:0] tmu_w_extended;
+     } sst1_render_state_t;
+ 
+     function automatic integer stw_slot(input integer parameter_index);
+@@ -178,6 +183,13 @@ package sst1_pkg;
+         return 64'($signed(state_value.triangle_parameters[parameter_index]));
+     endfunction
+ 
++    function automatic logic signed [63:0] tmu_w_parameter(
++        input sst1_render_state_t state_value, input integer index);
++        if (state_value.tmu_w_extended[index])
++            return $signed({state_value.tmu_w_high[index], state_value.tmu_w[index]});
++        return 64'($signed(state_value.tmu_w[index]));
++    endfunction
++
+     typedef struct packed {
+         logic [31:0] transaction_id;
+         sst1_command_kind_t kind;
