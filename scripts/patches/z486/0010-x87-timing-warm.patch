@@ -1,0 +1,185 @@
+x87_timing warm and flat: each test twice, the second count (the first pays for
+the instruction cache), with flat segments, as Windows programs have; and the
+integer instructions and a pair showing the FPU overlapping them.
+
+diff --git a/tests/programs/x87_timing.asm b/tests/programs/x87_timing.asm
+index a77f613..7143c68 100644
+--- a/tests/programs/x87_timing.asm
++++ b/tests/programs/x87_timing.asm
+@@ -1,114 +1,103 @@
+-; x87_timing.asm - clocks of x87 operations, by RDTSC: for each test, 64 copies
+-; in a row, the count to the data port. Not a pass or fail test.
++; x87_timing.asm - clocks of instructions by RDTSC, in flat 32-bit protected mode
++; (the direct paths and fast loads want it): each test twice, the second count
++; (a warm cache) to the data port. Not a pass or fail test.
+ BITS 16
+ org 0
+ STATUS_PORT equ 0xE0
+ DATA_PORT   equ 0xE4
+-%macro T 1+
+-    cli
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
+     rdtsc
+     mov ebx, eax
+-    %rep 64
+-    %1
++    %rep %1
++    %2
+     %endrep
+     rdtsc
+     sub eax, ebx
++    dec esi
++    jnz %%top
+     mov dx, DATA_PORT
+     out dx, eax
+ %endmacro
+-%macro B 0
+-    cli
+-    rdtsc
+-    mov ebx, eax
+-%endmacro
+-%macro E 0
+-    rdtsc
+-    sub eax, ebx
+-    mov dx, DATA_PORT
+-    out dx, eax
+-%endmacro
+-%macro T3 0
+-    B
+-    %rep 32
+-    fld dword [v]
+-    fstp st0
+-    %endrep
+-    E
+-%endmacro
+-%macro T4 0
+-    B
+-    %rep 32
+-    fld st0
+-    fstp dword [w]
+-    %endrep
+-    E
+-%endmacro
+-%macro T5 0
+-    B
+-    %rep 32
+-    fld st0
+-    fstp st0
+-    %endrep
+-    E
+-%endmacro
+-%macro T7 0
+-    B
+-    %rep 32
+-    fld st0
+-    fstp qword [q]
+-    %endrep
+-    E
+-%endmacro
+-%macro T6 0
+-    B
+-    %rep 32
+-    fmul st0, st1
+-    fxch st1
+-    %endrep
+-    E
+-%endmacro
++
+ start:
+     cli
+     lgdt [cs:gdt_desc]
+     mov eax, cr0
+     or eax, 1
+     mov cr0, eax
+-    jmp dword 0x08:pm_entry
++    jmp dword 0x08:pm_entry + BASE
+ BITS 32
+ pm_entry:
+     mov ax, 0x10
+     mov ds, ax
+     mov es, ax
+     mov ss, ax
+-    mov esp, 0x3000
++    mov esp, 0x13000
+     fninit
+     fld1
+     fld1
+     fld1
+-    T nop
+-    T fxch st1
+-    T5
+-    T3
+-    T4
+-    T fmul st0, st1
+-    T fadd st0, st1
+-    T7
+-    T6
+-    T mov eax, [v]
++    T 64, nop
++    T 64, fxch st1
++    T 64, fmul st0, st1
++    T 64, fadd st0, st1
++    T 64, fmul dword [v + BASE]
++    T 64, fadd dword [v + BASE]
++    T 64, mov eax, [v + BASE]
++    T 64, mov ecx, [v + BASE]
++    T 64, add eax, [v + BASE]
++    T 64, mov [w + BASE], eax
++    T 64, test eax, eax
++    T 64, add eax, ebx
++    %macro P1 0
++    fld dword [v + BASE]
++    fstp st0
++    %endmacro
++    T 32, P1
++    %macro P2 0
++    fld st0
++    fstp dword [w + BASE]
++    %endmacro
++    T 32, P2
++    %macro P3 0
++    fld st0
++    fstp st0
++    %endmacro
++    T 32, P3
++    %macro P4 0
++    fmul st0, st1
++    mov eax, ecx
++    add eax, eax
++    add eax, ecx
++    add eax, eax
++    add eax, ecx
++    add eax, eax
++    add eax, ecx
++    %endmacro
++    T 32, P4
++    %macro P5 0
++    call sub1
++    %endmacro
++    T 32, P5
+     mov al, 1
+     mov dx, STATUS_PORT
+     out dx, al
+     hlt
++sub1:
++    ret
+ align 8
+ gdt:
+     dq 0
+-    dq 0x00CF9B010000FFFF       ; 32-bit code, base 0x10000
+-    dq 0x00CF93010000FFFF       ; 32-bit data, base 0x10000
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
+ gdt_end:
+ gdt_desc:
+     dw gdt_end - gdt - 1
+-    dd gdt + 0x10000
++    dd gdt + BASE
+ align 8
+ v: dd 1.2345
+ w: dd 0
+-q: dq 0
