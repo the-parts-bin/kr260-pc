@@ -28,6 +28,8 @@
 	afi0: afi0 {
 		compatible = "xlnx,afi-fpga";
 		config-afi = <15 0x000>,	/* AFIFS_SS2 (HPM0_LPD): 32-bit */
+			     <0 0>, <1 0>,	/* AFIFM0 (S_AXI_HPC0) rd/wr: 128-bit */
+			     <2 0>, <3 0>,	/* AFIFM1 (S_AXI_HPC1) rd/wr: 128-bit */
 			     <6 0>, <7 0>;	/* AFIFM3 (S_AXI_HP1) rd/wr: 128-bit */
 	};
 

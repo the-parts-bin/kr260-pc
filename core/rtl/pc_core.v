@@ -5,14 +5,64 @@
 //
 // Verilog-2001 top level for the block design module reference; the ports
 // are pc_shell's, minus those between the shell and the machine.
+`ifdef PC_S3_BIG
+`define PC_S3_MB 4
+`else
+`define PC_S3_MB 1
+`endif
 `ifndef PC_OSC_DIV
 `define PC_OSC_DIV 4
 `endif
 
 module pc_core (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 m_clk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m_axi_mem:m_axi_vm:m_axi_vs" *)
     input  wire         m_clk,
+
+    // The S3's memory (PC_S3_BIG: its copy to S_AXI_HPC0_FPD, the scanout to
+    // S_AXI_HPC1_FPD), in the m_clk domain
+    output wire [39:0]  m_axi_vm_awaddr,
+    output wire [7:0]  m_axi_vm_awlen,
+    output wire [2:0]  m_axi_vm_awsize,
+    output wire [1:0]  m_axi_vm_awburst,
+    output wire [3:0]  m_axi_vm_awcache,
+    output wire [2:0]  m_axi_vm_awprot,
+    output wire  m_axi_vm_awvalid,
+    input  wire  m_axi_vm_awready,
+    output wire [127:0]  m_axi_vm_wdata,
+    output wire [15:0]  m_axi_vm_wstrb,
+    output wire  m_axi_vm_wlast,
+    output wire  m_axi_vm_wvalid,
+    input  wire  m_axi_vm_wready,
+    input  wire [1:0]  m_axi_vm_bresp,
+    input  wire  m_axi_vm_bvalid,
+    output wire  m_axi_vm_bready,
+    output wire [39:0]  m_axi_vm_araddr,
+    output wire [7:0]  m_axi_vm_arlen,
+    output wire [2:0]  m_axi_vm_arsize,
+    output wire [1:0]  m_axi_vm_arburst,
+    output wire [3:0]  m_axi_vm_arcache,
+    output wire [2:0]  m_axi_vm_arprot,
+    output wire  m_axi_vm_arvalid,
+    input  wire  m_axi_vm_arready,
+    input  wire [127:0]  m_axi_vm_rdata,
+    input  wire [1:0]  m_axi_vm_rresp,
+    input  wire  m_axi_vm_rlast,
+    input  wire  m_axi_vm_rvalid,
+    output wire  m_axi_vm_rready,
+    output wire [39:0]  m_axi_vs_araddr,
+    output wire [7:0]  m_axi_vs_arlen,
+    output wire [2:0]  m_axi_vs_arsize,
+    output wire [1:0]  m_axi_vs_arburst,
+    output wire [3:0]  m_axi_vs_arcache,
+    output wire [2:0]  m_axi_vs_arprot,
+    output wire  m_axi_vs_arvalid,
+    input  wire  m_axi_vs_arready,
+    input  wire [127:0]  m_axi_vs_rdata,
+    input  wire [1:0]  m_axi_vs_rresp,
+    input  wire  m_axi_vs_rlast,
+    input  wire  m_axi_vs_rvalid,
+    output wire  m_axi_vs_rready,
 
     // The Voodoo's memory (PC_VOODOO: rendering to S_AXI_HP2_FPD, the
     // scanout to S_AXI_HP3_FPD), in the clk domain
@@ -218,6 +268,56 @@ module pc_core (
     wire [15:0] m_aud_l, m_aud_r;
     wire        m_ddr_req, m_ddr_we, m_ddr_done;
     wire [39:0] m_mem_base;
+
+    // The S3's memory in DDR: after the Voodoo's in the shell's buffer (guest
+    // RAM + 80 MB). Reset with the shell: it outlives the machine's
+    wire        vm_go, vr_req, sc_go, sc_cur, sc_bank;
+    wire [18:0] vm_row, vr_row;
+    wire  [7:0] vm_be;
+    wire [63:0] vm_wd;
+    wire [21:4] sc_cur_line, sc_line;
+    wire  [8:0] sc_beats;
+`ifdef PC_S3_BIG
+    wire        vm_room, vr_done, sc_wr, sc_cur_wr;
+    wire [63:0] vr_q;
+    wire  [8:0] sc_a;
+    wire [127:0] sc_d;
+    wire        vm_rst;
+    cdc_sync vm_rst_sync (.clk(m_clk), .d(!resetn), .q(vm_rst));
+    reg  [39:0] vm_base;
+    always @(posedge m_clk)
+        vm_base <= m_mem_base == 40'd0 ? 40'd0 : m_mem_base + 40'h0005000000;
+    s3_vram_mirror vm_mirror (
+        .clk(m_clk), .rst(vm_rst), .w_valid(vm_go), .room(vm_room), .w_row(vm_row),
+        .w_be(vm_be), .w_data(vm_wd), .idle(),
+        .rd_req(vr_req), .rd_row(vr_row), .rd_q(vr_q), .rd_done(vr_done), .base(vm_base),
+        .m_axi_awaddr(m_axi_vm_awaddr), .m_axi_awlen(m_axi_vm_awlen), .m_axi_awsize(m_axi_vm_awsize),
+        .m_axi_awburst(m_axi_vm_awburst), .m_axi_awcache(m_axi_vm_awcache), .m_axi_awprot(m_axi_vm_awprot),
+        .m_axi_awvalid(m_axi_vm_awvalid), .m_axi_awready(m_axi_vm_awready),
+        .m_axi_wdata(m_axi_vm_wdata), .m_axi_wstrb(m_axi_vm_wstrb), .m_axi_wlast(m_axi_vm_wlast),
+        .m_axi_wvalid(m_axi_vm_wvalid), .m_axi_wready(m_axi_vm_wready),
+        .m_axi_bvalid(m_axi_vm_bvalid), .m_axi_bready(m_axi_vm_bready),
+        .m_axi_araddr(m_axi_vm_araddr), .m_axi_arlen(m_axi_vm_arlen), .m_axi_arsize(m_axi_vm_arsize),
+        .m_axi_arburst(m_axi_vm_arburst), .m_axi_arcache(m_axi_vm_arcache), .m_axi_arprot(m_axi_vm_arprot),
+        .m_axi_arvalid(m_axi_vm_arvalid), .m_axi_arready(m_axi_vm_arready),
+        .m_axi_rdata(m_axi_vm_rdata), .m_axi_rvalid(m_axi_vm_rvalid), .m_axi_rready(m_axi_vm_rready)
+    );
+    s3_scanout vm_scanout (
+        .clk(m_clk), .rst(vm_rst), .base(vm_base),
+        .go(sc_go), .cur(sc_cur), .cur_line(sc_cur_line), .line(sc_line), .beats(sc_beats), .bank(sc_bank),
+        .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d),
+        .m_axi_araddr(m_axi_vs_araddr), .m_axi_arlen(m_axi_vs_arlen), .m_axi_arsize(m_axi_vs_arsize),
+        .m_axi_arburst(m_axi_vs_arburst), .m_axi_arcache(m_axi_vs_arcache), .m_axi_arprot(m_axi_vs_arprot),
+        .m_axi_arvalid(m_axi_vs_arvalid), .m_axi_arready(m_axi_vs_arready),
+        .m_axi_rdata(m_axi_vs_rdata), .m_axi_rlast(m_axi_vs_rlast), .m_axi_rvalid(m_axi_vs_rvalid),
+        .m_axi_rready(m_axi_vs_rready)
+    );
+`else
+    wire        vm_room = 1'b1, vr_done = 1'b0, sc_wr = 1'b0, sc_cur_wr = 1'b0;
+    wire [63:0] vr_q = 64'd0;
+    wire  [8:0] sc_a = 9'd0;
+    wire [127:0] sc_d = 128'd0;
+`endif
     wire [15:0] m_peek_addr;
     wire [31:0] m_peek_data;
     wire [25:4] m_ddr_line;
@@ -370,10 +470,10 @@ module pc_core (
                  .PCI(1)) machine (
 `elsif PC_VOODOO
     // (PC_VOODOO: the Voodoo Graphics by the S3)
-    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1),
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
                  .PCI(1), .VOODOO(1)) machine (
 `else
-    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1),
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
                  .PCI(1)) machine (
 `endif
 `elsif PC_486
@@ -418,8 +518,11 @@ module pc_core (
         .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
-        .vm_go(), .vm_row(), .vm_be(), .vm_wd(), .vm_room(1'b1),
-        .vr_req(), .vr_row(), .vr_q(64'd0), .vr_done(1'b0),
+        .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+        .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+        .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line),
+        .sc_beats(sc_beats), .sc_bank(sc_bank),
+        .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
         .ddr_wdata(m_ddr_wdata), .ddr_done(m_ddr_done), .ddr_rdata(m_ddr_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),

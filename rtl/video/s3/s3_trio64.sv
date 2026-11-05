@@ -72,6 +72,17 @@ module s3_trio64 #(
     output logic [18:0] vr_row,
     input  wire  [63:0] vr_q,
     input  wire         vr_done,
+    // S3: the display past 1 MB (s3_scanout)
+    output logic        sc_go,
+    output logic        sc_cur,
+    output logic [21:4] sc_cur_line,
+    output logic [21:4] sc_line,
+    output logic  [8:0] sc_beats,
+    output logic        sc_bank,
+    input  wire         sc_wr,
+    input  wire   [8:0] sc_a,
+    input  wire         sc_cur_wr,
+    input  wire [127:0] sc_d,
 
     // The raster
     output logic        ce,
@@ -367,6 +378,8 @@ module s3_trio64 #(
         .eng_go(eng_go), .eng_row(em_a_r[21:3]), .eng_be(eng_be), .eng_wd(em_wd), .eng_q(eng_q),
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
+        .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
+        .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(v_dbg)

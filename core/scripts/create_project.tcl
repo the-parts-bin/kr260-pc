@@ -57,6 +57,8 @@ add_files -norecurse [concat [list \
     $top/rtl/video/ega/ega.sv \
     $top/rtl/video/s3/s3_trio64.sv \
     $top/rtl/video/s3/s3_accel.sv \
+    $top/rtl/video/s3/s3_vram_mirror.sv \
+    $top/rtl/video/s3/s3_scanout.sv \
     $top/rtl/chipset/xt/xt_kbd.sv \
     $top/rtl/chipset/xt/pit8253x.sv \
     $top/rtl/chipset/xt/xt_dma.sv \
@@ -182,6 +184,11 @@ if {[info exists ::env(PC_PCI)] && $::env(PC_PCI) == 1} {
 if {[info exists ::env(PC_PCI_ET)] && $::env(PC_PCI_ET) == 1} {
     lappend defines PC_PCI_ET
 }
+# ... the S3's 4 MB, past 1 MB in DDR (S3_MB=4 from make)
+set s3big [expr {[info exists ::env(PC_S3_BIG)] && $::env(PC_S3_BIG) == 1}]
+if {$s3big} {
+    lappend defines PC_S3_BIG
+}
 # ... with the Voodoo Graphics by the S3 (PC_VOODOO=1 from make
 # MACHINE=pci-voodoo): zSST and z486 XL's memory bridge
 set voodoo [expr {[info exists ::env(PC_VOODOO)] && $::env(PC_VOODOO) == 1}]
@@ -251,6 +258,17 @@ if {$voodoo} {
         CONFIG.PSU__SAXIGP4__DATA_WIDTH 128 \
         CONFIG.PSU__USE__S_AXI_GP5 1 \
         CONFIG.PSU__SAXIGP5__DATA_WIDTH 128 \
+    ] [get_bd_cells zynq_ps]
+}
+
+# The S3's memory: S_AXI_HPC0_FPD (GP0) its copy in DDR, S_AXI_HPC1_FPD (GP1)
+# the scanout
+if {$s3big} {
+    set_property -dict [list \
+        CONFIG.PSU__USE__S_AXI_GP0 1 \
+        CONFIG.PSU__SAXIGP0__DATA_WIDTH 128 \
+        CONFIG.PSU__USE__S_AXI_GP1 1 \
+        CONFIG.PSU__SAXIGP1__DATA_WIDTH 128 \
     ] [get_bd_cells zynq_ps]
 }
 
@@ -336,6 +354,12 @@ if {$voodoo} {
     connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gr] [get_bd_intf_pins zynq_ps/S_AXI_HP2_FPD]
     connect_bd_intf_net [get_bd_intf_pins shell/m_axi_gs] [get_bd_intf_pins zynq_ps/S_AXI_HP3_FPD]
 }
+# The S3's, in the machine's clock
+if {$s3big} {
+    connect_bd_net [get_bd_pins mclk/clk_out1] [get_bd_pins zynq_ps/saxihpc0_fpd_aclk] [get_bd_pins zynq_ps/saxihpc1_fpd_aclk]
+    connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vm] [get_bd_intf_pins zynq_ps/S_AXI_HPC0_FPD]
+    connect_bd_intf_net [get_bd_intf_pins shell/m_axi_vs] [get_bd_intf_pins zynq_ps/S_AXI_HPC1_FPD]
+}
 # Machine audio to the DP live audio input (paced by its TREADY)
 connect_bd_intf_net [get_bd_intf_pins shell/m_axis_aud] [get_bd_intf_pins zynq_ps/S_AXIS_AUDIO]
 # (the stream clock is also the DP audio clock: 512 x 48 kHz = 24.576 MHz,
@@ -346,6 +370,10 @@ assign_bd_address -target_address_space /shell/m_axi_mem [get_bd_addr_segs zynq_
 if {$voodoo} {
     assign_bd_address -target_address_space /shell/m_axi_gr [get_bd_addr_segs zynq_ps/SAXIGP4/*]
     assign_bd_address -target_address_space /shell/m_axi_gs [get_bd_addr_segs zynq_ps/SAXIGP5/*]
+}
+if {$s3big} {
+    assign_bd_address -target_address_space /shell/m_axi_vm [get_bd_addr_segs zynq_ps/SAXIGP0/*]
+    assign_bd_address -target_address_space /shell/m_axi_vs [get_bd_addr_segs zynq_ps/SAXIGP1/*]
 }
 # Video control/status at 0x8001_0000 (owned by R5 core 1):
 #   channel 1 (0x00) status, channel 2 (0x08) control, see video_pattern.v

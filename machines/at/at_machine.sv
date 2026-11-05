@@ -254,6 +254,17 @@ module at_machine #(
     output logic [18:0] vr_row,
     input  wire  [63:0] vr_q,
     input  wire         vr_done,
+    // S3: the display past 1 MB (s3_scanout)
+    output logic        sc_go,
+    output logic        sc_cur,
+    output logic [21:4] sc_cur_line,
+    output logic [21:4] sc_line,
+    output logic  [8:0] sc_beats,
+    output logic        sc_bank,
+    input  wire         sc_wr,
+    input  wire   [8:0] sc_a,
+    input  wire         sc_cur_wr,
+    input  wire [127:0] sc_d,
 
     // Extended memory in DDR (DDR_KB), 16-byte lines (rtl/mem/ddr_port.sv)
     output logic        ddr_req,
@@ -1304,6 +1315,8 @@ module at_machine #(
             .irq(vga_irq),
             .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
             .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+            .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
+            .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
@@ -1394,6 +1407,12 @@ module at_machine #(
         assign vm_wd = 0;
         assign vr_req = 0;
         assign vr_row = 0;
+        assign sc_go = 0;
+        assign sc_cur = 0;
+        assign sc_cur_line = 0;
+        assign sc_line = 0;
+        assign sc_beats = 0;
+        assign sc_bank = 0;
         ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
             .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
@@ -1402,7 +1421,7 @@ module at_machine #(
             .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_lin(1'b0), .mem_a(m8_addr), .mem_wdata(wr_byte),
             .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
             .irq(vga_irq), .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
-            .eng_go(1'b0), .mem_a_hi(2'd0), .vr_q(64'd0), .vr_done(1'b0), .eng_row(19'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
+            .eng_go(1'b0), .mem_a_hi(2'd0), .vr_q(64'd0), .vr_done(1'b0), .sc_wr(1'b0), .sc_a(9'd0), .sc_cur_wr(1'b0), .sc_d(128'd0), .eng_row(19'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)

@@ -14,14 +14,16 @@ all: bitstream
 # MACHINE=pci-voodoo: the S3 and the Voodoo Graphics; otherwise
 # the XT: EXACT=1, the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA
 # or the VGA in place of the CGA (docs/M3.md). OSC_DIV: the machine clock in
-# multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). Changing
-# any recreates the project.
+# multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). S3_MB=4:
+# the S3 with 4 MB, past the UltraRAM's in DDR (MACHINE=pci, pci-voodoo).
+# Changing any recreates the project.
 MACHINE ?= xt
 OSC_DIV ?= 4
+S3_MB ?= 1
 EXACT ?= 0
 EGA ?= 0
 VGA ?= 0
-CFG := build/.cfg-$(MACHINE)-exact$(EXACT)-ega$(EGA)-vga$(VGA)-osc$(OSC_DIV)
+CFG := build/.cfg-$(MACHINE)-exact$(EXACT)-ega$(EGA)-vga$(VGA)-osc$(OSC_DIV)-s3$(S3_MB)
 $(CFG):
 	rm -f build/.cfg-* build/.exact-*
 	mkdir -p build
@@ -35,7 +37,7 @@ endif
 
 build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
 	mkdir -p build
-	PC_AT=$(if $(filter at 386 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI=$(if $(filter pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI_ET=$(if $(filter pci-et,$(MACHINE)),1,0) PC_VOODOO=$(if $(filter pci-voodoo,$(MACHINE)),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) PC_OSC_DIV=$(OSC_DIV) \
+	PC_AT=$(if $(filter at 386 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI=$(if $(filter pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI_ET=$(if $(filter pci-et,$(MACHINE)),1,0) PC_VOODOO=$(if $(filter pci-voodoo,$(MACHINE)),1,0) PC_S3_BIG=$(if $(and $(filter pci pci-voodoo,$(MACHINE)),$(filter 4,$(S3_MB))),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) PC_OSC_DIV=$(OSC_DIV) \
 		$(VIVADO) -source $<
 
 project: build/core.xpr

@@ -144,6 +144,17 @@ module ega #(
     input  wire  [63:0] vr_q,
     input  wire         vr_done,
     output logic        vr_wait,
+    // S3: the display past 1 MB (s3_scanout)
+    output logic        sc_go,
+    output logic        sc_cur,
+    output logic [21:4] sc_cur_line,
+    output logic [21:4] sc_line,
+    output logic  [8:0] sc_beats,
+    output logic        sc_bank,
+    input  wire         sc_wr,
+    input  wire   [8:0] sc_a,
+    input  wire         sc_cur_wr,
+    input  wire [127:0] sc_d,
 
     // The raster
     output logic        ce,             // dot clock enable
@@ -609,6 +620,11 @@ module ega #(
     logic [31:0] cpu_q, disp_q;
     logic [63:0] disp_q64;              // ET4000: the whole row (two addresses)
     logic [VA-1:0] disp_a;
+    // S3 past 1 MB: the enhanced modes show the line buffer (line a beat
+    // apart from the line's start, the bank the one not being filled)
+    wire           lb_on = BIG && s3_enh && ac_mode[0];
+    logic [19:2]   lb_start;
+    logic          lb_bank;
     logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read, 3 DDR's row
     logic        rd_big;                // read: the row is DDR's
     wire  [VA-1:0] cpu_ram_a = test_en ? VA'(test_a) : rd_st == 2'd1 ? latch_off : cpu_off;
@@ -647,8 +663,25 @@ module ega #(
             disp_hi <= disp_a[0];
         end
         assign cpu_q = cpu_hi ? rd_row[63:32] : rd_row[31:0];
-        assign disp_q = disp_hi ? disp_row[63:32] : disp_row[31:0];
-        assign disp_q64 = disp_row;
+        logic [63:0] lb_row;
+        if (BIG) begin : g_lb
+            (* ram_style = "block" *) logic [127:0] lb [0:511];
+            logic [127:0] lb_q;
+            logic         lb_half;
+            wire    [7:0] beat = 8'(20'(disp_a) >> 2) - 8'(lb_start);
+            always_ff @(posedge clk) begin
+                if (sc_wr)
+                    lb[sc_a] <= sc_d;
+                lb_q <= lb[{lb_bank, beat}];
+                lb_half <= disp_a[1];
+            end
+            assign lb_row = lb_half ? lb_q[127:64] : lb_q[63:0];
+        end else begin : g_no_lb
+            assign lb_row = 0;
+        end
+        wire [63:0] disp_r = lb_on ? lb_row : disp_row;
+        assign disp_q = disp_hi ? disp_r[63:32] : disp_r[31:0];
+        assign disp_q64 = disp_r;
     end else begin : g_vram
         (* ram_style = "block" *) logic [31:0] vram [0:65535];
         always_ff @(posedge clk) begin
@@ -891,7 +924,8 @@ module ega #(
         end
     wire [1:0] hskew = crtc[5][6:5];    // horizontal retrace delay
     wire [1:0] deskew = crtc[3][6:5];   // display enable skew
-    wire [VA-1:0] start_a = VA'({ET4000 ? et_crtc[3][1:0] : S3 ? s3_maext[1:0] : 2'b00,
+    wire [VA-1:0] start_a = VA'({BIG ? s3_maext[3:2] : 2'b00,
+                                 ET4000 ? et_crtc[3][1:0] : S3 ? s3_maext[1:0] : 2'b00,
                                  crtc[12], crtc[13]}) + (VGA ? VA'(crtc[8][6:5]) : VA'(0));
     // A row's memory: twice the offset (ET4000: its bit 8 in CRTC 3Fh; S3:
     // bits 8-9 in CR51 bits 4-5, else bit 8 in CR43 bit 2)
@@ -1056,6 +1090,10 @@ module ega #(
                         nhalf = 0;
                         split <= 1;
                     end
+                    // synthesis translate_off
+                    if (lb_on && sc_seen && nrow != sc_row)
+                        $display("ega: line %0d at %h, fetched %h", nvc, nrow, sc_row);
+                    // synthesis translate_on
                     // (ET4000: a line later, as its horizontal blank: the BIOS's
                     // 1024 x 768 starts it at the display end and shows 768 lines)
                     if (nvc == svb + 11'(ET4000))
@@ -1140,7 +1178,7 @@ module ega #(
     wire [10:0] hc_x = {s3_cr[6'h16][2:0], s3_cr[6'h17]};
     wire [10:0] hc_y = {s3_cr[6'h18][2:0], s3_cr[6'h19]};
     logic [1:0]  hc_pend;               // the rows still to read
-    logic [19:4] hc_line_a;             // the line's 16 bytes
+    logic [21:4] hc_line_a;             // the line's 16 bytes
     logic [127:0] hc_buf;               // the next line's
     logic        hc_buf_vis;
 
@@ -1216,11 +1254,56 @@ module ega #(
                 nl = {nl[9:0], vc == vt ? !field : field};
             j = nl - hc_y + 11'(s3_cr[6'h1f][5:0]);
             hc_buf_vis <= hc_on && nl >= hc_y && j < 11'd64;
-            hc_line_a <= 16'({s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]));
-            hc_pend <= S3 ? 2'd2 : 2'd0;
+            hc_line_a <= {s3_cr[6'h1c][3:0], s3_cr[6'h1d], 6'd0} + 18'(j[5:0]);
+            hc_pend <= S3 && !BIG ? 2'd2 : 2'd0;
         end else if (fst == 3'd7 && !cclk)
             hc_pend <= hc_pend - 1'b1;
+        if (BIG && sc_cur_wr)
+            hc_buf <= sc_d;
     end
+
+    // S3 past 1 MB: at the blank, the next line (as the CRTC will have it:
+    // the check above) and the cursor's 16 bytes, from DDR. A clock on, as
+    // hc_line_a is set at the blank. The bank changes with the line.
+    logic         sc_fill;              // the bank being filled
+    logic         sc_seen;              // this line's fetch has been asked for
+    logic [VA-1:0] sc_row;
+    logic [VA-1:0] sc_next;
+    always_comb begin
+        sc_next = ma_row;
+        if (vc == vt)
+            sc_next = sa_latch + (ilace && !field ? row_step : VA'(0));
+        else if (!(dbl_scan && !rs_half) && rs == max_scan)
+            sc_next = ma_row + (ilace ? VA'(row_step << 1) : row_step);
+        if ((vc == vt ? 11'd0 : vc + 1'b1) == lcmp)
+            sc_next = 0;
+    end
+    wire [9:0] sc_de = 10'({S3 && s3_cr[6'h2d][1], crtc[1]}) + 10'd1;      // characters of 8 bytes
+    wire [9:0] sc_want = (sc_de + 10'd1) / 2 + 10'd1;      // and an odd start
+    always_ff @(posedge clk) begin
+        sc_go <= BIG && hblank_rise;
+        if (rst) begin
+            sc_fill <= 0;
+            sc_seen <= 0;
+            lb_bank <= 0;
+        end else begin
+            if (hblank_rise) begin
+                sc_fill <= !sc_fill;
+                sc_seen <= 1;
+                sc_row <= sc_next;
+            end
+            if (cclk && hc == htot) begin
+                sc_seen <= 0;
+                lb_bank <= sc_fill;
+                lb_start <= 18'(20'(sc_row) >> 2);
+            end
+        end
+    end
+    assign sc_cur = hc_buf_vis;
+    assign sc_cur_line = hc_line_a;
+    assign sc_line = 18'(20'(sc_row) >> 2);
+    assign sc_beats = !lb_on ? 9'd0 : sc_want > 10'd256 ? 9'd256 : 9'(sc_want);
+    assign sc_bank = sc_fill;
 
     // ---------------------------------------------------------------------
     // Serialiser and attribute controller: per character, nine dots (EGA: a

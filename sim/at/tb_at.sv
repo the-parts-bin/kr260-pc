@@ -98,6 +98,10 @@ module tb_at #(
     wire [18:0] vm_row, vr_row;
     wire        vr_req, vr_done;
     wire [63:0] vr_q;
+    wire        sc_go, sc_cur, sc_bank, sc_wr, sc_cur_wr;
+    wire [21:4] sc_cur_line, sc_line;
+    wire  [8:0] sc_beats, sc_a;
+    wire [127:0] sc_d;
     wire  [7:0] vm_be;
     wire [63:0] vm_wd;
 
@@ -128,6 +132,8 @@ module tb_at #(
         .ddr_wdata(ddr_wdata), .ddr_done(ddr_done), .ddr_rdata(ddr_rdata),
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
         .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
+        .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
+        .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .speaker(speaker), .post_code(post_code), .halted(halted),
         .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
         .dbg_bhe_n(bhe_n)
@@ -215,6 +221,49 @@ module tb_at #(
             .rdata(v_rdata), .rvalid(v_rvalid), .rready(v_rready)
         );
 
+        // The scanout, its reads of the same memory: bursts, the first beat
+        // LATENCY clocks after the address, then one a clock
+        wire [39:0] s_araddr;
+        wire  [7:0] s_arlen;
+        wire        s_arvalid, s_rready;
+        logic       s_arready = 1, s_rvalid = 0, s_rlast = 0;
+        logic [127:0] s_rdata;
+        logic [39:0] s_a;
+        logic  [7:0] s_n;
+        int          s_wait = 0;
+        s3_scanout scan (
+            .clk(clk), .rst(rst), .base(40'h0007000000),
+            .go(sc_go), .cur(sc_cur), .cur_line(sc_cur_line), .line(sc_line), .beats(sc_beats),
+            .bank(sc_bank), .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d),
+            .m_axi_araddr(s_araddr), .m_axi_arlen(s_arlen), .m_axi_arsize(), .m_axi_arburst(),
+            .m_axi_arcache(), .m_axi_arprot(), .m_axi_arvalid(s_arvalid), .m_axi_arready(s_arready),
+            .m_axi_rdata(s_rdata), .m_axi_rlast(s_rlast), .m_axi_rvalid(s_rvalid), .m_axi_rready(s_rready)
+        );
+        always_ff @(posedge clk) begin
+            if (s_arvalid && s_arready) begin
+                s_a <= s_araddr - 40'h0007000000;
+                s_n <= s_arlen;
+                s_wait <= 24;
+                s_arready <= 0;
+            end else if (!s_arready) begin
+                if (s_wait != 0)
+                    s_wait <= s_wait - 1;
+                else if (!s_rvalid || s_rready) begin
+                    if (s_rvalid && s_rlast) begin
+                        s_rvalid <= 0;
+                        s_rlast <= 0;
+                        s_arready <= 1;
+                    end else begin
+                        s_rdata <= mem.mem[s_a[21:4]];
+                        s_a <= s_a + 40'd16;
+                        s_rvalid <= 1;
+                        s_rlast <= s_n == 0;
+                        s_n <= s_n - 1'b1;
+                    end
+                end
+            end
+        end
+
         int vm_tick = 0, vm_full = 0, vm_writes = 0;
         always_ff @(posedge clk) begin
             vm_tick <= vm_tick + 1;
@@ -243,6 +292,10 @@ module tb_at #(
         assign vm_room = 1;
         assign vr_done = 0;
         assign vr_q = 0;
+        assign sc_wr = 0;
+        assign sc_a = 0;
+        assign sc_cur_wr = 0;
+        assign sc_d = 0;
     end
 
     blk_mailbox mb (
