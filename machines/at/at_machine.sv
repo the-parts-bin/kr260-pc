@@ -242,6 +242,14 @@ module at_machine #(
     output logic  [7:0] m_blk_wdata,
     input  wire   [7:0] m_blk_rdata,
 
+    // The S3's video memory, its writes for the copy in DDR
+    // (rtl/video/s3/s3_vram_mirror.sv)
+    output logic        vm_go,
+    output logic [16:0] vm_row,
+    output logic  [7:0] vm_be,
+    output logic [63:0] vm_wd,
+    input  wire         vm_room,
+
     // Extended memory in DDR (DDR_KB), 16-byte lines (rtl/mem/ddr_port.sv)
     output logic        ddr_req,
     output logic        ddr_we,
@@ -1289,6 +1297,7 @@ module at_machine #(
             .req(card_req && !vd_hit), .we(bus_write), .be(c_be), .wdata(wide ? data_out32 : {2{data_out}}),
             .done(s3_done), .rdata(s3_rdata),
             .irq(vga_irq),
+            .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
@@ -1373,6 +1382,10 @@ module at_machine #(
             assign m_axi_s_rready = 0;
         end
     end else begin : g_vga
+        assign vm_go = 0;
+        assign vm_row = 0;
+        assign vm_be = 0;
+        assign vm_wd = 0;
         ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
             .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),

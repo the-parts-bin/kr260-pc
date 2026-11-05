@@ -93,6 +93,10 @@ module tb_at #(
     wire [25:4] ddr_line;
     wire [15:0] ddr_wbe;
     wire [127:0] ddr_wdata, ddr_rdata;
+    wire        vm_go, vm_room;
+    wire [16:0] vm_row;
+    wire  [7:0] vm_be;
+    wire [63:0] vm_wd;
 
     // Reset through a register: logic that hangs combinationally off a
     // top-level input is evaluated again on every eval() (Verilator's input
@@ -119,6 +123,7 @@ module tb_at #(
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .ddr_req(ddr_req), .ddr_we(ddr_we), .ddr_line(ddr_line), .ddr_wbe(ddr_wbe),
         .ddr_wdata(ddr_wdata), .ddr_done(ddr_done), .ddr_rdata(ddr_rdata),
+        .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
         .speaker(speaker), .post_code(post_code), .halted(halted),
         .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
         .dbg_bhe_n(bhe_n)
@@ -175,6 +180,59 @@ module tb_at #(
         .araddr(araddr - 40'h0002000000), .arvalid(arvalid), .arready(arready),
         .rdata(rdata), .rvalid(rvalid), .rready(rready)
     );
+
+    // The S3's video memory in DDR: the mirror on a port and a memory of its
+    // own, compared now and then, when it is idle, with the UltraRAM
+    if (S3) begin : g_vm
+        wire vm_idle;
+        wire [39:0] v_awaddr;
+        wire [127:0] v_wdata;
+        wire [15:0] v_wstrb;
+        wire v_awvalid, v_awready, v_wvalid, v_wready, v_bvalid, v_bready;
+        s3_vram_mirror mirror (
+            .clk(clk), .rst(rst), .w_valid(vm_go), .room(vm_room), .w_row({2'b00, vm_row}),
+            .w_be(vm_be), .w_data(vm_wd), .idle(vm_idle), .base(40'h0007000000),
+            .m_axi_awaddr(v_awaddr), .m_axi_awlen(), .m_axi_awsize(), .m_axi_awburst(), .m_axi_awcache(),
+            .m_axi_awprot(), .m_axi_awvalid(v_awvalid), .m_axi_awready(v_awready),
+            .m_axi_wdata(v_wdata), .m_axi_wstrb(v_wstrb), .m_axi_wlast(), .m_axi_wvalid(v_wvalid),
+            .m_axi_wready(v_wready), .m_axi_bvalid(v_bvalid), .m_axi_bready(v_bready)
+        );
+        axi_mem #(.BYTES(4 << 20), .LATENCY(24), .POSTED(1)) mem (
+            .clk(clk), .rst(rst),
+            .awaddr(v_awaddr - 40'h0007000000), .awvalid(v_awvalid), .awready(v_awready),
+            .wdata(v_wdata), .wstrb(v_wstrb), .wvalid(v_wvalid), .wready(v_wready),
+            .bvalid(v_bvalid), .bready(v_bready),
+            .araddr(40'd0), .arvalid(1'b0), .arready(),
+            .rdata(), .rvalid(), .rready(1'b0)
+        );
+
+        int vm_tick = 0, vm_full = 0, vm_writes = 0;
+        always_ff @(posedge clk) begin
+            vm_tick <= vm_tick + 1;
+            if (!vm_room)
+                vm_full <= vm_full + 1;
+            if (vm_go)
+                vm_writes <= vm_writes + 1;
+            if (vm_tick >= (1 << 24) && vm_idle && !vm_go) begin
+                int bad;
+                logic [63:0] a, b;
+                bad = 0;
+                for (int r = 0; r < 131072; r++) begin
+                    a = m.g_s3.vga.vga.g_vram_et.vram[r];
+                    b = mem.mem[r / 2][64 * (r % 2) +: 64];
+                    if (a !== b) begin
+                        if (bad == 0)
+                            $display("vm: row %h: %h in UltraRAM, %h in DDR", r, a, b);
+                        bad++;
+                    end
+                end
+                $display("vm: %0d writes, %0d clocks without room, %0d rows differ", vm_writes, vm_full, bad);
+                vm_tick <= 0;
+            end
+        end
+    end else begin : g_no_vm
+        assign vm_room = 1;
+    end
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

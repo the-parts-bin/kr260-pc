@@ -58,6 +58,14 @@ module s3_trio64 #(
 
     output logic        irq,
 
+    // Every write of video memory, for the DDR's copy (s3_vram_mirror):
+    // nothing that writes starts without vm_room
+    output logic        vm_go,
+    output logic [16:0] vm_row,
+    output logic  [7:0] vm_be,
+    output logic [63:0] vm_wd,
+    input  wire         vm_room,
+
     // The raster
     output logic        ce,
     output logic        hs,
@@ -217,7 +225,7 @@ module s3_trio64 #(
                 // (the VGA's memory when the engine is not in an access of
                 // its own, it waiting meanwhile; the engine's registers any
                 // time)
-                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go)) begin
+                if (req && !done && (mmio_hit || eng_io || em_st == 0 && !eng_go && (!we || vm_room))) begin
                     c_we <= we;
                     c_lin <= lfb_hit;
                     c_wdata <= wdata;
@@ -296,7 +304,7 @@ module s3_trio64 #(
             // VGA (idle, or at the engine itself)
             case (em_st)
             2'd0:
-                if (em_req && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
+                if (em_req && (!em_we || vm_room) && (st == S_ENG || st == S_IDLE && !(req && !done && !mmio_hit && !eng_io))) begin
                     eng_go <= 1;
                     em_a_r <= em_a;
                     em_st <= 2'd1;
@@ -329,6 +337,7 @@ module s3_trio64 #(
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
         .irq(), .s3_map(s3_map), .s3_cfg(s3_cfg), .s3_bar_wr(cfg_wr && cfg_a == 8'h13), .s3_bar_d(cfg_wdata),
         .eng_go(eng_go), .eng_row(em_a_r[19:3]), .eng_be(eng_be), .eng_wd(em_wd), .eng_q(eng_q),
+        .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(v_dbg)

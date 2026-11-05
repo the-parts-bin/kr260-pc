@@ -130,6 +130,11 @@ module ega #(
     input  wire   [7:0] eng_be,
     input  wire  [63:0] eng_wd,
     output logic [63:0] eng_q,
+    // S3: every write of video memory, as the RAM has it (the DDR's copy)
+    output logic        vm_go,
+    output logic [16:0] vm_row,
+    output logic  [7:0] vm_be,
+    output logic [63:0] vm_wd,
 
     // The raster
     output logic        ce,             // dot clock enable
@@ -606,6 +611,10 @@ module ega #(
         wire [7:0] wr_be = e ? eng_be : !(mem_wr && mem_sel && !s3_oor) ? 8'h00 :
                            cpu_ram_a[0] ? {wr_en, 4'b0000} : {4'b0000, wr_en};
         wire [63:0] wr_q2 = e ? eng_wd : {wr_q, wr_q};
+        assign vm_go = S3 && wr_be != 0;
+        assign vm_row = row;
+        assign vm_be = wr_be;
+        assign vm_wd = wr_q2;
         always_ff @(posedge clk) begin
             for (int b = 0; b < 8; b++)
                 if (wr_be[b])
@@ -635,6 +644,10 @@ module ega #(
             disp_q <= vram[disp_a];
         assign disp_q64 = {32'd0, disp_q};
         assign eng_q = 0;
+        assign vm_go = 0;
+        assign vm_row = 0;
+        assign vm_be = 0;
+        assign vm_wd = 0;
     end
     endgenerate
     assign test_q = cpu_q;
