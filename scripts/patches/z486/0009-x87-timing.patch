@@ -1,0 +1,168 @@
+x87_timing: clocks of x87 operations by RDTSC, in 32-bit protected mode (the
+direct paths are not taken in real mode), written to the data port: a measure,
+not a pass or fail. The testbench with P5 and the x87: obj_dir_p5x;
+Z486_ENABLE_P5=1 Z486_ENABLE_X87=1 Z486_TESTBENCH=obj_dir_p5x/Vtb_protected_mode
+./test_protected_mode.py -v x87_timing
+
+diff --git a/tests/Makefile b/tests/Makefile
+index c3b5978..b2487f7 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -138,6 +138,12 @@ obj_dir_x87/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PRO
+ 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Build complete: obj_dir_x87/Vtb_protected_mode"
+ 
++# With the x87 too: timing x87 operations by RDTSC (x87_timing)
++obj_dir_p5x/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
++	cp -f ../*.hex .
++	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_p5x -GP5=1 -GENABLE_X87=1 --top-module tb_protected_mode \
++		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
++
+ # The P5 additions (CPUID, RDTSC, the MSRs): Z486_TESTBENCH=obj_dir_p5/Vtb_protected_mode
+ obj_dir_p5/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
+ 	@echo "Building P5 protected mode testbench with Verilator..."
+diff --git a/tests/programs/x87_timing.asm b/tests/programs/x87_timing.asm
+new file mode 100644
+index 0000000..a77f613
+--- /dev/null
++++ b/tests/programs/x87_timing.asm
+@@ -0,0 +1,114 @@
++; x87_timing.asm - clocks of x87 operations, by RDTSC: for each test, 64 copies
++; in a row, the count to the data port. Not a pass or fail test.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++%macro T 1+
++    cli
++    rdtsc
++    mov ebx, eax
++    %rep 64
++    %1
++    %endrep
++    rdtsc
++    sub eax, ebx
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++%macro B 0
++    cli
++    rdtsc
++    mov ebx, eax
++%endmacro
++%macro E 0
++    rdtsc
++    sub eax, ebx
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++%macro T3 0
++    B
++    %rep 32
++    fld dword [v]
++    fstp st0
++    %endrep
++    E
++%endmacro
++%macro T4 0
++    B
++    %rep 32
++    fld st0
++    fstp dword [w]
++    %endrep
++    E
++%endmacro
++%macro T5 0
++    B
++    %rep 32
++    fld st0
++    fstp st0
++    %endrep
++    E
++%endmacro
++%macro T7 0
++    B
++    %rep 32
++    fld st0
++    fstp qword [q]
++    %endrep
++    E
++%endmacro
++%macro T6 0
++    B
++    %rep 32
++    fmul st0, st1
++    fxch st1
++    %endrep
++    E
++%endmacro
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x3000
++    fninit
++    fld1
++    fld1
++    fld1
++    T nop
++    T fxch st1
++    T5
++    T3
++    T4
++    T fmul st0, st1
++    T fadd st0, st1
++    T7
++    T6
++    T mov eax, [v]
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B010000FFFF       ; 32-bit code, base 0x10000
++    dq 0x00CF93010000FFFF       ; 32-bit data, base 0x10000
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x10000
++align 8
++v: dd 1.2345
++w: dd 0
++q: dq 0
+diff --git a/tests/programs/x87_timing.json b/tests/programs/x87_timing.json
+new file mode 100644
+index 0000000..9272842
+--- /dev/null
++++ b/tests/programs/x87_timing.json
+@@ -0,0 +1,19 @@
++{
++  "asm": "x87_timing.asm",
++  "requires_p5": true,
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5
++}
