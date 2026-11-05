@@ -98,7 +98,7 @@ module tb_at #(
     wire [18:0] vm_row, vr_row;
     wire        vr_req, vr_done;
     wire [63:0] vr_q;
-    wire        sc_go, sc_cur, sc_bank, sc_wr, sc_cur_wr;
+    wire        sc_go, sc_cur, sc_bank, sc_wr, sc_cur_wr, sc_busy, sc_over;
     wire [21:4] sc_cur_line, sc_line;
     wire  [8:0] sc_beats, sc_a;
     wire [127:0] sc_d;
@@ -133,7 +133,8 @@ module tb_at #(
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
         .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
-        .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+        .sc_bank(sc_bank), .sc_busy(sc_busy), .sc_over(sc_over),
+        .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .speaker(speaker), .post_code(post_code), .halted(halted),
         .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
         .dbg_bhe_n(bhe_n)
@@ -234,7 +235,7 @@ module tb_at #(
         s3_scanout scan (
             .clk(clk), .rst(rst), .base(40'h0007000000),
             .go(sc_go), .cur(sc_cur), .cur_line(sc_cur_line), .line(sc_line), .beats(sc_beats),
-            .bank(sc_bank), .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d),
+            .bank(sc_bank), .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d), .busy(sc_busy), .over(sc_over),
             .m_axi_araddr(s_araddr), .m_axi_arlen(s_arlen), .m_axi_arsize(), .m_axi_arburst(),
             .m_axi_arcache(), .m_axi_arprot(), .m_axi_arvalid(s_arvalid), .m_axi_arready(s_arready),
             .m_axi_rdata(s_rdata), .m_axi_rlast(s_rlast), .m_axi_rvalid(s_rvalid), .m_axi_rready(s_rready)
@@ -285,6 +286,11 @@ module tb_at #(
                     end
                 end
                 $display("vm: %0d writes, %0d clocks without room, %0d rows differ", vm_writes, vm_full, bad);
+                $display("perf: L2 rd %0d/%0d wr %0d/%0d wb %0d stall %0d base %0d | model ddr %0d/%0d base %0d/%0d drop %0d | sc %0d late %0d over %0d",
+                         m.g_perf.perf.c[1], m.g_perf.perf.c[2], m.g_perf.perf.c[3], m.g_perf.perf.c[4],
+                         m.g_perf.perf.c[5], m.g_perf.perf.c[6], m.g_perf.perf.c[7],
+                         m.g_perf.perf.c[8], m.g_perf.perf.c[9], m.g_perf.perf.c[10], m.g_perf.perf.c[11],
+                         m.g_perf.perf.c[12], m.g_perf.perf.c[16], m.g_perf.perf.c[17], m.g_perf.perf.c[18]);
                 vm_tick <= 0;
             end
         end
@@ -296,6 +302,8 @@ module tb_at #(
         assign sc_a = 0;
         assign sc_cur_wr = 0;
         assign sc_d = 0;
+        assign sc_busy = 0;
+        assign sc_over = 0;
     end
 
     blk_mailbox mb (

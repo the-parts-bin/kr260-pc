@@ -261,6 +261,8 @@ module at_machine #(
     output logic [21:4] sc_line,
     output logic  [8:0] sc_beats,
     output logic        sc_bank,
+    input  wire         sc_busy,
+    input  wire         sc_over,
     input  wire         sc_wr,
     input  wire   [8:0] sc_a,
     input  wire         sc_cur_wr,
@@ -623,6 +625,25 @@ module at_machine #(
     logic [25:4] c_ddr_line;
     logic [15:0] c_ddr_wbe;
     logic [127:0] c_ddr_wdata, c_ddr_rdata;
+    logic        l2_look, l2_hit, l2_wb, l2_stall;
+    logic        sc_start;
+    logic        ram_ev;                // a cycle to the base memory
+    logic [19:4] ram_ev_a;
+    logic [31:0] mp_q;                  // the memory's counters (peek 0400h)
+    if (PCI) begin : g_perf
+        // (the base memory as a line in the top of the window, past the
+        // shadow RAM, for the model)
+        mem_perf perf (
+            .clk(clk), .rst(rst),
+            .l2_look(l2_look), .l2_hit(l2_hit), .l2_we(c_ddr_we), .l2_line(c_ddr_line),
+            .l2_wb(l2_wb), .l2_stall(l2_stall),
+            .conv(ram_ev), .conv_line(22'h3f4000 + 22'(ram_ev_a)),
+            .vm_noroom(!vm_room), .vr_req(vr_req), .sc_go(sc_go), .sc_start(sc_start),
+            .sc_busy(sc_busy), .sc_over(sc_over), .a(peek_addr[4:0]), .q(mp_q)
+        );
+    end else begin : g_no_perf
+        assign mp_q = 0;
+    end
     if (L2_SETS != 0) begin : g_l2
         l2_cache #(.AW(26), .SETS(L2_SETS)) l2 (
             .clk(clk), .rst(rst), .flush(1'b0),
@@ -630,9 +651,13 @@ module at_machine #(
             .wdata(c_ddr_wdata), .done(c_ddr_done), .rdata(c_ddr_rdata),
             .m_req(ddr_req), .m_we(ddr_we), .m_line(ddr_line), .m_wbe(ddr_wbe),
             .m_wdata(ddr_wdata), .m_done(ddr_done), .m_rdata(ddr_rdata),
-            .busy()
+            .busy(), .ev_look(l2_look), .ev_hit(l2_hit), .ev_wb(l2_wb), .ev_stall(l2_stall)
         );
     end else begin : g_no_l2
+        assign l2_look = 0;
+        assign l2_hit = 0;
+        assign l2_wb = 0;
+        assign l2_stall = 0;
         assign ddr_req = c_ddr_req;
         assign ddr_we = c_ddr_we;
         assign ddr_line = c_ddr_line;
@@ -756,6 +781,7 @@ module at_machine #(
         wide_ack <= 0;
         dbg_cyc <= 0;
         wr_now <= 0;
+        ram_ev <= 0;
         if (lb_tick && lb_left != 0)
             lb_left <= lb_left - 1'b1;
         if (cpu_rst) begin
@@ -772,6 +798,8 @@ module at_machine #(
             case (bs)
             B_IDLE:
                 if (bus_valid && bus_status != ST_HALT) begin
+                    ram_ev <= sel_ram;
+                    ram_ev_a <= maddr[19:4];
                     second <= 0;
                     two <= (is_io || sel_vga) && lo_en && hi_en && !io16;
                     w16 <= io16;
@@ -1102,6 +1130,7 @@ module at_machine #(
     assign peek_data = peek_addr[15:6] == 0 ? 32'(rtc_peek) : peek_addr[15:8] == 8'h01 ? 32'(vga_dbg) :
                        peek_addr[15:4] == 12'h020 ? 32'(vd_dbg) :
                        peek_addr[15:8] == 8'h03 ? vd_perf :
+                       peek_addr[15:8] == 8'h04 ? mp_q :
                        peek_addr[15:11] == 5'b00010 ? 32'(ne_dbg) :
                        peek_addr == 16'h0040 ? 32'(kbd_leds) :
                        peek_addr[15:14] != 0 || peek_addr == 16'h0041 || peek_addr == 16'h0042 ?
@@ -1316,7 +1345,7 @@ module at_machine #(
             .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
             .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
             .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
-            .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+            .sc_bank(sc_bank), .sc_start(sc_start), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
@@ -1413,6 +1442,7 @@ module at_machine #(
         assign sc_line = 0;
         assign sc_beats = 0;
         assign sc_bank = 0;
+        assign sc_start = 0;
         ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
             .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),

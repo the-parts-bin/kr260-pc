@@ -22,6 +22,8 @@ module s3_scanout #(
     output logic   [8:0] lb_a,
     output logic         cur_wr,
     output logic [127:0] data,
+    output logic         busy,
+    output logic         over,          // a go during a fetch: that line is lost
 
     output logic  [39:0] m_axi_araddr,
     output logic   [7:0] m_axi_arlen,
@@ -59,6 +61,8 @@ module s3_scanout #(
     assign lb_wr = st == S_DATA && m_axi_rvalid;
     assign cur_wr = st == S_CUR && m_axi_rvalid;
     assign data = m_axi_rdata;
+    assign busy = st != S_IDLE;
+    assign over = go && st != S_IDLE;
 
     always_ff @(posedge clk)
         if (rst) begin

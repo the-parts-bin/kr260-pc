@@ -151,6 +151,7 @@ module ega #(
     output logic [21:4] sc_line,
     output logic  [8:0] sc_beats,
     output logic        sc_bank,
+    output logic        sc_start,       // a clock a line
     input  wire         sc_wr,
     input  wire   [8:0] sc_a,
     input  wire         sc_cur_wr,
@@ -1306,6 +1307,7 @@ module ega #(
     assign sc_line = 18'(20'(sc_row) >> 2);
     assign sc_beats = !lb_on ? 9'd0 : sc_want > 10'd256 ? 9'd256 : 9'(sc_want);
     assign sc_bank = sc_fill;
+    assign sc_start = BIG && cclk && hc == htot;
 
     // ---------------------------------------------------------------------
     // Serialiser and attribute controller: per character, nine dots (EGA: a

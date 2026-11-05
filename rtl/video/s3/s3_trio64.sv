@@ -79,6 +79,7 @@ module s3_trio64 #(
     output logic [21:4] sc_line,
     output logic  [8:0] sc_beats,
     output logic        sc_bank,
+    output logic        sc_start,
     input  wire         sc_wr,
     input  wire   [8:0] sc_a,
     input  wire         sc_cur_wr,
@@ -379,7 +380,7 @@ module s3_trio64 #(
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd),
         .vr_req(v_vr_req), .vr_row(v_vr_row), .vr_q(vr_q), .vr_done(vr_done), .vr_wait(v_wait),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line), .sc_beats(sc_beats),
-        .sc_bank(sc_bank), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
+        .sc_bank(sc_bank), .sc_start(sc_start), .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(dbg_a), .dbg_q(v_dbg)

@@ -278,7 +278,7 @@ module pc_core (
     wire [21:4] sc_cur_line, sc_line;
     wire  [8:0] sc_beats;
 `ifdef PC_S3_BIG
-    wire        vm_room, vr_done, sc_wr, sc_cur_wr;
+    wire        vm_room, vr_done, sc_wr, sc_cur_wr, sc_busy, sc_over;
     wire [63:0] vr_q;
     wire  [8:0] sc_a;
     wire [127:0] sc_d;
@@ -305,7 +305,7 @@ module pc_core (
     s3_scanout vm_scanout (
         .clk(m_clk), .rst(vm_rst), .base(vm_base),
         .go(sc_go), .cur(sc_cur), .cur_line(sc_cur_line), .line(sc_line), .beats(sc_beats), .bank(sc_bank),
-        .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d),
+        .lb_wr(sc_wr), .lb_a(sc_a), .cur_wr(sc_cur_wr), .data(sc_d), .busy(sc_busy), .over(sc_over),
         .m_axi_araddr(m_axi_vs_araddr), .m_axi_arlen(m_axi_vs_arlen), .m_axi_arsize(m_axi_vs_arsize),
         .m_axi_arburst(m_axi_vs_arburst), .m_axi_arcache(m_axi_vs_arcache), .m_axi_arprot(m_axi_vs_arprot),
         .m_axi_arvalid(m_axi_vs_arvalid), .m_axi_arready(m_axi_vs_arready),
@@ -314,6 +314,7 @@ module pc_core (
     );
 `else
     wire        vm_room = 1'b1, vr_done = 1'b0, sc_wr = 1'b0, sc_cur_wr = 1'b0;
+    wire        sc_busy = 1'b0, sc_over = 1'b0;
     wire [63:0] vr_q = 64'd0;
     wire  [8:0] sc_a = 9'd0;
     wire [127:0] sc_d = 128'd0;
@@ -521,7 +522,7 @@ module pc_core (
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
         .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
         .sc_go(sc_go), .sc_cur(sc_cur), .sc_cur_line(sc_cur_line), .sc_line(sc_line),
-        .sc_beats(sc_beats), .sc_bank(sc_bank),
+        .sc_beats(sc_beats), .sc_bank(sc_bank), .sc_busy(sc_busy), .sc_over(sc_over),
         .sc_wr(sc_wr), .sc_a(sc_a), .sc_cur_wr(sc_cur_wr), .sc_d(sc_d),
         .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
         .ddr_wdata(m_ddr_wdata), .ddr_done(m_ddr_done), .ddr_rdata(m_ddr_rdata),

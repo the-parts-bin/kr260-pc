@@ -41,7 +41,14 @@ module l2_cache #(
     input  wire           m_done,
     input  wire   [127:0] m_rdata,
 
-    output logic          busy              // sweeping (after flush)
+    output logic          busy,             // sweeping (after flush)
+
+    // For the counters (mem_perf): a clock an access, was it a hit; a clock a
+    // write-back; waiting for DDR
+    output logic          ev_look,
+    output logic          ev_hit,
+    output logic          ev_wb,
+    output logic          ev_stall
 );
     localparam int IW = $clog2(SETS);
     localparam int TW = AW - 4 - IW;
@@ -109,6 +116,10 @@ module l2_cache #(
     logic [TW-1:0] vtag;
 
     assign busy = st == S_SWEEP;
+    assign ev_look = st == S_LOOK;
+    assign ev_hit = t0[TW+1] && t0[TW-1:0] == tag || t1[TW+1] && t1[TW-1:0] == tag;
+    assign ev_wb = st == S_WB && m_done;
+    assign ev_stall = st == S_WB || st == S_FILL;
     assign ridx = idx;
 
     always_ff @(posedge clk) begin
