@@ -13,7 +13,12 @@
 #   bs.sh vram NAME           the DDR copy of the S3's memory, to the host
 #   bs.sh state               what was found: ports, IOMMU, machine, disk space
 #   bs.sh send                everything so far to the host
+#
+# BS_DROP=DIR: a folder both sides see in place of HTTP, for a host the board
+# can't reach but which can reach it (pc-disk share, /run/pc-share/mnt/NAME): the
+# kit is read from it, results go to DIR/res.
 HOST=${HOST:-192.168.17.181}
+DROP=${BS_DROP:-}
 ROOT=${BS_ROOT:-}             # (a dry run elsewhere)
 D=$ROOT/data/pc/session
 RES=$D/res
@@ -26,8 +31,21 @@ mkdir -p "$RES"
 note() { echo "$(date +%T) $*" | tee -a "$RES/session.log"; }
 
 post() {                        # post FILE NAME
+	if [ -n "$DROP" ]; then
+		cp "$1" "$DROP/res/$2" || note "copy of $2 failed: stays in $1"
+		sync
+		return
+	fi
 	base64 "$1" > /tmp/bs.b64
 	wget -q -O - --post-file=/tmp/bs.b64 "http://$HOST:8766/$2" >/dev/null || note "post of $2 failed: stays in $1"
+}
+
+get() {
+	if [ -n "$DROP" ]; then
+		cp "$DROP/$1" "$1"
+	else
+		wget -q -O "$1" "http://$HOST:8765/$1"
+	fi
 }
 
 # A peek, past pc-run's polling of the same register (tools/board/peek.sh)
@@ -116,12 +134,12 @@ case $1 in
 install)
 	mkdir -p "$D" $ROOT/data/pc/machines $ROOT/data/pc/bitstreams
 	cd "$D" || exit 1
-	wget -q -O MANIFEST "http://$HOST:8765/MANIFEST" || { echo "no host at $HOST:8765"; exit 1; }
+	get MANIFEST || { echo "no host at $HOST:8765"; exit 1; }
 	while read -r sum name; do
 		if [ -f "$name" ] && [ "$(md5sum < "$name" | cut -d' ' -f1)" = "$sum" ]; then
 			continue
 		fi
-		wget -q -O "$name" "http://$HOST:8765/$name" || note "fetch of $name failed"
+		get "$name" || note "fetch of $name failed"
 		[ "$(md5sum < "$name" | cut -d' ' -f1)" = "$sum" ] || note "$name: wrong checksum"
 	done < MANIFEST
 	cp -f ./*.bin $ROOT/data/pc/bitstreams/
@@ -172,11 +190,11 @@ vram)
 	;;
 state) state ;;
 send)
-	tar czf /tmp/res.tgz -C "$RES" .
+	tar cf - -C "$RES" . | gzip > /tmp/res.tgz
 	post /tmp/res.tgz "session-$(date +%H%M%S).tgz"
 	note "sent"
 	;;
 *)
-	sed -n '2,16p' "$0"
+	sed -n '2,20p' "$0"
 	;;
 esac

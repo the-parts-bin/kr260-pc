@@ -196,8 +196,13 @@ cmd_unshare() {
 	rm -f "$SHARE_DIR/$n.img"
 	ksmbd_reload
 	sync
-	umount "$SHARE_DIR/mnt/$n" 2>/dev/null || { sleep 1; umount "$SHARE_DIR/mnt/$n"; } ||
+	# (still mounted: it stays marked as shared, or the PC would open it, two
+	# writers of one filesystem)
+	umount "$SHARE_DIR/mnt/$n" 2>/dev/null || { sleep 1; umount "$SHARE_DIR/mnt/$n"; } || {
+		echo "$path" > "$SHARE_DIR/$n.img"
+		ksmbd_reload
 		die "$SHARE_DIR/mnt/$n busy"
+	}
 	losetup -d "$(cat "$SHARE_DIR/$n.loop")"
 	rm -f "$SHARE_DIR/$n.loop"
 	rmdir "$SHARE_DIR/mnt/$n"

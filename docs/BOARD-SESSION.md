@@ -1,3 +1,48 @@
+# Board sessions
+
+## 2026-11-05: results
+
+Run unattended, by `bs.sh`, keys through pc-run. All figures from the board.
+
+| Gate | Result |
+|---|---|
+| A: HPC ports, 4 MB | **Passed.** S3HI 40h and all 0; S3SHOW no wrong pixel of 303,104, 4,096 of 4,096 in the cursor; the ports were already 128 bits, no IOMMU |
+| Windows 95, 1024 x 768, 64K colours | **Works**: a stable desktop, pixels 5:6:5, the lower half past 1 MB; Demo Room and the ATB demo over it |
+| Scanout | 0 late, 0 lost, in every workload |
+| B: 512 KB L2 | **Not now.** A gain of 3.15-3.64%, under 5%, in the band that needs a clean 100 MHz build |
+| C: 100.2 MHz | **Failed.** Doom 30.36 fps and the suite pass, but Second Reality hangs at its start. Default stays 85.9 MHz |
+
+| Workload (85.9 MHz) | L2 misses | Clocks in misses | Model misses | gain |
+|---|---|---|---|---|
+| Doom timedemo | 3.78% | 4.27% | 0.41% | 3.64% |
+| ATB demo (atbtv.exe) | 16.69% | 12.83% | 12.17% | 3.36% |
+| Demo Room | 4.47% | 3.70% | 0.63% | 3.15% |
+| Desktop, 64K colours, idle | 0.98% | 1.45% | 0.13% | 1.23% |
+| Second Reality (no sound, opening) | 0.00% | 0.00% | 0.00% | 0 |
+
+The ATB demo spends the most in misses but 512 KB hardly helps it: it streams. Second
+Reality was only its quiet opening, so the base memory's worst case is still unmeasured.
+
+Doom: 26.96 fps at 85.9 MHz (2134 gametics, 2770 realtics), 30.36 at 100.2 (2460); no
+hang. S3BENCH, clocks a pixel: FILL 3.75, TEXT 4.07, BLIT 5.13, FILLH 3.75, BLITH 7.83
+(simulation said 9.88; 8.26 at 100.2 MHz). Reads past 1 MB are rare: 61 a second on
+the desktop, 39 clocks each, so the wait for writes is not worth changing yet.
+
+The 100.2 MHz hang: `second` stops before its setup screen, twice of twice; the
+bitstream from before the 4 MB work does the same, 85.9 MHz never. No CPU bus cycles
+at all (LA, cpu set), IRQ0 still pulsing and not taken. So it is the clock, not the
+memory: the CPU stopped, or spinning in its cache with interrupts off.
+
+Not run: Windows 98 Setup (needs answers), non-interlaced 1024 x 768, the ATB demo's
+own frame counter (the `p` overlay did not show in the captures, so no comparison
+with its 4.03 fps), Demo Room's against its 21.
+
+Two things went wrong. `pc-disk unshare` cleared the shared mark before a failed
+umount, so the PC booted an image Linux had mounted: ScanDisk found it badly damaged.
+That was a copy (win95bench.img), and pc-disk is fixed in the repository, not yet on
+the SD card. And this host was on 10.37.205.x, from where the board can be reached but
+can't reach back: BS_DROP, a pc-disk share opened with gio, took the place of HTTP.
+
 # The next board session
 
 Board time is the scarce thing, so everything here is ready before the board is,

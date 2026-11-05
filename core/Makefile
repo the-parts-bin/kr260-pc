@@ -14,12 +14,12 @@ all: bitstream
 # MACHINE=pci-voodoo: the S3 and the Voodoo Graphics; otherwise
 # the XT: EXACT=1, the cycle-exact XT (docs/M2.md); EGA=1 or VGA=1: the EGA
 # or the VGA in place of the CGA (docs/M3.md). OSC_DIV: the machine clock in
-# multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). S3_MB=4:
-# the S3 with 4 MB, past the UltraRAM's in DDR (MACHINE=pci, pci-voodoo).
+# multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). S3_MB: the
+# S3's memory, 4 past the UltraRAM's in DDR (MACHINE=pci, pci-voodoo), or 1.
 # Changing any recreates the project.
 MACHINE ?= xt
 OSC_DIV ?= 4
-S3_MB ?= 1
+S3_MB ?= 4
 EXACT ?= 0
 EGA ?= 0
 VGA ?= 0
