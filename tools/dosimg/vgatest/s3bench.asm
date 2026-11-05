@@ -8,6 +8,9 @@
 ;         the driver's text: the CPU's loop included
 ;   BLIT  four 640 x 240 copies, the top half to the bottom (C0F3h,
 ;         FRGD_MIX 67h)
+;   FILLH four fills of 640 x 240 at line 2000, 1.2 MB in: past the UltraRAM
+;   BLITH four copies from there to line 2240, past 1 MB both (on 1 MB of
+;         memory, these wrap, and time the first 1 MB's)
 ; Unreal mode (FS: 4 GB) for the BAR, interrupts off.
         cpu 586
         org 100h
@@ -151,6 +154,36 @@
         mov ebx, 4 * 640 * 240
         call t_end
 
+        ; Past 1 MB: all 4096 lines
+        mov dword [fs:esi + 813Ch], ((4000h + 639) << 16) + 3000h + 4095
+        mov dword [fs:esi + 8134h], 00270007h
+        call t_start
+        mov cx, 4
+.fillh: mov ax, cx
+        mov ah, al
+        mov [fs:esi + 8124h], ax
+        mov dword [fs:esi + 8100h], 2000
+        mov dword [fs:esi + 8148h], (639 << 16) + 239
+        mov word [fs:esi + 8118h], 40B3h
+        call wait_idle
+        loop .fillh
+        mov dx, s_fillh
+        mov ebx, 4 * 640 * 240
+        call t_end
+
+        mov dword [fs:esi + 8134h], 00670007h
+        call t_start
+        mov cx, 4
+.blith: mov dword [fs:esi + 8100h], 2000
+        mov dword [fs:esi + 8108h], 2240
+        mov dword [fs:esi + 8148h], (639 << 16) + 239
+        mov word [fs:esi + 8118h], 0C0F3h
+        call wait_idle
+        loop .blith
+        mov dx, s_blith
+        mov ebx, 4 * 640 * 240
+        call t_end
+
         mov dx, s_end
         call puts
         call newline
@@ -238,4 +271,6 @@ tsc:    dd 0
 s_fill  db 'FILL ', 0
 s_text  db 'TEXT ', 0
 s_blit  db 'BLIT ', 0
+s_fillh db 'FILLH ', 0
+s_blith db 'BLITH ', 0
 s_end   db 'END', 0
