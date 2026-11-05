@@ -2089,8 +2089,11 @@ always_ff @(posedge clk) begin
             nmi_pending <= 1'b1;
 
         // INTR is level-sensitive: latch when asserted with IF=1
-        // intr_latch_inhibit prevents re-latching after CINTLA clears the latch
-        if (!intr)
+        // intr_latch_inhibit prevents re-latching after CINTLA clears the latch,
+        // until INTR falls or the entry's microcode is done: an 8259 keeps INT
+        // up through the acknowledge when a request of higher priority waits,
+        // and INT high then is that new request
+        if (!intr || i_rni)
             intr_latch_inhibit <= 1'b0;
         if (intr && EFLAGS[9] && !intr_latch_inhibit)
             intr_pending <= 1'b1;
