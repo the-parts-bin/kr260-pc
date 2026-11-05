@@ -652,7 +652,9 @@ module ega #(
             for (int b = 0; b < 8; b++)
                 if (ram_be[b])
                     vram[row[16:0]][b*8 +: 8] <= wr_q2[b*8 +: 8];
-            if (wr_be == 0)
+            // (the read exactly when no write: UltraRAM takes nothing else, and
+            // a write past 1 MB's read here is never looked at)
+            if (ram_be == 0)
                 cpu_row <= vram[row[16:0]];
             cpu_hi <= cpu_ram_a[0];
         end
