@@ -60,7 +60,7 @@ module s3_accel (
     // Video memory
     output logic        m_req,
     output logic        m_we,
-    output logic [19:0] m_a,
+    output logic [21:0] m_a,
     output logic  [7:0] m_be,
     output logic [63:0] m_wd,
     input  wire         m_ack,
@@ -162,21 +162,21 @@ module s3_accel (
     logic  [2:0] batch_i;               // E_BATCH: the batch of the transfer
     logic signed [12:0] sx, sy;         // pixels left in the row, rows left
     logic [11:0] cx, cy, dx, dy;        // source (or the position), destination
-    logic [19:0] pattern;               // the pattern's origin (bytes)
+    logic [21:0] pattern;               // the pattern's origin (bytes)
     logic [15:0] src_dat, dst_dat, old_dst;
-    logic [19:0] w_a;                   // the pixel's address
+    logic [21:0] w_a;                   // the pixel's address
     // The writes gathered into one row of video memory (8 bytes), written
     // when a pixel falls in another row, before a read of the row, and
     // before the engine waits or idles
     logic        wc_valid;
-    logic [19:3] wc_row;
+    logic [21:3] wc_row;
     logic  [7:0] wc_be;
     logic [63:0] wc_data;
     estate_t     ret;
     // The row last read (its pixels the next reads', in the command; the
     // gathered writes kept in it)
     logic        rc_valid;
-    logic [19:3] rc_row;
+    logic [21:3] rc_row;
     logic [63:0] rc_data;
     logic        px_wr;                 // (debug: a pixel written)
 
@@ -202,8 +202,8 @@ module s3_accel (
     endfunction
 
     // A pixel's byte address
-    function automatic logic [19:0] px_addr(logic [11:0] x, logic [11:0] y);
-        return 20'(y * pitch) + (px16 ? {7'd0, x, 1'b0} : {8'd0, x});
+    function automatic logic [21:0] px_addr(logic [11:0] x, logic [11:0] y);
+        return 22'(y * pitch) + (px16 ? {9'd0, x, 1'b0} : {10'd0, x});
     endfunction
 
     // The mixes (86Box's MIX_READ)
@@ -240,7 +240,7 @@ module s3_accel (
     wire [11:0] px_x = two ? dx : cx;
     wire [11:0] px_y = two ? dy : cy;
     // (the source: the position for BitBLT; for patterns, its 8 x 8 cell)
-    wire [19:0] src_a = op == 3'd7 ? pattern + px_addr({9'd0, cx[2:0]}, {9'd0, cy[2:0]}) : px_addr(cx, cy);
+    wire [21:0] src_a = op == 3'd7 ? pattern + px_addr({9'd0, cx[2:0]}, {9'd0, cy[2:0]}) : px_addr(cx, cy);
 
     // A pixel transfer's batches (86Box's s3_accel_out_pixtrans_w/_l):
     // {mono, the count, the data} for batch i of a transfer of n bytes
@@ -422,16 +422,16 @@ module s3_accel (
                 wc_be[a[2:0]] <= 1'b1; \
             end \
             wc_valid <= 1; \
-            wc_row <= (a[19:3]); \
+            wc_row <= (a[21:3]); \
             px_wr <= 1; \
         end
 
     // The pixel at address a of a row; a read the cached row has
-    function automatic logic [15:0] row_px(logic [63:0] row, logic [19:0] a);
+    function automatic logic [15:0] row_px(logic [63:0] row, logic [21:0] a);
         return px16 ? row[16 * a[2:1] +: 16] : {8'd0, row[8 * a[2:0] +: 8]};
     endfunction
-    function automatic logic rc_hit(logic [19:0] a);
-        return rc_valid && rc_row == a[19:3];
+    function automatic logic rc_hit(logic [21:0] a);
+        return rc_valid && rc_row == a[21:3];
     endfunction
 
     // The mixes that ignore the destination (0, 1, ~S, S): with all of the
@@ -548,7 +548,7 @@ module s3_accel (
                 if (!in_clip(px_x, px_y))
                     st <= E_NEXT;
                 else if (two && (vram_mask || ((mix_dat & mix_mask) != 0 ? frgd_mix[6:5] : bkgd_mix[6:5]) == 2'd3)) begin
-                    if (wc_valid && wc_row == src_a[19:3])
+                    if (wc_valid && wc_row == src_a[21:3])
                         `S3_FLUSH(E_PIX)
                     else begin
                     m_req <= !rc_hit(src_a);
@@ -566,7 +566,7 @@ module s3_accel (
                     px = row_px(m_req ? m_rd : rc_data, m_a);
                     if (m_req) begin
                         rc_valid <= 1;
-                        rc_row <= m_a[19:3];
+                        rc_row <= m_a[21:3];
                         rc_data <= m_rd;
                     end
                     m_req <= 0;
@@ -579,7 +579,7 @@ module s3_accel (
             E_DST:
                 // The source; the colour compare; the destination's read
                 // (the gathered row first, if it is the destination's)
-                if (need_dst && wc_valid && wc_row == px_addr(px_x, px_y)[19:3])
+                if (need_dst && wc_valid && wc_row == px_addr(px_x, px_y)[21:3])
                     `S3_FLUSH(E_DST)
                 else begin
                 logic [15:0] s;
@@ -596,12 +596,12 @@ module s3_accel (
                     st <= E_NEXT;       // (compare: not updated)
                 else if (!need_dst) begin
                     // (into the row at once when it is the one gathered)
-                    logic [19:0] a;
+                    logic [21:0] a;
                     a = px_addr(px_x, px_y);
                     old_dst <= 0;
                     dst_dat <= mix_fn(mix_f, s, 16'd0);
                     if ((draw || op == 3'd1) && !(op == 3'd1 && cmd[3] && cmd[2] && sy == 0) &&
-                        (!wc_valid || wc_row == a[19:3])) begin
+                        (!wc_valid || wc_row == a[21:3])) begin
                         `S3_GATHER(a, mix_fn(mix_f, s, 16'd0) & pmask)
                         st <= E_NEXT;
                     end else
@@ -619,7 +619,7 @@ module s3_accel (
                     px = row_px(m_req ? m_rd : rc_data, m_a) & pmask;
                     if (m_req) begin
                         rc_valid <= 1;
-                        rc_row <= m_a[19:3];
+                        rc_row <= m_a[21:3];
                         rc_data <= m_rd;
                     end
                     m_req <= 0;
@@ -632,7 +632,7 @@ module s3_accel (
                 // lines' last pixel off with CMD bit 2), into the row
                 if (!(draw || op == 3'd1) || op == 3'd1 && cmd[3] && cmd[2] && sy == 0)
                     st <= E_NEXT;
-                else if (wc_valid && wc_row != w_a[19:3])
+                else if (wc_valid && wc_row != w_a[21:3])
                     `S3_FLUSH(E_WR)
                 else begin
                     `S3_GATHER(w_a, ((dst_dat & wrt_mask) | (old_dst & ~wrt_mask)) & pmask)

@@ -85,6 +85,7 @@ module at_machine #(
     // docs/M7.md) in place of the ISA VGA; its BIOS the expansion ROM (the
     // option ROM the host loads at C0000, there only through its ROM BAR)
     parameter bit S3 = 0,
+    parameter int S3_MB = 1,            // its memory (4: past 1 MB in DDR, vm_*, vr_*)
     // A Sound Blaster 16 in place of the Pro (rtl/audio/sb_pro.sv), its
     // 16-bit DMA on channel 5 (the second 8237): on the 486
     parameter bit SB16 = CPU >= 486,
@@ -245,10 +246,14 @@ module at_machine #(
     // The S3's video memory, its writes for the copy in DDR
     // (rtl/video/s3/s3_vram_mirror.sv)
     output logic        vm_go,
-    output logic [16:0] vm_row,
+    output logic [18:0] vm_row,
     output logic  [7:0] vm_be,
     output logic [63:0] vm_wd,
     input  wire         vm_room,
+    output logic        vr_req,
+    output logic [18:0] vr_row,
+    input  wire  [63:0] vr_q,
+    input  wire         vr_done,
 
     // Extended memory in DDR (DDR_KB), 16-byte lines (rtl/mem/ddr_port.sv)
     output logic        ddr_req,
@@ -1288,7 +1293,7 @@ module at_machine #(
         // The S3 Trio64V+: the cycle's bytes (a doubleword, or a word on
         // its half)
         wire [3:0] c_be = wide ? bus_be : address[1] ? {hi_en, lo_en, 2'b00} : {2'b00, hi_en, lo_en};
-        s3_trio64 #(.CLK_HZ(14.31818e6 * OSC_DIV)) vga (
+        s3_trio64 #(.CLK_HZ(14.31818e6 * OSC_DIV), .S3_MB(S3_MB)) vga (
             .clk(clk), .rst(rst), .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
             .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
@@ -1298,6 +1303,7 @@ module at_machine #(
             .done(s3_done), .rdata(s3_rdata),
             .irq(vga_irq),
             .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+            .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)
         );
@@ -1386,6 +1392,8 @@ module at_machine #(
         assign vm_row = 0;
         assign vm_be = 0;
         assign vm_wd = 0;
+        assign vr_req = 0;
+        assign vr_row = 0;
         ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
             .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
@@ -1394,7 +1402,7 @@ module at_machine #(
             .mem_wr(m8_wr && !m8_wr_d), .mem_rd(m8_rd), .mem_lin(1'b0), .mem_a(m8_addr), .mem_wdata(wr_byte),
             .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
             .irq(vga_irq), .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
-            .eng_go(1'b0), .eng_row(17'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
+            .eng_go(1'b0), .mem_a_hi(2'd0), .vr_q(64'd0), .vr_done(1'b0), .eng_row(19'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
             .ce(vga_ce), .hs(vga_hs), .vs(vga_vs), .blank(vga_blank), .rgb(vga_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(),
             .dbg_a(peek_addr[7:0]), .dbg_q(vga_dbg)

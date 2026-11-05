@@ -13,6 +13,7 @@ module tb_at #(
     parameter int EXT_LIMIT_KB = 0,     // extended memory the machine has (0: EXT_KB + DDR_KB)
     parameter bit ET4000 = 0,           // the VGA with the ET4000's extensions
     parameter bit S3 = 0,               // the PCI board's S3 Trio64V+ in its place
+    parameter int S3_MB = 1,
     parameter bit LOCAL_BUS = CPU >= 386,   // the 386's and 486's memory on the local bus
     parameter int L2_SETS = CPU >= 386 ? 4096 : 0,  // their second-level cache
     parameter bit PCI = 0               // the PCI board (docs/M7.md)
@@ -94,7 +95,9 @@ module tb_at #(
     wire [15:0] ddr_wbe;
     wire [127:0] ddr_wdata, ddr_rdata;
     wire        vm_go, vm_room;
-    wire [16:0] vm_row;
+    wire [18:0] vm_row, vr_row;
+    wire        vr_req, vr_done;
+    wire [63:0] vr_q;
     wire  [7:0] vm_be;
     wire [63:0] vm_wd;
 
@@ -107,7 +110,7 @@ module tb_at #(
         rst_q <= rst;
 
     at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
-                 .DDR_KB(DDR_KB), .ET4000(ET4000), .S3(S3), .LOCAL_BUS(LOCAL_BUS),
+                 .DDR_KB(DDR_KB), .ET4000(ET4000), .S3(S3), .S3_MB(S3_MB), .LOCAL_BUS(LOCAL_BUS),
                  .L2_SETS(L2_SETS), .PCI(PCI)) m (
         .clk(clk), .rst(rst_q),
         .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
@@ -124,6 +127,7 @@ module tb_at #(
         .ddr_req(ddr_req), .ddr_we(ddr_we), .ddr_line(ddr_line), .ddr_wbe(ddr_wbe),
         .ddr_wdata(ddr_wdata), .ddr_done(ddr_done), .ddr_rdata(ddr_rdata),
         .vm_go(vm_go), .vm_row(vm_row), .vm_be(vm_be), .vm_wd(vm_wd), .vm_room(vm_room),
+        .vr_req(vr_req), .vr_row(vr_row), .vr_q(vr_q), .vr_done(vr_done),
         .speaker(speaker), .post_code(post_code), .halted(halted),
         .dbg_cyc(dbg_cyc), .dbg_status(status), .dbg_addr(addr24), .dbg_data(data16),
         .dbg_bhe_n(bhe_n)
@@ -185,25 +189,30 @@ module tb_at #(
     // own, compared now and then, when it is idle, with the UltraRAM
     if (S3) begin : g_vm
         wire vm_idle;
-        wire [39:0] v_awaddr;
-        wire [127:0] v_wdata;
+        wire [39:0] v_awaddr, v_araddr;
+        wire [127:0] v_wdata, v_rdata;
+        wire v_arvalid, v_arready, v_rvalid, v_rready;
         wire [15:0] v_wstrb;
         wire v_awvalid, v_awready, v_wvalid, v_wready, v_bvalid, v_bready;
         s3_vram_mirror mirror (
-            .clk(clk), .rst(rst), .w_valid(vm_go), .room(vm_room), .w_row({2'b00, vm_row}),
+            .clk(clk), .rst(rst), .w_valid(vm_go), .room(vm_room), .w_row(vm_row),
             .w_be(vm_be), .w_data(vm_wd), .idle(vm_idle), .base(40'h0007000000),
+            .rd_req(vr_req), .rd_row(vr_row), .rd_q(vr_q), .rd_done(vr_done),
             .m_axi_awaddr(v_awaddr), .m_axi_awlen(), .m_axi_awsize(), .m_axi_awburst(), .m_axi_awcache(),
             .m_axi_awprot(), .m_axi_awvalid(v_awvalid), .m_axi_awready(v_awready),
             .m_axi_wdata(v_wdata), .m_axi_wstrb(v_wstrb), .m_axi_wlast(), .m_axi_wvalid(v_wvalid),
-            .m_axi_wready(v_wready), .m_axi_bvalid(v_bvalid), .m_axi_bready(v_bready)
+            .m_axi_wready(v_wready), .m_axi_bvalid(v_bvalid), .m_axi_bready(v_bready),
+            .m_axi_araddr(v_araddr), .m_axi_arlen(), .m_axi_arsize(), .m_axi_arburst(), .m_axi_arcache(),
+            .m_axi_arprot(), .m_axi_arvalid(v_arvalid), .m_axi_arready(v_arready),
+            .m_axi_rdata(v_rdata), .m_axi_rvalid(v_rvalid), .m_axi_rready(v_rready)
         );
         axi_mem #(.BYTES(4 << 20), .LATENCY(24), .POSTED(1)) mem (
             .clk(clk), .rst(rst),
             .awaddr(v_awaddr - 40'h0007000000), .awvalid(v_awvalid), .awready(v_awready),
             .wdata(v_wdata), .wstrb(v_wstrb), .wvalid(v_wvalid), .wready(v_wready),
             .bvalid(v_bvalid), .bready(v_bready),
-            .araddr(40'd0), .arvalid(1'b0), .arready(),
-            .rdata(), .rvalid(), .rready(1'b0)
+            .araddr(v_araddr - 40'h0007000000), .arvalid(v_arvalid), .arready(v_arready),
+            .rdata(v_rdata), .rvalid(v_rvalid), .rready(v_rready)
         );
 
         int vm_tick = 0, vm_full = 0, vm_writes = 0;
@@ -232,6 +241,8 @@ module tb_at #(
         end
     end else begin : g_no_vm
         assign vm_room = 1;
+        assign vr_done = 0;
+        assign vr_q = 0;
     end
 
     blk_mailbox mb (

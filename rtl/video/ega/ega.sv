@@ -81,6 +81,7 @@ module ega #(
     parameter bit VGA = 0,
     parameter bit ET4000 = 0,           // (with VGA)
     parameter bit S3 = 0,               // (with VGA)
+    parameter int S3_MB = 1,            // S3: its memory (4: past 1 MB in DDR)
     parameter real CLK_HZ = 57.272727e6,    // clk (ET4000: its dot clocks)
     parameter logic [3:0] SWITCHES = 4'b1001    // EGA, enhanced colour monitor
 ) (
@@ -110,6 +111,7 @@ module ega #(
     input  wire         mem_rd,
     input  wire         mem_lin,
     input  wire  [19:0] mem_a,
+    input  wire   [1:0] mem_a_hi,       // S3: linear, bits 21-20
     input  wire   [7:0] mem_wdata,
     output logic  [7:0] mem_rdata,
     output logic        mem_sel,
@@ -126,15 +128,22 @@ module ega #(
     // S3: the graphics engine's access to video memory (eng_go a clock: the
     // row, its bytes to write, or none to read: eng_q the row a clock later)
     input  wire         eng_go,
-    input  wire  [16:0] eng_row,
+    input  wire  [18:0] eng_row,
     input  wire   [7:0] eng_be,
     input  wire  [63:0] eng_wd,
     output logic [63:0] eng_q,
     // S3: every write of video memory, as the RAM has it (the DDR's copy)
     output logic        vm_go,
-    output logic [16:0] vm_row,
+    output logic [18:0] vm_row,
     output logic  [7:0] vm_be,
     output logic [63:0] vm_wd,
+    // S3: a CPU read past 1 MB, of the DDR's copy (vr_req until vr_done;
+    // vr_wait: the read is not to be counted on meanwhile)
+    output logic        vr_req,
+    output logic [18:0] vr_row,
+    input  wire  [63:0] vr_q,
+    input  wire         vr_done,
+    output logic        vr_wait,
 
     // The raster
     output logic        ce,             // dot clock enable
@@ -278,7 +287,7 @@ module ega #(
             et_crtc3f <= 0;
             for (int i = 0; i < 64; i++)
                 s3_cr[i] <= 0;
-            s3_cr[6'h06] <= 8'hde;      // CR36: PCI, 1 MB (the straps)
+            s3_cr[6'h06] <= S3_MB == 4 ? 8'h1e : 8'hde; // CR36: PCI, 4 or 1 MB (the straps)
             s3_cr[6'h07] <= 8'he5;      // CR37
             s3_cr[6'h23] <= 8'h08;      // CR53: (the Trio64V+'s new MMIO on)
             for (int i = 8; i < 32; i++)
@@ -482,7 +491,8 @@ module ega #(
     // CPU memory: the mapping
 
     // Plane offsets: 16 bits, 18 with the ET4000's and the S3's 256K planes
-    localparam int VA = ET4000 || S3 ? 18 : 16;
+    localparam bit BIG = S3 && S3_MB > 1;
+    localparam int VA = BIG ? 20 : ET4000 || S3 ? 18 : 16;
     // S3: the enhanced modes (CR3A bit 4); the bank, with CR31 bit 0 or
     // in them; CR31 bit 3: the window at A0000, 64K; a linear framebuffer
     // access takes chain 4's mapping
@@ -493,7 +503,7 @@ module ega #(
     wire       c4 = chain4 || lin;
     logic [VA-1:0] cpu_off;             // where the data goes or comes from
     logic [VA-1:0] latch_off;           // where reads load the latches
-    // S3: past the 1 MB (the bank's high bits): nothing there, as on a 1 MB
+    // S3: past its memory (the bank's high bits): nothing there, as on a real
     // card (writes go nowhere, reads give FFh); the BIOS sizes the memory by
     // a bank's contents
     logic          s3_oor;
@@ -510,7 +520,8 @@ module ega #(
         cpu_off = VA'(cpu_map[1] ? {1'b0, mem_a[14:0]} : mem_a[15:0]);
         latch_off = cpu_off;
         if (VGA) begin
-            logic [17:0] c18, l18;
+            logic [19:0] ca, la;
+            logic [20:0] bk_c, bk_l;
             logic  [3:0] seg;
             // Writes: odd/even by the sequencer; reads by the graphics
             // controller; chain 4 for both
@@ -521,33 +532,35 @@ module ega #(
             // ET4000: the segment (the write one for writes, the read one
             // for reads and the latches)
             seg = mem_wr ? et_seg[3:0] : et_seg[7:4];
-            c18 = {seg[1:0], 16'(cpu_off)};
-            l18 = {et_seg[5:4], 16'(latch_off)};
+            ca = {seg[1:0], 16'(cpu_off)};
+            la = {et_seg[5:4], 16'(latch_off)};
             if (chain4) begin                   // the linear byte system
-                c18 = {seg, mem_a[15:2]};
-                l18 = {et_seg[7:4], mem_a[15:2]};
+                ca = {seg, mem_a[15:2]};
+                la = {et_seg[7:4], mem_a[15:2]};
             end
             if (ET4000) begin
-                cpu_off = VA'(c18);
-                latch_off = VA'(l18);
+                cpu_off = VA'(ca);
+                latch_off = VA'(la);
             end
             // S3: the bank, 64K of video memory: the byte address's (chain
             // 4) or 16K plane offsets; linear: the offset's
             if (S3) begin
                 if (lin) begin
-                    c18 = mem_a[19:2];
-                    l18 = c18;
+                    ca = {BIG ? mem_a_hi : 2'd0, mem_a[19:2]};
+                    la = ca;
                 end else if (chain4) begin
-                    c18 = {s3_bk[3:0], mem_a[15:2]};
-                    l18 = c18;
-                    s3_oor = s3_bk[6:4] != 0;
+                    ca = {BIG ? s3_bk[5:4] : 2'd0, s3_bk[3:0], mem_a[15:2]};
+                    la = ca;
+                    s3_oor = BIG ? s3_bk[6] : s3_bk[6:4] != 0;
                 end else begin
-                    c18 = 18'(cpu_off[15:0]) + {s3_bk[3:0], 14'd0};
-                    s3_oor = ({3'd0, cpu_off[15:0]} + {s3_bk, 14'd0}) >= 21'h40000;
-                    l18 = 18'(latch_off[15:0]) + {s3_bk[3:0], 14'd0};
+                    bk_c = 21'(cpu_off[15:0]) + {s3_bk, 14'd0};
+                    bk_l = 21'(latch_off[15:0]) + {s3_bk, 14'd0};
+                    ca = BIG ? bk_c[19:0] : {2'd0, bk_c[17:0]};
+                    la = BIG ? bk_l[19:0] : {2'd0, bk_l[17:0]};
+                    s3_oor = bk_c >= (BIG ? 21'h100000 : 21'h40000);
                 end
-                cpu_off = VA'(c18);
-                latch_off = VA'(l18);
+                cpu_off = VA'(ca);
+                latch_off = VA'(la);
             end
         end else begin
             if (chain_oe)
@@ -596,7 +609,8 @@ module ega #(
     logic [31:0] cpu_q, disp_q;
     logic [63:0] disp_q64;              // ET4000: the whole row (two addresses)
     logic [VA-1:0] disp_a;
-    logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read
+    logic [1:0]  rd_st;                 // read: 1 data read, 2 latch read, 3 DDR's row
+    logic        rd_big;                // read: the row is DDR's
     wire  [VA-1:0] cpu_ram_a = test_en ? VA'(test_a) : rd_st == 2'd1 ? latch_off : cpu_off;
     generate
     if (ET4000 || S3) begin : g_vram_et
@@ -607,28 +621,32 @@ module ega #(
         // (UltraRAM: byte writes, no read in a write's cycle; S3: the
         // graphics engine's accesses on the same port, between the CPU's)
         wire        e = S3 && eng_go;
-        wire [16:0] row = e ? eng_row : cpu_ram_a[17:1];
+        wire [19:0] cpu_w = 20'(cpu_ram_a);
+        wire [18:0] row = e ? eng_row : cpu_w[19:1];
         wire [7:0] wr_be = e ? eng_be : !(mem_wr && mem_sel && !s3_oor) ? 8'h00 :
                            cpu_ram_a[0] ? {wr_en, 4'b0000} : {4'b0000, wr_en};
         wire [63:0] wr_q2 = e ? eng_wd : {wr_q, wr_q};
+        // (past 1 MB only DDR has it)
+        wire [7:0] ram_be = row[18:17] == 0 ? wr_be : 8'h00;
         assign vm_go = S3 && wr_be != 0;
         assign vm_row = row;
         assign vm_be = wr_be;
         assign vm_wd = wr_q2;
         always_ff @(posedge clk) begin
             for (int b = 0; b < 8; b++)
-                if (wr_be[b])
-                    vram[row][b*8 +: 8] <= wr_q2[b*8 +: 8];
+                if (ram_be[b])
+                    vram[row[16:0]][b*8 +: 8] <= wr_q2[b*8 +: 8];
             if (wr_be == 0)
-                cpu_row <= vram[row];
+                cpu_row <= vram[row[16:0]];
             cpu_hi <= cpu_ram_a[0];
         end
         assign eng_q = cpu_row;
+        wire [63:0] rd_row = BIG && rd_big ? vr_q : cpu_row;
         always_ff @(posedge clk) begin
             disp_row <= vram[disp_a[17:1]];
             disp_hi <= disp_a[0];
         end
-        assign cpu_q = cpu_hi ? cpu_row[63:32] : cpu_row[31:0];
+        assign cpu_q = cpu_hi ? rd_row[63:32] : rd_row[31:0];
         assign disp_q = disp_hi ? disp_row[63:32] : disp_row[31:0];
         assign disp_q64 = disp_row;
     end else begin : g_vram
@@ -638,7 +656,7 @@ module ega #(
                 for (int p = 0; p < 4; p++)
                     if (wr_en[p])
                         vram[cpu_ram_a][p*8 +: 8] <= wr_q[p*8 +: 8];
-            cpu_q <= vram[cpu_ram_a];
+            cpu_q <= vram[16'(cpu_ram_a)];
         end
         always_ff @(posedge clk)
             disp_q <= vram[disp_a];
@@ -657,6 +675,9 @@ module ega #(
     // one plane (odd/even: the pair's plane by A0, chain 4: by A1-A0), read
     // mode 1 the colour compare
     logic       rd_lvl;
+    wire [19:0] cpu_ram_w = 20'(cpu_ram_a);
+    wire        cpu_ram_big = cpu_ram_w[19:18] != 0;
+    assign vr_wait = rd_st == 2'd3;
     logic       rd_oor;
     logic [1:0] rd_a;
     always_ff @(posedge clk) begin
@@ -667,6 +688,17 @@ module ega #(
                 rd_st <= 2'd1;
                 rd_a <= mem_a[1:0];
                 rd_oor <= s3_oor;
+                if (BIG && cpu_ram_big && !s3_oor) begin
+                    rd_st <= 2'd3;
+                    vr_req <= 1;
+                    vr_row <= 19'(20'(cpu_ram_a) >> 1);
+                end
+            end
+        2'd3:
+            if (vr_done) begin
+                vr_req <= 0;
+                rd_big <= 1;
+                rd_st <= 2'd1;
             end
         2'd1: begin
             // cpu_q: the data's address
@@ -686,7 +718,7 @@ module ega #(
                 mem_rdata <= rd_oor ? 8'hff : cpu_q[{plane, 3'b000} +: 8];
             rd_st <= 2'd2;
         end
-        default: begin
+        2'd2: begin
             // cpu_q: the latches' address
             logic [7:0] diff;
             diff = 0;
@@ -697,10 +729,14 @@ module ega #(
             if (read_mode)
                 mem_rdata <= rd_oor ? 8'hff : ~diff;
             rd_st <= 2'd0;
+            rd_big <= 0;
         end
         endcase
-        if (rst)
+        if (rst) begin
             rd_st <= 0;
+            rd_big <= 0;
+            vr_req <= 0;
+        end
     end
 
     // ---------------------------------------------------------------------

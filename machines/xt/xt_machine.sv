@@ -823,7 +823,7 @@ module xt_machine #(
             .mem_lin(1'b0), .mem_a(cyc_addr), .mem_wdata(EXACT_CPU ? wr_data_x : wr_data),
             .mem_rdata(ega_mem_q), .mem_sel(ega_mem_sel),
             .irq(ega_irq), .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
-            .eng_go(1'b0), .eng_row(17'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
+            .eng_go(1'b0), .mem_a_hi(2'd0), .vr_q(64'd0), .vr_done(1'b0), .eng_row(19'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
             .ce(c_ce), .hs(c_hs), .vs(c_vs), .blank(c_blank), .rgb(c_rgb),
             .test_en(1'b0), .test_a(16'd0), .test_q(), .dbg_a(8'd0), .dbg_q()
         );

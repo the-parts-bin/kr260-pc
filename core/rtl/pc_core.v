@@ -419,6 +419,7 @@ module pc_core (
         .m_blk_err(m_blk_err), .m_blk_idle(m_blk_idle), .m_blk_addr(m_blk_addr),
         .m_blk_we(m_blk_we), .m_blk_wdata(m_blk_wdata), .m_blk_rdata(m_blk_rdata),
         .vm_go(), .vm_row(), .vm_be(), .vm_wd(), .vm_room(1'b1),
+        .vr_req(), .vr_row(), .vr_q(64'd0), .vr_done(1'b0),
         .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
         .ddr_wdata(m_ddr_wdata), .ddr_done(m_ddr_done), .ddr_rdata(m_ddr_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),

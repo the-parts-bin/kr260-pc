@@ -6,7 +6,8 @@
 // order: a CPU clearing video memory comes faster than one line's round trip
 // (waiting for each one cost 1.6% of a simulated boot at 12 clocks' latency;
 // posted, at 24, the queue never filled).
-// idle: all of them answered, so a read now sees them.
+// idle: all of them answered. A read (rd_req until rd_done, a row) sends what is
+// gathered, waits for idle, so it sees every write before it.
 //
 // A write in the VGA can't wait once it has started, so every w_valid is taken:
 // room says whether to start one, with SLACK places left for those already on
@@ -31,6 +32,11 @@ module s3_vram_mirror #(
     input  wire   [63:0] w_data,
     output logic         idle,
 
+    input  wire          rd_req,
+    input  wire [AW-1:3] rd_row,
+    output logic  [63:0] rd_q,
+    output logic         rd_done,
+
     // The window in the PS's address space (0: not set, nothing goes out)
     input  wire   [39:0] base,
 
@@ -48,7 +54,18 @@ module s3_vram_mirror #(
     output logic         m_axi_wvalid,
     input  wire          m_axi_wready,
     input  wire          m_axi_bvalid,
-    output logic         m_axi_bready
+    output logic         m_axi_bready,
+    output logic  [39:0] m_axi_araddr,
+    output logic   [7:0] m_axi_arlen,
+    output logic   [2:0] m_axi_arsize,
+    output logic   [1:0] m_axi_arburst,
+    output logic   [3:0] m_axi_arcache,
+    output logic   [2:0] m_axi_arprot,
+    output logic         m_axi_arvalid,
+    input  wire          m_axi_arready,
+    input  wire  [127:0] m_axi_rdata,
+    input  wire          m_axi_rvalid,
+    output logic         m_axi_rready
 );
     localparam int LW = AW - 4;
     localparam int W = LW + 16 + 128;
@@ -86,7 +103,7 @@ module s3_vram_mirror #(
     wire  [127:0] w_d128 = {r_data, r_data};
     wire          w_other = g_valid && g_line != w_line;
     wire          w_fire = r_valid;
-    wire          time_up = g_valid && !r_valid && 5'(IDLE - 1) == g_wait && !q_full;
+    wire          time_up = g_valid && !r_valid && (5'(IDLE - 1) == g_wait || rd_req) && !q_full;
     wire          push = (w_fire && w_other) || time_up;
 
     logic [127:0] merged;
@@ -168,7 +185,54 @@ module s3_vram_mirror #(
             in_flight <= in_flight + 6'(send && on) - 6'(answer);
         end
 
-    assign idle = !r_valid && !g_valid && q_empty && !have && in_flight == 0;
+    assign idle = !r_valid && !g_valid && q_empty && !have && in_flight == 0
+                  && !m_axi_awvalid && !m_axi_wvalid;
+
+    // A read, one at a time
+    assign m_axi_arlen = 0;
+    assign m_axi_arsize = 3'd4;
+    assign m_axi_arburst = 2'b01;
+    assign m_axi_arcache = 4'b0011;
+    assign m_axi_arprot = 3'b000;
+
+    typedef enum logic [1:0] { R_IDLE, R_DATA, R_END } rstate_t;
+    rstate_t rst_st;
+    always_ff @(posedge clk) begin
+        rd_done <= 0;
+        if (rst) begin
+            rst_st <= R_IDLE;
+            m_axi_arvalid <= 0;
+            m_axi_rready <= 0;
+        end else
+            case (rst_st)
+            R_IDLE:
+                if (rd_req) begin
+                    if (!on) begin
+                        rd_q <= '1;
+                        rd_done <= 1;
+                        rst_st <= R_END;
+                    end else if (idle) begin
+                        m_axi_araddr <= base + {{(40 - AW){1'b0}}, rd_row[AW-1:4], 4'h0};
+                        m_axi_arvalid <= 1;
+                        m_axi_rready <= 1;
+                        rst_st <= R_DATA;
+                    end
+                end
+            R_DATA: begin
+                if (m_axi_arready)
+                    m_axi_arvalid <= 0;
+                if (m_axi_rvalid) begin
+                    m_axi_rready <= 0;
+                    rd_q <= rd_row[3] ? m_axi_rdata[127:64] : m_axi_rdata[63:0];
+                    rd_done <= 1;
+                    rst_st <= R_END;
+                end
+            end
+            default:                    // (the asker drops rd_req after rd_done)
+                if (!rd_req)
+                    rst_st <= R_IDLE;
+            endcase
+    end
 endmodule
 
 `default_nettype wire
