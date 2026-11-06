@@ -702,14 +702,15 @@ PCI_BIOS ?= $(abspath $(ROOT)/tools/seabios/out/bios.bin)
 S3_BIOS ?= $(CACHE)/roms/s3-trio64vp-phoenix.rom
 PCI_MS ?= 20000
 PCI_S3_MB ?= 4
+PCI_OSC_DIV ?= 4
 obj/pci/Vtb_at: $(Z486)/boards/common/rtl_sources.f $(Z486_RTL) $(AT_RTL) $(XT_RTL) at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) | $(VERILATOR_NEW)
 	mkdir -p obj/pci
 	cp $(Z486_ROMS) obj/pci/
 	$(VERILATOR_NEW) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE -Wno-PINMISSING \
 		-Wno-UNDRIVEN -Wno-UNUSEDGENVAR -Wno-SYNCASYNCNET -Wno-MULTITOP -Wno-fatal \
 		-I$(SPK286)/rtl -I$(Z486) -I$(Z486)/x87 $(XT_INC) -GCPU=486 -GCPU_MHZ=16.0 -GEXT_KB=0 -GDDR_KB=15360 \
-		-GS3=1 -GS3_MB=$(PCI_S3_MB) -GPCI=1 \
-		-CFLAGS "-std=c++23 -DTB_AT -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/pci \
+		-GS3=1 -GS3_MB=$(PCI_S3_MB) -GOSC_DIV=$(PCI_OSC_DIV) -GPCI=1 \
+		-CFLAGS "-std=c++23 -DTB_AT -DTB_OSC_DIV=$(PCI_OSC_DIV) -I$(abspath $(ROOT)/sw/pc-run)" $(TB_SNAP) --top-module tb_at -Mdir obj/pci \
 		$(filter %_pkg.sv,$(Z486_RTL)) $(filter-out %.svh,$(AT_RTL) $(XT_RTL)) $(filter-out %_pkg.sv,$(Z486_RTL)) \
 		at/tb_at.sv xt/tb_xt.cpp $(TB_AT_CPP) -o Vtb_at
 

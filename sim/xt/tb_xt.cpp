@@ -99,7 +99,10 @@ using Vtb_xt = Vtb_at;
 
 namespace {
 
-constexpr double CLK_HZ = 4 * 14318180.0;   // xt_machine OSC_DIV = 4
+#ifndef TB_OSC_DIV
+#define TB_OSC_DIV 4
+#endif
+constexpr double CLK_HZ = TB_OSC_DIV * 14318180.0;  // the machine's OSC_DIV
 constexpr int FW = 1024, FH = 400;      // frame canvas (350-line EGA modes too)
 
 struct Machine {

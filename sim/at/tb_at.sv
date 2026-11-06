@@ -14,6 +14,7 @@ module tb_at #(
     parameter bit ET4000 = 0,           // the VGA with the ET4000's extensions
     parameter bit S3 = 0,               // the PCI board's S3 Trio64V+ in its place
     parameter int S3_MB = 1,
+    parameter int OSC_DIV = 4,
     parameter bit LOCAL_BUS = CPU >= 386,   // the 386's and 486's memory on the local bus
     parameter int L2_SETS = CPU >= 386 ? 4096 : 0,  // their second-level cache
     parameter bit PCI = 0               // the PCI board (docs/M7.md)
@@ -113,7 +114,7 @@ module tb_at #(
     always_ff @(posedge clk)
         rst_q <= rst;
 
-    at_machine #(.CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
+    at_machine #(.OSC_DIV(OSC_DIV), .CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
                  .DDR_KB(DDR_KB), .ET4000(ET4000), .S3(S3), .S3_MB(S3_MB), .LOCAL_BUS(LOCAL_BUS),
                  .L2_SETS(L2_SETS), .PCI(PCI)) m (
         .clk(clk), .rst(rst_q),
@@ -305,6 +306,26 @@ module tb_at #(
         assign sc_busy = 0;
         assign sc_over = 0;
     end
+
+    // SECOND.EXE's trap frames (docs/BOARD-SESSION.md): flags at BD8Ah, then CS
+    // at BD88h. On the board at 100.2 MHz one of these went elsewhere
+    logic [31:0] w_last = 0, w_addr = 0;
+    logic        w_seen = 0;
+    int          w_frames = 0, w_stray = 0;
+    wire         w_now = m.bus_valid && m.bus_write;
+    always_ff @(posedge clk)
+        if (w_now && m.address[31:0] != w_addr) begin
+            w_addr <= m.address[31:0];
+            if (w_addr[23:1] == 23'h5ec5) begin         // BD8Ah
+                w_frames <= w_frames + 1;
+                if (m.address[23:1] != 23'h5ec4 && w_stray < 40) begin
+                    w_stray <= w_stray + 1;
+                    $display("stray: frame %0d: after BD8A the write went to %h", w_frames, m.address);
+                end
+                if (w_frames % 100000 == 0)
+                    $display("frames: %0d", w_frames);
+            end
+        end
 
     blk_mailbox mb (
         .clk(clk), .rst(rst),

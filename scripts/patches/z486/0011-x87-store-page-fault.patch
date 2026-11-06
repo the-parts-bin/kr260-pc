@@ -1,0 +1,2188 @@
+diff --git a/tests/programs/x87_pf_env.asm b/tests/programs/x87_pf_env.asm
+new file mode 100644
+index 0000000..1b3d1eb
+--- /dev/null
++++ b/tests/programs/x87_pf_env.asm
+@@ -0,0 +1,96 @@
++; An FNSTENV into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fld1
++    call unmap
++fault_op:
++    fnstenv [edx]
++    fldcw [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3000
++    jne fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_env.json b/tests/programs/x87_pf_env.json
+new file mode 100644
+index 0000000..ed82821
+--- /dev/null
++++ b/tests/programs/x87_pf_env.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_env.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_fst_m64.asm b/tests/programs/x87_pf_fst_m64.asm
+new file mode 100644
+index 0000000..bac0a4d
+--- /dev/null
++++ b/tests/programs/x87_pf_fst_m64.asm
+@@ -0,0 +1,104 @@
++; An FST m64 (no pop) into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fst qword [REF]
++    call unmap
++fault_op:
++    fst qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3000
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_fst_m64.json b/tests/programs/x87_pf_fst_m64.json
+new file mode 100644
+index 0000000..3a649ce
+--- /dev/null
++++ b/tests/programs/x87_pf_fst_m64.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_fst_m64.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_ld_i64.asm b/tests/programs/x87_pf_ld_i64.asm
+new file mode 100644
+index 0000000..afae9ca
+--- /dev/null
++++ b/tests/programs/x87_pf_ld_i64.asm
+@@ -0,0 +1,96 @@
++; An FILD m64 from a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 0
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    mov dword [PAGE], 0x54442d18
++    mov dword [PAGE + 4], 0x400921fb
++    mov dword [PAGE + 8], 0x00004000
++    call unmap
++fault_op:
++    fild qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_ld_i64.json b/tests/programs/x87_pf_ld_i64.json
+new file mode 100644
+index 0000000..381c7a9
+--- /dev/null
++++ b/tests/programs/x87_pf_ld_i64.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_ld_i64.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_ld_m64.asm b/tests/programs/x87_pf_ld_m64.asm
+new file mode 100644
+index 0000000..09fd209
+--- /dev/null
++++ b/tests/programs/x87_pf_ld_m64.asm
+@@ -0,0 +1,97 @@
++; An FLD m64 from a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 0
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    mov dword [PAGE], 0x54442d18
++    mov dword [PAGE + 4], 0x400921fb
++    mov dword [PAGE + 8], 0x00004000
++    call unmap
++fault_op:
++    fld qword [edx]
++    fstp qword [REF]
++    cmp dword [REF], 0x54442d18
++    jne fail
++    cmp dword [REF + 4], 0x400921fb
++    jne fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_ld_m64.json b/tests/programs/x87_pf_ld_m64.json
+new file mode 100644
+index 0000000..1d0023c
+--- /dev/null
++++ b/tests/programs/x87_pf_ld_m64.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_ld_m64.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_ldenv.asm b/tests/programs/x87_pf_ldenv.asm
+new file mode 100644
+index 0000000..82bb47c
+--- /dev/null
++++ b/tests/programs/x87_pf_ldenv.asm
+@@ -0,0 +1,93 @@
++; An FLDENV from a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 0
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fnstenv [PAGE]
++    call unmap
++fault_op:
++    fldenv [edx]
++    fnstsw ax
++    and ax, 0x3800
++    jnz fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_ldenv.json b/tests/programs/x87_pf_ldenv.json
+new file mode 100644
+index 0000000..421ad25
+--- /dev/null
++++ b/tests/programs/x87_pf_ldenv.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_ldenv.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_rstor.asm b/tests/programs/x87_pf_rstor.asm
+new file mode 100644
+index 0000000..cb0021e
+--- /dev/null
++++ b/tests/programs/x87_pf_rstor.asm
+@@ -0,0 +1,95 @@
++; An FRSTOR from a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 0
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fnsave [PAGE]
++    call unmap
++fault_op:
++    frstor [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_rstor.json b/tests/programs/x87_pf_rstor.json
+new file mode 100644
+index 0000000..52e405f
+--- /dev/null
++++ b/tests/programs/x87_pf_rstor.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_rstor.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_sav.asm b/tests/programs/x87_pf_sav.asm
+new file mode 100644
+index 0000000..ad778d0
+--- /dev/null
++++ b/tests/programs/x87_pf_sav.asm
+@@ -0,0 +1,94 @@
++; An FNSAVE into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fld1
++    call unmap
++fault_op:
++    fnsave [edx]
++    fnstsw ax
++    and ax, 0x3800
++    jnz fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_sav.json b/tests/programs/x87_pf_sav.json
+new file mode 100644
+index 0000000..f69795c
+--- /dev/null
++++ b/tests/programs/x87_pf_sav.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_sav.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_bcd.asm b/tests/programs/x87_pf_st_bcd.asm
+new file mode 100644
+index 0000000..697ad83
+--- /dev/null
++++ b/tests/programs/x87_pf_st_bcd.asm
+@@ -0,0 +1,105 @@
++; An FBSTP into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fld1
++    faddp
++    fld st0
++    fbstp tword [REF]
++    call unmap
++fault_op:
++    fbstp tword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x0000
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_bcd.json b/tests/programs/x87_pf_st_bcd.json
+new file mode 100644
+index 0000000..e677a11
+--- /dev/null
++++ b/tests/programs/x87_pf_st_bcd.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_bcd.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_i64.asm b/tests/programs/x87_pf_st_i64.asm
+new file mode 100644
+index 0000000..726097a
+--- /dev/null
++++ b/tests/programs/x87_pf_st_i64.asm
+@@ -0,0 +1,105 @@
++; An FISTP m64 into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fistp qword [REF]
++    call unmap
++fault_op:
++    fistp qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_i64.json b/tests/programs/x87_pf_st_i64.json
+new file mode 100644
+index 0000000..768faeb
+--- /dev/null
++++ b/tests/programs/x87_pf_st_i64.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_i64.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_m32.asm b/tests/programs/x87_pf_st_m32.asm
+new file mode 100644
+index 0000000..443e326
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m32.asm
+@@ -0,0 +1,102 @@
++; An FSTP m32 (the direct path) into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fstp dword [REF]
++    call unmap
++fault_op:
++    fstp dword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_m32.json b/tests/programs/x87_pf_st_m32.json
+new file mode 100644
+index 0000000..7bbbad5
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m32.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_m32.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_m64.asm b/tests/programs/x87_pf_st_m64.asm
+new file mode 100644
+index 0000000..44d27eb
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64.asm
+@@ -0,0 +1,105 @@
++; An FSTP m64 into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fstp qword [REF]
++    call unmap
++fault_op:
++    fstp qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_m64.json b/tests/programs/x87_pf_st_m64.json
+new file mode 100644
+index 0000000..593f922
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_m64.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_m80.asm b/tests/programs/x87_pf_st_m80.asm
+new file mode 100644
+index 0000000..ea38f59
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m80.asm
+@@ -0,0 +1,105 @@
++; An FSTP m80 into a page that is not present.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fstp tword [REF]
++    call unmap
++fault_op:
++    fstp tword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_m80.json b/tests/programs/x87_pf_st_m80.json
+new file mode 100644
+index 0000000..0ed010e
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m80.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_m80.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index fc7fa6c..f4bc9c1 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -31,6 +31,7 @@ module x87_control
+     output logic        read_resp_valid,        // read_resp_data is valid.
+     output logic [31:0] read_resp_data,         // x87-to-CPU status/result data.
+ 
++    input  logic        tx_abort,               // The CPU's store faulted: drop the transfer.
+     output logic        busy_n,                 // Active-low arithmetic busy status.
+     output logic        pereq,                  // CPU operand-transfer/completion request.
+     output logic        error_n,                // Active-low unmasked-error status.
+@@ -160,6 +161,7 @@ logic         bcd_sign;
+ logic         bcd_load_pending;          // FBLD: BCD-to-binary steps in tx_state_shift.
+ logic         bcd_load_negate;           // FBLD: the loaded value takes the BCD sign.
+ logic         pop_pending;
++logic         tx_pop;                  // A store's pop, due with its last word.
+ logic         result_write_pending;    // Serialized architectural stack replacement.
+ logic [2:0]   result_write_index;
+ logic [79:0]  result_write_raw;
+@@ -827,7 +829,8 @@ assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
+ // operand transfers. Keep it asserted throughout an accepted command because
+ // a one-cycle completion pulse can precede the CPU's CORWAIT sample.
+ assign pereq = (rx_kind != RX_NONE) || poly_active ||
+-               ((tx_kind != TX_NONE) && transfer_pop_valid) ||
++               ((tx_kind != TX_NONE) &&
++                (transfer_pop_valid || !tx_generation_done)) ||
+                direct_m32_pending || command_pending ||
+                stack_write_a || stack_write_b ||
+                push_pending || memory_math_pending ||
+@@ -944,7 +947,7 @@ assign v2_exec_op_port = v2_exec_op;
+ x87_transfer_fifo transfer_fifo (
+     .clk(clk),
+     .reset(reset),
+-    .clear(1'b0),
++    .clear(tx_abort && tx_kind != TX_NONE),
+     .push_valid(transfer_push_valid),
+     .push_data(transfer_push_data),
+     .push_ready(transfer_push_ready),
+@@ -1134,6 +1137,7 @@ always_ff @(posedge clk) begin
+         bcd_load_pending <= 1'b0;
+         bcd_load_negate <= 1'b0;
+         pop_pending <= 1'b0;
++        tx_pop <= 1'b0;
+         result_write_pending <= 1'b0;
+         result_write_index <= 3'd0;
+         result_write_raw <= 80'h0;
+@@ -1286,7 +1290,7 @@ always_ff @(posedge clk) begin
+                 tx_kind <= TX_VALUE;
+                 tx_generation_done <= 1'b0;
+                 if (store_pop && (!store_source_empty || control_word[0]))
+-                    pop_pending <= 1'b1;
++                    tx_pop <= 1'b1;
+             end else begin
+                 v2_exec_op <= store_integer ? X87_CONVERT_FIST
+                               : (store_width == 2'd0)
+@@ -1353,7 +1357,7 @@ always_ff @(posedge clk) begin
+                             if (!v2_exec_invalid)
+                                 raise_invalid();
+                             if (store_pop && control_word[0])
+-                                pop_pending <= 1'b1;
++                                tx_pop <= 1'b1;
+                         end else begin
+                             tx_state_shift <= {96'h0, bcd_magnitude};
+                             bcd_shift_count <= 7'd64;
+@@ -1399,7 +1403,7 @@ always_ff @(posedge clk) begin
+                          ? (!(v2_exec_invalid || store_source_empty) ||
+                             control_word[0])
+                          : (!store_source_empty || control_word[0])))
+-                        pop_pending <= 1'b1;
++                        tx_pop <= 1'b1;
+                 end
+                 default: ;
+             endcase
+@@ -1420,7 +1424,7 @@ always_ff @(posedge clk) begin
+                 bcd_convert_pending <= 1'b0;
+                 store_bcd <= 1'b0;
+                 if (store_pop && (!store_source_empty || control_word[0]))
+-                    pop_pending <= 1'b1;
++                    tx_pop <= 1'b1;
+             end
+         end
+ 
+@@ -2736,6 +2740,22 @@ always_ff @(posedge clk) begin
+             tx_index <= 5'd0;
+             tx_generation_done <= 1'b0;
+             tx_byte_offset <= 3'd0;
++            // (a store's pop only now: until its last word is taken, a #PF
++            // may yet restart the instruction, which needs the value)
++            pop_pending <= tx_pop;
++            tx_pop <= 1'b0;
++        end
++
++        // The CPU's write faulted, the instruction will start over: nothing
++        // of the transfer stays (a restarted store finds the x87 idle, its
++        // value still on the stack; saves' side effects come only at the end)
++        if (tx_abort && tx_kind != TX_NONE) begin
++            tx_kind <= TX_NONE;
++            tx_index <= 5'd0;
++            tx_generation_done <= 1'b0;
++            tx_byte_offset <= 3'd0;
++            tx_pop <= 1'b0;
++            pop_pending <= 1'b0;
+         end
+     end
+ 
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index a530ca7..1cd80f9 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -43,6 +43,7 @@ module x87_unit #(
+     input  logic [31:0] mem_rdata,
+     input  logic [31:0] split_rdata,
+     input  logic        cancel,             // Fault, interrupt, or frontend squash.
++    input  logic        tx_abort,           // A fault: the store's transfer is dropped.
+ 
+     output logic        busy_n,
+     output logic        pereq,
+@@ -139,7 +140,7 @@ if (ENABLE_X87) begin : gen_x87
+     );
+ 
+     x87_control control (
+-        .clk(clk), .reset(!reset_n),
++        .clk(clk), .reset(!reset_n), .tx_abort(tx_abort),
+         .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+         .direct_m32_valid(direct_valid), .direct_m32_fop(direct_fop),
+         .direct_m32_data(direct_data_r), .direct_m32_ready(direct_ready),
+diff --git a/z486.sv b/z486.sv
+index 03d4b58..d691107 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -3181,6 +3181,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87)) x87 (
+     .mem_rdata((ucrd_hit && ucrd_x87_r) ? dcache_vipt_resolve_data : dcache_rdata),
+     .split_rdata(OPR_R),
+     .cancel(gp_fault_trigger || page_fault || interrupt_entry || q_flush),
++    .tx_abort(gp_fault_trigger || page_fault),
+     .busy_n(x87_busy_n),
+     .pereq(x87_pereq),
+     .error_n(x87_error_n),
