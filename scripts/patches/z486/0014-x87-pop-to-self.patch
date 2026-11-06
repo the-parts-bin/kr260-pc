@@ -1,0 +1,632 @@
+diff --git a/tests/programs/x87_pod_length.asm b/tests/programs/x87_pod_length.asm
+new file mode 100644
+index 0000000..88fa9dc
+--- /dev/null
++++ b/tests/programs/x87_pod_length.asm
+@@ -0,0 +1,93 @@
++; POD's fixed-point vector length, 004DC3BD, instruction for instruction: squares
++; summed onto 1.5*2^68 so the low dword of the double is the integer result,
++; with FADD ST(1),ST(0), FINCSTP and FFREE ST(7) to drop the stack by hand.
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    fldcw [0x10000+cw]
++    ; the caller keeps 0 to 4 values on the stack through the call
++%assign k 0
++%rep 5
++    mov ecx, 8
++lp %+ k:
++    mov eax, 0x00010000 + v1
++    call length
++    cmp eax, 0xE0000
++    jne bad
++    mov eax, 0x00010000 + v2
++    call length
++    cmp eax, 0x4000
++    jne bad
++    loop lp %+ k
++    fnstsw ax
++    and ax, 0x3800
++    shr ax, 11
++    cmp ax, (8 - k) & 7
++    jne bad_top
++    fld1
++%assign k k+1
++%endrep
++    ; five ones on the stack: all must still be 1, and the rest empty
++    mov ecx, 5
++.pop:
++    fld1
++    fcompp
++    fnstsw ax
++    and ax, 0x4500
++    cmp ax, 0x4000
++    jne bad_val
++    loop .pop
++    fnstsw ax
++    and ax, 0x3800
++    jnz bad_top
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad_val:
++    mov eax, 0xBAD20000
++    jmp bad
++bad_top:
++    or eax, 0xBAD00000
++bad:
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++length:
++    fild dword [eax]
++    fild dword [eax+4]
++    fild dword [eax+8]
++    fxch st2
++    fmul st0, st0
++    fxch st1
++    fmul st0, st0
++    fxch st1
++    fadd qword [0x10000+magic]
++    fxch st2
++    fmul st0, st0
++    fxch st2
++    faddp st1, st0
++    mov ebx, 0x12345678
++    fadd st1, st0
++    fincstp
++    ffree st7
++    fcom qword [0x10000+limit]
++    fstsw ax
++    sahf
++    jnc bad_big
++    fstp qword [0x14000]
++    mov eax, [0x14000]
++    ret
++bad_big:
++    mov eax, 0xBAD10000
++    jmp bad
++align 8
++magic: dq 0x4438000000000000
++limit: dq 0x4438000080000000
++cw:    dw 0x127f
++align 4
++v1:    dd 0x10000, 0x20000, 0x30000
++v2:    dd 0x8000, 0, 0
+diff --git a/tests/programs/x87_pod_length.json b/tests/programs/x87_pod_length.json
+new file mode 100644
+index 0000000..8387fb5
+--- /dev/null
++++ b/tests/programs/x87_pod_length.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pod_length.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pod_switch.asm b/tests/programs/x87_pod_switch.asm
+new file mode 100644
+index 0000000..79f4f7e
+--- /dev/null
++++ b/tests/programs/x87_pod_switch.asm
+@@ -0,0 +1,171 @@
++; As x87_pod_length, with the x87 state saved and restored after every instruction,
++; as a thread switch does. POD's fixed-point vector length, 004DC3BD, instruction for instruction: squares
++; summed onto 1.5*2^68 so the low dword of the double is the integer result,
++; with FADD ST(1),ST(0), FINCSTP and FFREE ST(7) to drop the stack by hand.
++BITS 32
++ORG 0
++%macro SWITCH 0
++    fnsave [0x15000]
++    frstor [0x15000]
++%endmacro
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    fldcw [0x10000+cw]
++    ; the caller keeps 0 to 4 values on the stack through the call
++%assign k 0
++%rep 5
++    mov ecx, 8
++lp %+ k:
++    mov eax, 0x00010000 + v1
++    call length
++    cmp eax, 0xE0000
++    jne bad
++    mov eax, 0x00010000 + v2
++    call length
++    cmp eax, 0x4000
++    jne bad
++%if k = 0
++    mov esi, 0x00010000 + v1
++    mov edi, 0x00010000 + v3
++    call dot
++    cmp eax, 0x60000
++    jne bad
++%endif
++    loop lp %+ k
++    fnstsw ax
++    and ax, 0x3800
++    shr ax, 11
++    cmp ax, (8 - k) & 7
++    jne bad_top
++    fld1
++%assign k k+1
++%endrep
++    ; five ones on the stack: all must still be 1, and the rest empty
++    mov ecx, 5
++.pop:
++    fld1
++    fcompp
++    fnstsw ax
++    and ax, 0x4500
++    cmp ax, 0x4000
++    jne bad_val
++    loop .pop
++    fnstsw ax
++    and ax, 0x3800
++    jnz bad_top
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad_val:
++    mov eax, 0xBAD20000
++    jmp bad
++bad_top:
++    or eax, 0xBAD00000
++bad:
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++length:
++    fild dword [eax]
++    SWITCH
++    fild dword [eax+4]
++    SWITCH
++    fild dword [eax+8]
++    SWITCH
++    fxch st2
++    SWITCH
++    fmul st0, st0
++    SWITCH
++    fxch st1
++    SWITCH
++    fmul st0, st0
++    SWITCH
++    fxch st1
++    SWITCH
++    fadd qword [0x10000+magic]
++    SWITCH
++    fxch st2
++    SWITCH
++    fmul st0, st0
++    SWITCH
++    fxch st2
++    SWITCH
++    faddp st1, st0
++    SWITCH
++    mov ebx, 0x12345678
++    fadd st1, st0
++    SWITCH
++    fincstp
++    SWITCH
++    ffree st7
++    SWITCH
++    fcom qword [0x10000+limit]
++    SWITCH
++    fstsw ax
++    sahf
++    jnc bad_big
++    fstp qword [0x14000]
++    SWITCH
++    mov eax, [0x14000]
++    ret
++bad_big:
++    mov eax, 0xBAD10000
++    jmp bad
++dot:
++    fild dword [esi]
++    SWITCH
++    fild dword [edi]
++    SWITCH
++    fild dword [esi+0x4]
++    SWITCH
++    fild dword [edi+0x4]
++    SWITCH
++    fxch st2
++    SWITCH
++    fmulp st3, st0
++    SWITCH
++    fild dword [esi+0x8]
++    SWITCH
++    fxch st2
++    SWITCH
++    fmulp st1, st0
++    SWITCH
++    fild dword [edi+0x8]
++    SWITCH
++    fxch st3
++    SWITCH
++    fadd qword [0x10000+magic]
++    SWITCH
++    fxch st2
++    SWITCH
++    fmul st3, st0
++    SWITCH
++    fxch st1
++    SWITCH
++    faddp st2, st0
++    SWITCH
++    fxch st2
++    SWITCH
++    ffree st2
++    SWITCH
++    fadd st1, st0
++    SWITCH
++    fincstp
++    SWITCH
++    ffree st7
++    SWITCH
++    fstp qword [0x14000]
++    SWITCH
++    mov eax, [0x14000]
++    ret
++align 8
++magic: dq 0x4438000000000000
++limit: dq 0x4438000080000000
++cw:    dw 0x127f
++align 4
++v1:    dd 0x10000, 0x20000, 0x30000
++v2:    dd 0x8000, 0, 0
++v3:    dd 0x10000, 0x10000, 0x10000
+diff --git a/tests/programs/x87_pod_switch.json b/tests/programs/x87_pod_switch.json
+new file mode 100644
+index 0000000..8129f6f
+--- /dev/null
++++ b/tests/programs/x87_pod_switch.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pod_switch.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 20000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pop_st0.asm b/tests/programs/x87_pop_st0.asm
+new file mode 100644
+index 0000000..ae67f3e
+--- /dev/null
++++ b/tests/programs/x87_pop_st0.asm
+@@ -0,0 +1,138 @@
++; DEC0-style pops with ST(0) as their own destination: FADDP ST(0),ST(0) and its
++; kin. POD throws FPTAN's 1.0 away with one. The result goes to the register being
++; popped, so that register must end empty: left in use, three pushes later FILD
++; overflows and loads the indefinite NaN.
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    ; faddp st0
++    mov edx, 1
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xC0
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok0:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; fmulp st0
++    mov edx, 2
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xC8
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok1:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; fsubrp st0
++    mov edx, 3
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xE0
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok2:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; fsubp st0
++    mov edx, 4
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xE8
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok3:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; fdivrp st0
++    mov edx, 5
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xF0
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok4:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; fdivp st0
++    mov edx, 6
++    fninit
++    fldz
++    fld1
++    db 0xDE, 0xF8
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0x7FFF
++    jne bad
++ok5:
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne bad
++    ; on an empty stack: indefinite to the row popped, which stays empty
++    mov edx, 8
++    fninit
++    db 0xDE, 0xC0
++    fnstenv [0x15000]
++    mov eax, [0x15008]
++    cmp ax, 0xFFFF
++    jne bad
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x0800
++    jne bad
++    ; POD's own use: FPTAN, then FILDs must load their values
++    mov edx, 7
++    fninit
++    fldz
++    fptan
++    db 0xDE, 0xC0
++    fstp st0
++    fild dword [0x10000+one]
++    fild dword [0x10000+one]
++    fild dword [0x10000+one]
++    fild dword [0x10000+one]
++    fxam
++    fnstsw ax
++    and ax, 0x4700
++    cmp ax, 0x0400
++    jne bad
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad:
++    out 0xE4, eax
++    mov eax, edx
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++one: dd 1
+diff --git a/tests/programs/x87_pop_st0.json b/tests/programs/x87_pop_st0.json
+new file mode 100644
+index 0000000..2209b7e
+--- /dev/null
++++ b/tests/programs/x87_pop_st0.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pop_st0.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index d3d947e..890cc89 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1877,8 +1877,11 @@ always_ff @(posedge clk) begin
+             // A masked invalid operation retires its indefinite/quiet-NaN
+             // result and compare pop. An unmasked invalid leaves the stack.
+             if (!math_unmasked_exception && !math_range_incomplete) begin
++                // FADDP ST(0),ST(0) and its kin: the destination is the row
++                // popped, and a write after the pop would mark it in use.
+                 if (arith_write_result &&
+-                    (v2_exec_commit == X87_COMMIT_REPLACE_ST0)) begin
++                    (v2_exec_commit == X87_COMMIT_REPLACE_ST0) &&
++                    !((arith_pop_count != 0) && (arith_dest_index == top))) begin
+                     result_write_index <= arith_dest_index;
+                     result_write_raw <= x87_to_m80(math_result);
+                     result_write_pending <= 1'b1;
