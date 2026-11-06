@@ -181,6 +181,10 @@ if {[info exists ::env(PC_486)] && $::env(PC_486) == 1} {
 if {[info exists ::env(PC_PCI)] && $::env(PC_PCI) == 1} {
     lappend defines PC_PCI
 }
+# ... with a 486 on it, not the Pentium-like CPU (make P5=0)
+if {[info exists ::env(PC_NO_P5)] && $::env(PC_NO_P5) == 1} {
+    lappend defines PC_NO_P5
+}
 # ... with the ET4000 in place of the S3 (PC_PCI_ET=1 from make MACHINE=pci-et)
 if {[info exists ::env(PC_PCI_ET)] && $::env(PC_PCI_ET) == 1} {
     lappend defines PC_PCI_ET

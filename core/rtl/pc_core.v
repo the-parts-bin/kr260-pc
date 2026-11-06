@@ -463,19 +463,24 @@ module pc_core (
     // machine has (pc-run --memory)
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(386), .CPU_MHZ(16.0), .DDR_KB(14208)) machine (
 `elsif PC_PCI
+`ifdef PC_NO_P5
+`define PC_CPU_P5 0
+`else
+`define PC_CPU_P5 1
+`endif
     // The PCI board (docs/M7.md): 64 MB, all above 1 MB in DDR (and the
     // shadow RAM after it), the S3 Trio64V+ on its PCI bus (PC_PCI_ET: the
     // ET4000 on its ISA bus instead)
 `ifdef PC_PCI_ET
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .ET4000(1),
-                 .PCI(1)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5)) machine (
 `elsif PC_VOODOO
     // (PC_VOODOO: the Voodoo Graphics by the S3)
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
-                 .PCI(1), .VOODOO(1)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5), .VOODOO(1)) machine (
 `else
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
-                 .PCI(1)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5)) machine (
 `endif
 `elsif PC_486
     // All its extended memory in DDR, the UltraRAM going to the ET4000's
@@ -513,7 +518,7 @@ module pc_core (
         .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(m_vid_ce), .vid_hs(m_vid_hs), .vid_vs(m_vid_vs), .vid_blank(m_vid_blank),
         .vid_rgb(m_vid_rgb),
-        .fd_media0(m_cfg2), .fd_media1(m_cfg3), .ide_present(m_cfg4[3:0]), .net_rx(m_cfg4[8]),
+        .fd_media0(m_cfg2), .fd_media1(m_cfg3), .ide_present(m_cfg4[3:0]), .net_rx(m_cfg4[8]), .vga_only(m_cfg4[9]),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),

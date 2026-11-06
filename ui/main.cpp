@@ -530,6 +530,11 @@ struct PcMenu {
 			if (pic)
 				link.set_picture(sat, hue);
 		}
+		ImGui::Text("Display");
+		ImGui::SameLine(label_w);
+		bool vga_only = link.vga_only();
+		if (ImGui::Checkbox("VGA only (hide the Voodoo)", &vga_only))
+			link.set_vga_only(vga_only);
 		if (!link.last_error().empty())
 			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", link.last_error().c_str());
 

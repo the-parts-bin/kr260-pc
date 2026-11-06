@@ -123,7 +123,7 @@ module tb_at #(
         .sw1(sw1), .ext_kb(16'(EXT_LIMIT_KB)), .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .mouse_valid(mouse_valid), .mouse_data(mouse_data), .mouse_ready(mouse_ready), .mouse_ps2(mouse_ps2), .e9_valid(e9_valid), .e9_data(e9_data),
         .vid_ce(vid_ce), .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
-        .fd_media0(fd_media0), .fd_media1(fd_media1), .ide_present(ide_present), .net_rx(net_rx),
+        .fd_media0(fd_media0), .fd_media1(fd_media1), .ide_present(ide_present), .net_rx(net_rx), .vga_only(1'b0),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),

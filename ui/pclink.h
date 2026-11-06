@@ -21,6 +21,7 @@ public:
 	bool menu() const { return menu_; }
 	int floppies() const { return floppies_; }
 	bool composite() const { return composite_; }
+	bool vga_only() const { return vga_only_; }
 	int saturation() const { return saturation_; }
 	int hue() const { return hue_; }
 	const std::string &image(int drive) const { return image_[drive]; }   // empty: none
@@ -32,6 +33,7 @@ public:
 	void eject(int drive);
 	void reset();
 	void set_composite(bool on);
+	void set_vga_only(bool on);
 	void set_picture(int saturation, int hue);
 	void set_menu(bool on);
 
@@ -48,6 +50,7 @@ private:
 	bool menu_ = false;
 	int floppies_ = 0;
 	bool composite_ = false;
+	bool vga_only_ = false;
 	int saturation_ = 100, hue_ = 0;
 	std::string image_[DRIVES];
 	bool read_only_[DRIVES] = {};

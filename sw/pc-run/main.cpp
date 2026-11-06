@@ -61,6 +61,8 @@
 //                              f1-f12, or a character
 //   monitor rgb|composite      the CGA picture (can change any time)
 //   picture SATURATION HUE     the composite picture's settings
+//   display auto|vga           the Voodoo's picture when it is on, or always
+//                              the VGA's (can change any time)
 //   menu 0|1                   give the input back to the machine, or take
 //                              it away from it (for the on-screen menu)
 //   la arm SET [MATCH MASK] [only=QMASK] [post=N] [every]
@@ -78,6 +80,7 @@
 //   floppies N                 number of floppy drives
 //   monitor rgb|composite
 //   picture SATURATION HUE
+//   display auto|vga
 //   drive fd0|fd1|hd0|hd1|cd empty | drive DEV ro|rw IMG
 //   menu 0|1                   1: the menu has the input (the Menu key asks for it
 //                              while a client is connected)
@@ -544,6 +547,8 @@ int main(int argc, char **argv)
 	}
 	disks.set_net(&net);
 	uint32_t cfg4 = ide.present();
+	constexpr uint32_t CFG4_VGA_ONLY = 1u << 9;
+	bool vga_only = false;
 
 	// Machine bring-up: reset, ROMs and font, configuration, video from the
 	// machine, run
@@ -757,6 +762,14 @@ int main(int argc, char **argv)
 			shell.write(reg::MACH_CFG0, cfg0());
 			printf("monitor %s\n", w[1].c_str());
 			control.broadcast("monitor " + w[1]);
+		} else if (w[0] == "display" && w.size() == 2 && (w[1] == "auto" || w[1] == "vga")) {
+			if (roms.empty())
+				return "error no machine";
+			vga_only = w[1] == "vga";
+			cfg4 = (cfg4 & ~CFG4_VGA_ONLY) | (vga_only ? CFG4_VGA_ONLY : 0);
+			shell.write(reg::MACH_CFG4, cfg4);
+			printf("display %s\n", w[1].c_str());
+			control.broadcast("display " + w[1]);
 		} else if (w[0] == "picture" && w.size() == 3) {
 			if (roms.empty())
 				return "error no machine";
@@ -814,6 +827,7 @@ int main(int argc, char **argv)
 		control.send(client, "floppies " + std::to_string(floppies));
 		control.send(client, composite ? "monitor composite" : "monitor rgb");
 		control.send(client, "picture " + std::to_string(saturation) + " " + std::to_string(hue));
+		control.send(client, vga_only ? "display vga" : "display auto");
 		for (unsigned d = 0; d < DiskService::DEVICES; d++)
 			control.send(client, drive_state(disks, d));
 		if (cd_slot() >= 0)
@@ -846,7 +860,7 @@ int main(int argc, char **argv)
 		}
 		// Received frames wait for the NE2000
 		net.pump();
-		uint32_t c4 = ide.present() | (net.waiting() ? 0x100 : 0);
+		uint32_t c4 = ide.present() | (net.waiting() ? 0x100 : 0) | (vga_only ? CFG4_VGA_ONLY : 0);
 		if (!roms.empty() && c4 != cfg4) {
 			cfg4 = c4;
 			shell.write(reg::MACH_CFG4, cfg4);

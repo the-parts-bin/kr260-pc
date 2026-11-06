@@ -57,7 +57,8 @@
 //                       a few microseconds after the address was written)
 //   0x0E8 MACH_CFG4     machine configuration word 4 (AT: [3:0] the IDE
 //                       drives present: primary master, slave, secondary;
-//                       [8] received frames wait for the NE2000)
+//                       [8] received frames wait for the NE2000; [9] show
+//                       the VGA whatever the Voodoo does)
 //   0x0F0 BLK_EXT0      an IDE event (rtl/storage/ide_chan.sv): bits 31-0
 //   0x0F4 BLK_EXT1      and 63-32
 //   0x0F8 BLK_RESP0     its response, written before BLK_DONE: bits 31-0,

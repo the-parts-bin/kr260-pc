@@ -17,7 +17,7 @@ enum : uint32_t {
 	MACH_CFG2 = 0x0d0, MACH_CFG3 = 0x0d4,
 	MEM_LO = 0x0d8, MEM_HI = 0x0dc,		// guest RAM in DDR (rtl/mem/ddr_port.sv)
 	MACH_PEEK_ADDR = 0x0e0, MACH_PEEK_DATA = 0x0e4,	// machine state (AT: CMOS RAM)
-	MACH_CFG4 = 0x0e8,				// AT: [3:0] the IDE drives present
+	MACH_CFG4 = 0x0e8,				// AT: [3:0] the IDE drives present, [9] VGA only
 	BLK_EXT0 = 0x0f0, BLK_EXT1 = 0x0f4,		// an IDE event
 	BLK_RESP0 = 0x0f8, BLK_RESP1 = 0x0fc, BLK_RESP2 = 0x100,	// its response
 	IRQ_ENABLE = 0x104, IRQ_STATUS = 0x108,	// the interrupt's sources

@@ -117,6 +117,9 @@ module at_machine #(
     // E0000-FFFFF and at the top of 4 GB; the ISA world behind the PIIX3 as
     // on the AT board
     parameter bit PCI = 0,
+    // z486 with the Pentium's additions (CPUID, RDTSC, the MSRs, EFLAGS.ID, what
+    // comes after them); 0: a 486, on either board
+    parameter bit P5 = PCI,
     // The Voodoo Graphics on the PCI board's second slot, by the S3
     // (rtl/video/voodoo, docs/M7.md): its memory through m_axi_r, the
     // scanout's through m_axi_s, from vd_base on
@@ -227,6 +230,7 @@ module at_machine #(
     // slave), which Linux implements (rtl/storage/ide_chan.sv)
     input  wire   [3:0] ide_present,
     input  wire         net_rx,         // Linux has received frames for the NE2000
+    input  wire         vga_only,       // show the VGA, even when the Voodoo is on
     output logic        m_blk_req,
     output logic        m_blk_write,
     output logic  [1:0] m_blk_dev,
@@ -424,7 +428,7 @@ module at_machine #(
         // Lines come as bursts of words (no whole-line responses)
         // (C0000-FFFFF: on the AT board ROM, the CPU drops writes there
         // itself; on the PCI board the PAM registers decide)
-        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(PCI)) cpu (
+        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(P5)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
@@ -1326,11 +1330,12 @@ module at_machine #(
     logic [23:0] vga_rgb;
     logic        vd_active, vd_ce, vd_hs, vd_vs, vd_blank;
     logic [23:0] vd_rgb;
-    assign vid_ce = vd_active ? vd_ce : vga_ce;
-    assign vid_hs = vd_active ? vd_hs : vga_hs;
-    assign vid_vs = vd_active ? vd_vs : vga_vs;
-    assign vid_blank = vd_active ? vd_blank : vga_blank;
-    assign vid_rgb = vd_active ? vd_rgb : vga_rgb;
+    wire         vd_shown = vd_active && !vga_only;
+    assign vid_ce = vd_shown ? vd_ce : vga_ce;
+    assign vid_hs = vd_shown ? vd_hs : vga_hs;
+    assign vid_vs = vd_shown ? vd_vs : vga_vs;
+    assign vid_blank = vd_shown ? vd_blank : vga_blank;
+    assign vid_rgb = vd_shown ? vd_rgb : vga_rgb;
     if (S3) begin : g_s3
         // The S3 Trio64V+: the cycle's bytes (a doubleword, or a word on
         // its half)

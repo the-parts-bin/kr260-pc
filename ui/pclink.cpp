@@ -115,6 +115,8 @@ void PcLink::handle(const std::string &line)
 		hue_ = std::atoi(w[2].c_str());
 	} else if (w[0] == "monitor" && w.size() == 2) {
 		composite_ = w[1] == "composite";
+	} else if (w[0] == "display" && w.size() == 2) {
+		vga_only_ = w[1] == "vga";
 	} else if (w[0] == "floppies" && w.size() == 2) {
 		floppies_ = std::atoi(w[1].c_str());
 	} else if (w[0] == "drive" && w.size() >= 3) {
@@ -156,6 +158,11 @@ void PcLink::reset()
 void PcLink::set_composite(bool on)
 {
 	send(on ? "monitor composite" : "monitor rgb");
+}
+
+void PcLink::set_vga_only(bool on)
+{
+	send(on ? "display vga" : "display auto");
 }
 
 void PcLink::set_picture(int saturation, int hue)
