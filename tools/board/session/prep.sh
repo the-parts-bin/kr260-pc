@@ -21,7 +21,7 @@ PC_NAME="$3"
 PC_BITSTREAM=/data/pc/bitstreams/$2.bin
 PC_ROMS="/data/pc/roms/seabios.bin@e0000 /data/pc/roms/s3-trio64vp-phoenix.rom@c0000"
 PC_CMOS=yes
-PC_MACHINE_OPTS="--pnp"
+PC_MACHINE_OPTS="--pnp --mouse ps2"
 PC_MEMORY=65536
 PC_NET=tap0@br0
 CONF

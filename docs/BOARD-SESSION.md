@@ -43,6 +43,22 @@ That was a copy (win95bench.img), and pc-disk is fixed in the repository, not ye
 the SD card. And this host was on 10.37.205.x, from where the board can be reached but
 can't reach back: BS_DROP, a pc-disk share opened with gio, took the place of HTTP.
 
+## 2026-11-06: Windows 98
+
+Windows 98 SE Setup ran to the desktop, after two z486 bugs (scripts/patches/z486/
+0011): a multi-word x87 store that page-faulted left the x87 mid-transfer and the
+CPU locked up ("Updating System Settings", EIP past an FSTP m64); and a store whose
+write faulted after the x87 had popped popped twice on restart (MMUTILSE.DLL's
+sine table turned to NaN, "invalid page fault"). Stores now commit when the CPU
+goes on. The 100.2 MHz hang in Second Reality's start is still open: not tried on
+these fixes, and the trace shows no paging. It is a wrong branch at 0BD1:029E
+after 2,431 identical trap frames, with no port or disk difference.
+
+The mouse must be `--mouse ps2`: the default is serial, and with the 8042's aux
+port answering, software picks PS/2 and gets nothing. 85.9 MHz needed
+IMPL_STRATEGY=Performance_ExplorePostRoutePhysOpt to close at the Voodoo's clock
+this time (`make` won't rebuild for the strategy alone: touch create_project.tcl).
+
 # The next board session
 
 Board time is the scarce thing, so everything here is ready before the board is,
