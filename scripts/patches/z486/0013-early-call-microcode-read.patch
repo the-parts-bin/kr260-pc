@@ -1,0 +1,174 @@
+diff --git a/data_access.sv b/data_access.sv
+index 081ad88..a2a74bf 100644
+--- a/data_access.sv
++++ b/data_access.sv
+@@ -152,6 +152,7 @@ module data_access
+     output logic                    stall_fast_store,
+     output logic                    stall_rmw_probe,
+     output logic                    stall_ucrd,
++    output logic                    ucrd_unresolved,   // a microcode read may still miss, or is missing
+     output logic                    vipt_load_ex_probed_r,
+     output hardwired_load_token_t   vipt_load_ex_r,
+     output logic                    vipt_load_exec_block,
+@@ -221,6 +222,7 @@ assign stall_ucrd = (ucrd_valid_r && (!ucrd_tlbok_r || (!uc_p_pure_dly && uc_bus
+                         (ucrd_held_r && uc_bus_or_dly && !uc_p_pure_dly) ||
+                         (ucrd_miss_busy && (ucrd_strict_r || uc_bus_or_dly || i_rni_delay));
+ wire       ucrd_busy = ucrd_valid_r || ucrd_held_r || ucrd_miss_busy;
++assign     ucrd_unresolved = ucrd_valid_r || ucrd_miss_busy;
+ reg        rd_fast_probed_r;            // D2 preread was accepted
+ reg [31:0] rd_fast_linear_r;
+ reg [1:0]  rd_fast_size_r;
+diff --git a/tests/programs/load_moffs_call.asm b/tests/programs/load_moffs_call.asm
+new file mode 100644
+index 0000000..7494d02
+--- /dev/null
++++ b/tests/programs/load_moffs_call.asm
+@@ -0,0 +1,52 @@
++; MOV AX,moffs from a line not in the L1, then CALL, with a DS that is not flat.
++; Such a DS (limit BFFFFFFF, as Windows 9x gives a Win32 program) sends MOV AX,moffs
++; through the microcode read; its miss was dropped by the CALL's early redirect,
++; which runs ahead of the stall, and AX kept its old value. POD's Watcom runtime
++; pushed that 0 and loaded it as the x87's control word.
++; The data is in the image: a store would warm the line.
++BITS 32
++ORG 0
++VAR equ 0x00014000
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 08 code
++    dq 0x00cf93000000ffff     ; 10 data, flat
++    dq 0x00cb93000000ffff     ; 18 data, limit BFFFFFFF, as a Win32 DS
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd 0x00010000 + gdt
++times 0x200 - ($ - $$) db 0x90
++start:
++    lgdt [cs:gdt_desc]
++    mov ax, 0x18
++    mov ds, ax
++    mov esp, 0x8000
++    mov byte [0x20000], 0
++%assign i 0
++%rep 96
++    cmp byte [0x20000], 0
++    jz short $+3
++    nop
++    times (i % 7) nop
++    xor eax, eax
++    db 0x66, 0xA1
++    dd VAR + i*16 + 8
++    call check
++%assign i i+1
++%endrep
++    mov al, 1
++    out 0xE0, al
++    hlt
++check:
++    cmp eax, 0x127f
++    jne bad
++    ret
++bad:
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++times 0x4000 - ($ - $$) db 0
++times 1024 dd 0x0000127f
+diff --git a/tests/programs/load_moffs_call.json b/tests/programs/load_moffs_call.json
+new file mode 100644
+index 0000000..7b3029f
+--- /dev/null
++++ b/tests/programs/load_moffs_call.json
+@@ -0,0 +1,57 @@
++{
++  "asm": "load_moffs_call.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ]
++}
+diff --git a/z486.sv b/z486.sv
+index d602935..eda7239 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -245,6 +245,7 @@ wire         rmw_fast_active_r;
+ wire         stall_fast_store;
+ wire         stall_rmw_probe;
+ wire         stall_ucrd;
++wire         ucrd_unresolved;
+ wire         vipt_load_ex_probed_r;
+ hardwired_load_token_t vipt_load_ex_r;
+ wire         vipt_load_exec_block;
+@@ -2133,6 +2134,7 @@ data_access data_access_inst (
+     .stall_fast_store(stall_fast_store),
+     .stall_rmw_probe(stall_rmw_probe),
+     .stall_ucrd(stall_ucrd),
++    .ucrd_unresolved(ucrd_unresolved),
+     .vipt_load_ex_probed_r(vipt_load_ex_probed_r),
+     .vipt_load_ex_r(vipt_load_ex_r),
+     .vipt_load_exec_block(vipt_load_exec_block),
+@@ -2518,7 +2520,11 @@ assign br_target = EIP + br_disp;
+ // late in the cycle, so its address is added on its own and selected after
+ // the adders; the other sources are selected before theirs. The precise CALL
+ // redirect is named on its own here so the flags do not reach that select.
+-wire        early_call_redirect = i_first && is_dword && br_is_call_rel && !early_redirected;
++// It runs ahead of the stall, so an older microcode read still in the balance
++// holds it: a flush would drop that read (MOV AX,moffs on a DS that is not flat,
++// then CALL). The CALL's own PREF redirects it instead.
++wire        early_call_redirect = i_first && is_dword && br_is_call_rel && !early_redirected &&
++                                  !ucrd_unresolved;
+ wire [31:0] pf_branch_addr = CS_base + ea_reg;
+ wire [31:0] pf_other_addr  = ret_redirect        ? (CS_base + vipt_load_wb_target_r) :
+                              early_call_redirect ? (CS_base + br_target) :
