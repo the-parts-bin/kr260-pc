@@ -63,18 +63,35 @@ The SB16 under Windows 98 was Code 10 until the ASP's registers 5 and 9 had thei
 power-on values; audio works.
 
 POD (C:\POD\PODX3Dfx.exe, the GOG files without its glide2x.dll and modern DLLs,
-Glide from the Win95 disk's 3dfx driver) crashes at start: EIP 9, a null SIGFPE
-handler in Watcom's runtime, called for FPE_INEXACT (86h) at the WAIT after a
-divide (004D9FC3). Windows' CONTEXT has CW=0040 SW=80A0: all exceptions unmasked,
-as if a 0 had been loaded. The runtime sets 127Fh at start (the variable at
-005327A8, FLDCW at 004D6921), and POD's own code loads no control word after it:
-an LA trace of addresses 004xxxxx shows nothing else. So something outside POD
-does. Not the second x87 fix: x85 crashes the same. Glide has a routine that
-could (1000B52C: FNCLEX, FSTCW [ESP], read back, AND FCFFh, FLDCW), but it is right
-in z486's testbench and over 2,000,000 rounds on the board in real mode (CWTEST).
-Next: an LA trace of addresses 10xxxxxx through POD's start, and of the kernel's
-FPU save and restore. Windows also showed a black screen, not its blue one, on the
-way to a shutdown after this, and is black at "safe to turn off".
+Glide from the Win95 disk's 3dfx driver) crashed at start: EIP 9, a null SIGFPE
+handler in Watcom's runtime, with CW=0040, all exceptions unmasked. The cause was
+z486, not the x87 (scripts/patches/z486/0013). The runtime does `xor eax,eax; mov
+ax,[005327A8]; call 004D6904` and pushes AX for an FLDCW. On a DS that is not flat
+`66 A1` goes through a microcode read; on an L1 miss the CALL's early redirect
+flushed and cancelled it, AX stayed 0, and FLDCW loaded 0. The redirect now waits
+for an older microcode read. Any load of that kind before a CALL could be hit, so
+the Explorer crash and the 100.2 MHz hang want a recheck on this fix.
+
+POD then asks for its CD. The check is in the exe (0046EAF4: a CD-ROM drive
+labelled POD, POD_POD_POD or POD2_0). GOG's copy needs no disc only because its
+glide2x.dll, a Direct3D 9 wrapper, holds addresses inside those routines and
+imports VirtualProtect, so it very likely patches them in memory (not traced).
+With real Glide the check is back: machine pod85 gives it a disc labelled POD2_0.
+
+POD's sound mixer is MMX only, with no integer path, so with a wave device it dies
+on PXOR (004CF278): disable the SB16 in Device Manager and answer the two dialogs.
+Then a divide error at 00424067: the x87 again (scripts/patches/z486/0014). POD
+drops FPTAN's 1.0 with FADDP ST(0),ST(0); the result was written after the pop,
+marking the popped row in use, and three pushes later a FILD overflowed to NaN.
+
+With that POD plays on the Voodoo (machine pop85), right but at about 4 fps. The
+card is not the limit: busy 6% of the time, the bus waiting for it under 2%. In a
+race POD's own code has 80% of the CPU, the x87 about 30% of it (FXCH alone 13.6%,
+free on a Pentium). About a fifth of samples show the CPU stopped 50-59 ms on
+ordinary instructions: not yet explained, nor known not to be the analyzer's doing.
+
+Windows also showed a black screen, not its blue one, on the way to a shutdown
+after the crash, and is black at "safe to turn off".
 
 # The next board session
 
