@@ -131,6 +131,10 @@ module sb_pro #(
     initial begin
         for (int i = 0; i < 256; i++)
             asp_regs[i] = 0;
+        // (as DOSBox has them: Windows 98's driver reads these two after the
+        // copyright, and with 09h zero stops there: Code 10)
+        asp_regs[5] = 8'h01;
+        asp_regs[9] = 8'hf8;
         asp_init = 0;
     end
 
