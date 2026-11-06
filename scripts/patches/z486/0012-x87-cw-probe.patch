@@ -1,0 +1,1747 @@
+diff --git a/tests/programs/x87_fldcw_align.asm b/tests/programs/x87_fldcw_align.asm
+new file mode 100644
+index 0000000..9359a4c
+--- /dev/null
++++ b/tests/programs/x87_fldcw_align.asm
+@@ -0,0 +1,122 @@
++; FLDCW of a word at each offset in a dword: POD's Watcom runtime pushes AX.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    ; Watcom's runtime: a 16-bit push, so the word is in a dword's upper half,
++    ; FLDCW's operand there; then at each other offset
++    mov ax, 0x127f
++    push dword 0
++    push ax
++    finit
++    fldcw [esp]
++    pop ax
++    add esp, 4
++    fnstcw [REF]
++    mov eax, 1
++    movzx ebx, word [REF]
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x10], 0
++    mov dword [REF + 0x14], 0
++    mov word [REF + 0x11], 0x133f
++    fldcw [REF + 0x11]
++    fnstcw [REF]
++    mov eax, 2
++    movzx ebx, word [REF]
++    cmp bx, 0x137f
++    jne bad2
++    mov dword [REF + 0x10], 0
++    mov word [REF + 0x12], 0x123f
++    fldcw [REF + 0x12]
++    fnstcw [REF]
++    mov eax, 3
++    movzx ebx, word [REF]
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x10], 0
++    mov dword [REF + 0x14], 0
++    mov word [REF + 0x13], 0x113f
++    fldcw [REF + 0x13]
++    fnstcw [REF]
++    mov eax, 4
++    movzx ebx, word [REF]
++    cmp bx, 0x117f
++    jne bad2
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad2:
++    shl eax, 16
++    or eax, ebx
++    out 0xE4, eax
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_fldcw_align.json b/tests/programs/x87_fldcw_align.json
+new file mode 100644
+index 0000000..c98820b
+--- /dev/null
++++ b/tests/programs/x87_fldcw_align.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_fldcw_align.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_fldcw_align.lst b/tests/programs/x87_fldcw_align.lst
+new file mode 100644
+index 0000000..59d175c
+--- /dev/null
++++ b/tests/programs/x87_fldcw_align.lst
+@@ -0,0 +1,129 @@
++     1                                  ; FLDCW of a word at each offset in a dword: POD's Watcom runtime pushes AX.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66                                      ; Watcom's runtime: a 16-bit push, so the word is in a dword's upper half,
++    67                                      ; FLDCW's operand there; then at each other offset
++    68 00000216 66B87F12                    mov ax, 0x127f
++    69 0000021A 6A00                        push dword 0
++    70 0000021C 6650                        push ax
++    71 0000021E 9BDBE3                      finit
++    72 00000221 D92C24                      fldcw [esp]
++    73 00000224 6658                        pop ax
++    74 00000226 83C404                      add esp, 4
++    75 00000229 D93D00000200                fnstcw [REF]
++    76 0000022F B801000000                  mov eax, 1
++    77 00000234 0FB71D00000200              movzx ebx, word [REF]
++    78 0000023B 6681FB7F12                  cmp bx, 0x127f
++    79 00000240 0F85AF000000                jne bad2
++    80 00000246 C70510000200000000-         mov dword [REF + 0x10], 0
++    80 0000024F 00                 
++    81 00000250 C70514000200000000-         mov dword [REF + 0x14], 0
++    81 00000259 00                 
++    82 0000025A 66C705110002003F13          mov word [REF + 0x11], 0x133f
++    83 00000263 D92D11000200                fldcw [REF + 0x11]
++    84 00000269 D93D00000200                fnstcw [REF]
++    85 0000026F B802000000                  mov eax, 2
++    86 00000274 0FB71D00000200              movzx ebx, word [REF]
++    87 0000027B 6681FB7F13                  cmp bx, 0x137f
++    88 00000280 7573                        jne bad2
++    89 00000282 C70510000200000000-         mov dword [REF + 0x10], 0
++    89 0000028B 00                 
++    90 0000028C 66C705120002003F12          mov word [REF + 0x12], 0x123f
++    91 00000295 D92D12000200                fldcw [REF + 0x12]
++    92 0000029B D93D00000200                fnstcw [REF]
++    93 000002A1 B803000000                  mov eax, 3
++    94 000002A6 0FB71D00000200              movzx ebx, word [REF]
++    95 000002AD 6681FB7F12                  cmp bx, 0x127f
++    96 000002B2 7541                        jne bad2
++    97 000002B4 C70510000200000000-         mov dword [REF + 0x10], 0
++    97 000002BD 00                 
++    98 000002BE C70514000200000000-         mov dword [REF + 0x14], 0
++    98 000002C7 00                 
++    99 000002C8 66C705130002003F11          mov word [REF + 0x13], 0x113f
++   100 000002D1 D92D13000200                fldcw [REF + 0x13]
++   101 000002D7 D93D00000200                fnstcw [REF]
++   102 000002DD B804000000                  mov eax, 4
++   103 000002E2 0FB71D00000200              movzx ebx, word [REF]
++   104 000002E9 6681FB7F11                  cmp bx, 0x117f
++   105 000002EE 7505                        jne bad2
++   106 000002F0 B001                        mov al, 1
++   107 000002F2 E6E0                        out STATUS_PORT, al
++   108 000002F4 F4                          hlt
++   109                                  
++   110                                  bad2:
++   111 000002F5 C1E010                      shl eax, 16
++   112 000002F8 09D8                        or eax, ebx
++   113 000002FA E7E4                        out 0xE4, eax
++   114                                  fail:
++   115 000002FC B0FF                        mov al, 0xff
++   116 000002FE E6E0                        out STATUS_PORT, al
++   117 00000300 F4                          hlt
++   118                                  
++   119 00000301 89C3E4BA                step:  dd 0xbae4c389
++   120 00000305 DB0FC940                limit: dd 0x40c90fdb
++   121                                  
++   122 00000309 00<rep 4F7h>            times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_fstcw_align.asm b/tests/programs/x87_fstcw_align.asm
+new file mode 100644
+index 0000000..b671510
+--- /dev/null
++++ b/tests/programs/x87_fstcw_align.asm
+@@ -0,0 +1,161 @@
++; FSTCW to each offset in a dword: Glide's _control87 stores it 2 bytes off.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    fninit
++    mov ax, 0x127f
++    push ax
++    fldcw [esp]
++    pop ax
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 0]
++    movzx ebx, word [REF + 0x20 + 0]
++    mov eax, 1
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 1]
++    movzx ebx, word [REF + 0x20 + 1]
++    mov eax, 2
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 2]
++    movzx ebx, word [REF + 0x20 + 2]
++    mov eax, 3
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 3]
++    movzx ebx, word [REF + 0x20 + 3]
++    mov eax, 4
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 4]
++    movzx ebx, word [REF + 0x20 + 4]
++    mov eax, 5
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 5]
++    movzx ebx, word [REF + 0x20 + 5]
++    mov eax, 6
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 6]
++    movzx ebx, word [REF + 0x20 + 6]
++    mov eax, 7
++    cmp bx, 0x127f
++    jne bad2
++    mov dword [REF + 0x20], 0x11223344
++    mov dword [REF + 0x24], 0x55667788
++    mov dword [REF + 0x28], 0x99aabbcc
++    fstcw [REF + 0x20 + 7]
++    movzx ebx, word [REF + 0x20 + 7]
++    mov eax, 8
++    cmp bx, 0x127f
++    jne bad2
++    ; as _control87 has it: the word 2 off a dword, read back as a dword
++    sub esp, 4
++    push esi
++    fstcw [esp + 6]
++    mov ebx, [esp + 6]
++    pop esi
++    add esp, 4
++    mov eax, 9
++    cmp bx, 0x127f
++    jne bad2
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad2:
++    shl eax, 16
++    mov ax, bx
++    out 0xE4, eax
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_fstcw_align.json b/tests/programs/x87_fstcw_align.json
+new file mode 100644
+index 0000000..9228158
+--- /dev/null
++++ b/tests/programs/x87_fstcw_align.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_fstcw_align.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_fstcw_align.lst b/tests/programs/x87_fstcw_align.lst
+new file mode 100644
+index 0000000..d0bd203
+--- /dev/null
++++ b/tests/programs/x87_fstcw_align.lst
+@@ -0,0 +1,187 @@
++     1                                  ; FSTCW to each offset in a dword: Glide's _control87 stores it 2 bytes off.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66 00000216 DBE3                        fninit
++    67 00000218 66B87F12                    mov ax, 0x127f
++    68 0000021C 6650                        push ax
++    69 0000021E D92C24                      fldcw [esp]
++    70 00000221 6658                        pop ax
++    71 00000223 C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++    71 0000022C 11                 
++    72 0000022D C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++    72 00000236 55                 
++    73 00000237 C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++    73 00000240 99                 
++    74 00000241 9BD93D20000200              fstcw [REF + 0x20 + 0]
++    75 00000248 0FB71D20000200              movzx ebx, word [REF + 0x20 + 0]
++    76 0000024F B801000000                  mov eax, 1
++    77 00000254 6681FB7F12                  cmp bx, 0x127f
++    78 00000259 0F85BE010000                jne bad2
++    79 0000025F C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++    79 00000268 11                 
++    80 00000269 C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++    80 00000272 55                 
++    81 00000273 C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++    81 0000027C 99                 
++    82 0000027D 9BD93D21000200              fstcw [REF + 0x20 + 1]
++    83 00000284 0FB71D21000200              movzx ebx, word [REF + 0x20 + 1]
++    84 0000028B B802000000                  mov eax, 2
++    85 00000290 6681FB7F12                  cmp bx, 0x127f
++    86 00000295 0F8582010000                jne bad2
++    87 0000029B C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++    87 000002A4 11                 
++    88 000002A5 C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++    88 000002AE 55                 
++    89 000002AF C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++    89 000002B8 99                 
++    90 000002B9 9BD93D22000200              fstcw [REF + 0x20 + 2]
++    91 000002C0 0FB71D22000200              movzx ebx, word [REF + 0x20 + 2]
++    92 000002C7 B803000000                  mov eax, 3
++    93 000002CC 6681FB7F12                  cmp bx, 0x127f
++    94 000002D1 0F8546010000                jne bad2
++    95 000002D7 C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++    95 000002E0 11                 
++    96 000002E1 C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++    96 000002EA 55                 
++    97 000002EB C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++    97 000002F4 99                 
++    98 000002F5 9BD93D23000200              fstcw [REF + 0x20 + 3]
++    99 000002FC 0FB71D23000200              movzx ebx, word [REF + 0x20 + 3]
++   100 00000303 B804000000                  mov eax, 4
++   101 00000308 6681FB7F12                  cmp bx, 0x127f
++   102 0000030D 0F850A010000                jne bad2
++   103 00000313 C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++   103 0000031C 11                 
++   104 0000031D C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++   104 00000326 55                 
++   105 00000327 C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++   105 00000330 99                 
++   106 00000331 9BD93D24000200              fstcw [REF + 0x20 + 4]
++   107 00000338 0FB71D24000200              movzx ebx, word [REF + 0x20 + 4]
++   108 0000033F B805000000                  mov eax, 5
++   109 00000344 6681FB7F12                  cmp bx, 0x127f
++   110 00000349 0F85CE000000                jne bad2
++   111 0000034F C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++   111 00000358 11                 
++   112 00000359 C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++   112 00000362 55                 
++   113 00000363 C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++   113 0000036C 99                 
++   114 0000036D 9BD93D25000200              fstcw [REF + 0x20 + 5]
++   115 00000374 0FB71D25000200              movzx ebx, word [REF + 0x20 + 5]
++   116 0000037B B806000000                  mov eax, 6
++   117 00000380 6681FB7F12                  cmp bx, 0x127f
++   118 00000385 0F8592000000                jne bad2
++   119 0000038B C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++   119 00000394 11                 
++   120 00000395 C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++   120 0000039E 55                 
++   121 0000039F C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++   121 000003A8 99                 
++   122 000003A9 9BD93D26000200              fstcw [REF + 0x20 + 6]
++   123 000003B0 0FB71D26000200              movzx ebx, word [REF + 0x20 + 6]
++   124 000003B7 B807000000                  mov eax, 7
++   125 000003BC 6681FB7F12                  cmp bx, 0x127f
++   126 000003C1 755A                        jne bad2
++   127 000003C3 C70520000200443322-         mov dword [REF + 0x20], 0x11223344
++   127 000003CC 11                 
++   128 000003CD C70524000200887766-         mov dword [REF + 0x24], 0x55667788
++   128 000003D6 55                 
++   129 000003D7 C70528000200CCBBAA-         mov dword [REF + 0x28], 0x99aabbcc
++   129 000003E0 99                 
++   130 000003E1 9BD93D27000200              fstcw [REF + 0x20 + 7]
++   131 000003E8 0FB71D27000200              movzx ebx, word [REF + 0x20 + 7]
++   132 000003EF B808000000                  mov eax, 8
++   133 000003F4 6681FB7F12                  cmp bx, 0x127f
++   134 000003F9 7522                        jne bad2
++   135                                      ; as _control87 has it: the word 2 off a dword, read back as a dword
++   136 000003FB 83EC04                      sub esp, 4
++   137 000003FE 56                          push esi
++   138 000003FF 9BD97C2406                  fstcw [esp + 6]
++   139 00000404 8B5C2406                    mov ebx, [esp + 6]
++   140 00000408 5E                          pop esi
++   141 00000409 83C404                      add esp, 4
++   142 0000040C B809000000                  mov eax, 9
++   143 00000411 6681FB7F12                  cmp bx, 0x127f
++   144 00000416 7505                        jne bad2
++   145 00000418 B001                        mov al, 1
++   146 0000041A E6E0                        out STATUS_PORT, al
++   147 0000041C F4                          hlt
++   148                                  
++   149                                  bad2:
++   150 0000041D C1E010                      shl eax, 16
++   151 00000420 6689D8                      mov ax, bx
++   152 00000423 E7E4                        out 0xE4, eax
++   153                                  fail:
++   154 00000425 B0FF                        mov al, 0xff
++   155 00000427 E6E0                        out STATUS_PORT, al
++   156 00000429 F4                          hlt
++   157                                  
++   158 0000042A 89C3E4BA                step:  dd 0xbae4c389
++   159 0000042E DB0FC940                limit: dd 0x40c90fdb
++   160                                  
++   161 00000432 00<rep 3CEh>            times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_glide_cw.asm b/tests/programs/x87_glide_cw.asm
+new file mode 100644
+index 0000000..44a8200
+--- /dev/null
++++ b/tests/programs/x87_glide_cw.asm
+@@ -0,0 +1,136 @@
++; Glide's FPU precision routine: FNCLEX, FSTCW, the word read back, FLDCW.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    fninit
++    mov ax, 0x127f
++    push ax
++    fldcw [esp]
++    pop ax
++    mov edi, 4000
++.again:
++    ; work in flight first, in some rounds
++    test edi, 1
++    jz .plain
++    fld1
++    fldpi
++    fdivp st1, st0
++    fstp st0
++.plain:
++    test edi, 2
++    jz .call
++    fldpi
++    fsqrt
++    fstp dword [REF + 0x40]
++.call:
++    mov eax, 0xdead0340
++    call precision
++    mov eax, 0xdead0340
++    fnstcw [REF]
++    movzx eax, word [REF]
++    cmp ax, 0x107f
++    jne bad
++    ; and back, as double_precision_asm
++    mov eax, 0xdead0040
++    push eax
++    fnclex
++    fstcw [esp]
++    mov eax, [esp]
++    and eax, 0xfcff
++    or eax, 0x2ff
++    mov [esp], eax
++    fldcw [esp]
++    pop eax
++    fnstcw [REF]
++    movzx eax, word [REF]
++    cmp ax, 0x127f
++    jne bad
++    dec edi
++    jnz .again
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad:
++    out 0xE4, eax
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++precision:
++    push eax
++    fnclex
++    fstcw [esp]
++    mov eax, [esp]
++    and eax, 0xfcff
++    mov [esp], eax
++    fldcw [esp]
++    pop eax
++    ret
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_glide_cw.json b/tests/programs/x87_glide_cw.json
+new file mode 100644
+index 0000000..760034a
+--- /dev/null
++++ b/tests/programs/x87_glide_cw.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_glide_cw.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 6000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_glide_cw.lst b/tests/programs/x87_glide_cw.lst
+new file mode 100644
+index 0000000..6b52820
+--- /dev/null
++++ b/tests/programs/x87_glide_cw.lst
+@@ -0,0 +1,138 @@
++     1                                  ; Glide's FPU precision routine: FNCLEX, FSTCW, the word read back, FLDCW.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66 00000216 DBE3                        fninit
++    67 00000218 66B87F12                    mov ax, 0x127f
++    68 0000021C 6650                        push ax
++    69 0000021E D92C24                      fldcw [esp]
++    70 00000221 6658                        pop ax
++    71 00000223 BFA00F0000                  mov edi, 4000
++    72                                  .again:
++    73                                      ; work in flight first, in some rounds
++    74 00000228 F7C701000000                test edi, 1
++    75 0000022E 7408                        jz .plain
++    76 00000230 D9E8                        fld1
++    77 00000232 D9EB                        fldpi
++    78 00000234 DEF9                        fdivp st1, st0
++    79 00000236 DDD8                        fstp st0
++    80                                  .plain:
++    81 00000238 F7C702000000                test edi, 2
++    82 0000023E 740A                        jz .call
++    83 00000240 D9EB                        fldpi
++    84 00000242 D9FA                        fsqrt
++    85 00000244 D91D40000200                fstp dword [REF + 0x40]
++    86                                  .call:
++    87 0000024A B84003ADDE                  mov eax, 0xdead0340
++    88 0000024F E85A000000                  call precision
++    89 00000254 B84003ADDE                  mov eax, 0xdead0340
++    90 00000259 D93D00000200                fnstcw [REF]
++    91 0000025F 0FB70500000200              movzx eax, word [REF]
++    92 00000266 663D7F10                    cmp ax, 0x107f
++    93 0000026A 753B                        jne bad
++    94                                      ; and back, as double_precision_asm
++    95 0000026C B84000ADDE                  mov eax, 0xdead0040
++    96 00000271 50                          push eax
++    97 00000272 DBE2                        fnclex
++    98 00000274 9BD93C24                    fstcw [esp]
++    99 00000278 8B0424                      mov eax, [esp]
++   100 0000027B 25FFFC0000                  and eax, 0xfcff
++   101 00000280 0DFF020000                  or eax, 0x2ff
++   102 00000285 890424                      mov [esp], eax
++   103 00000288 D92C24                      fldcw [esp]
++   104 0000028B 58                          pop eax
++   105 0000028C D93D00000200                fnstcw [REF]
++   106 00000292 0FB70500000200              movzx eax, word [REF]
++   107 00000299 663D7F12                    cmp ax, 0x127f
++   108 0000029D 7508                        jne bad
++   109 0000029F 4F                          dec edi
++   110 000002A0 7586                        jnz .again
++   111 000002A2 B001                        mov al, 1
++   112 000002A4 E6E0                        out STATUS_PORT, al
++   113 000002A6 F4                          hlt
++   114                                  
++   115                                  bad:
++   116 000002A7 E7E4                        out 0xE4, eax
++   117                                  fail:
++   118 000002A9 B0FF                        mov al, 0xff
++   119 000002AB E6E0                        out STATUS_PORT, al
++   120 000002AD F4                          hlt
++   121                                  
++   122                                  precision:
++   123 000002AE 50                          push eax
++   124 000002AF DBE2                        fnclex
++   125 000002B1 9BD93C24                    fstcw [esp]
++   126 000002B5 8B0424                      mov eax, [esp]
++   127 000002B8 25FFFC0000                  and eax, 0xfcff
++   128 000002BD 890424                      mov [esp], eax
++   129 000002C0 D92C24                      fldcw [esp]
++   130 000002C3 58                          pop eax
++   131 000002C4 C3                          ret
++   132                                  
++   133 000002C5 89C3E4BA                step:  dd 0xbae4c389
++   134 000002C9 DB0FC940                limit: dd 0x40c90fdb
++   135                                  
++   136 000002CD 00<rep 533h>            times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_stcw_pop.asm b/tests/programs/x87_stcw_pop.asm
+new file mode 100644
+index 0000000..02a3acb
+--- /dev/null
++++ b/tests/programs/x87_stcw_pop.asm
+@@ -0,0 +1,101 @@
++; FSTCW then POP: POD's Watcom runtime reads it back with no wait between.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    fninit
++    ; as Watcom's runtime: the store, and the value read straight back
++    mov ecx, 1000
++.again:
++    push dword 0
++    fstcw [esp]
++    pop eax
++    cmp ax, 0x037f
++    jne bad
++    push dword 0
++    fnstcw [esp]
++    pop eax
++    cmp ax, 0x037f
++    jne bad
++    push dword 0
++    fnstsw [esp]
++    pop eax
++    cmp ax, 0
++    jne bad
++    dec ecx
++    jnz .again
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad:
++    out 0xE4, eax
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_stcw_pop.json b/tests/programs/x87_stcw_pop.json
+new file mode 100644
+index 0000000..3faa17a
+--- /dev/null
++++ b/tests/programs/x87_stcw_pop.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_stcw_pop.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_stcw_pop.lst b/tests/programs/x87_stcw_pop.lst
+new file mode 100644
+index 0000000..99ed0f5
+--- /dev/null
++++ b/tests/programs/x87_stcw_pop.lst
+@@ -0,0 +1,103 @@
++     1                                  ; FSTCW then POP: POD's Watcom runtime reads it back with no wait between.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66 00000216 DBE3                        fninit
++    67                                      ; as Watcom's runtime: the store, and the value read straight back
++    68 00000218 B9E8030000                  mov ecx, 1000
++    69                                  .again:
++    70 0000021D 6A00                        push dword 0
++    71 0000021F 9BD93C24                    fstcw [esp]
++    72 00000223 58                          pop eax
++    73 00000224 663D7F03                    cmp ax, 0x037f
++    74 00000228 7520                        jne bad
++    75 0000022A 6A00                        push dword 0
++    76 0000022C D93C24                      fnstcw [esp]
++    77 0000022F 58                          pop eax
++    78 00000230 663D7F03                    cmp ax, 0x037f
++    79 00000234 7514                        jne bad
++    80 00000236 6A00                        push dword 0
++    81 00000238 DD3C24                      fnstsw [esp]
++    82 0000023B 58                          pop eax
++    83 0000023C 6683F800                    cmp ax, 0
++    84 00000240 7508                        jne bad
++    85 00000242 49                          dec ecx
++    86 00000243 75D8                        jnz .again
++    87 00000245 B001                        mov al, 1
++    88 00000247 E6E0                        out STATUS_PORT, al
++    89 00000249 F4                          hlt
++    90                                  
++    91                                  bad:
++    92 0000024A E7E4                        out 0xE4, eax
++    93                                  fail:
++    94 0000024C B0FF                        mov al, 0xff
++    95 0000024E E6E0                        out STATUS_PORT, al
++    96 00000250 F4                          hlt
++    97                                  
++    98 00000251 89C3E4BA                step:  dd 0xbae4c389
++    99 00000255 DB0FC940                limit: dd 0x40c90fdb
++   100                                  
++   101 00000259 00<rep 5A7h>            times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_watcom_detect.asm b/tests/programs/x87_watcom_detect.asm
+new file mode 100644
+index 0000000..8ac2436
+--- /dev/null
++++ b/tests/programs/x87_watcom_detect.asm
+@@ -0,0 +1,102 @@
++; POD's Watcom runtime's 287/387 detection, its bytes, then the control word.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov edi, 200
++.again:
++    xor eax, eax
++    mov ax, 0x127f
++    call detect
++    mov ebx, eax
++    mov word [REF], 0
++    fnstcw [REF]
++    movzx eax, word [REF]
++    cmp ax, 0x127f
++    jne bad
++    ; a divide: inexact, masked, no exception
++    fld1
++    fld dword [CODE_BASE + three]
++    fdivp st1, st0
++    fstp dword [REF + 0x40]
++    fwait
++    dec edi
++    jnz .again
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad:
++    out 0xE4, eax
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++three: dd 0x40400000
++detect:
++    db 0x66, 0x50, 0x9b, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xd9, 0xc0, 0xd9, 0xe0, 0xde, 0xd9, 0xdf, 0xe0, 0xb0, 0x02, 0x9e, 0x74, 0x02, 0xb0, 0x03, 0x9b, 0xdb, 0xe3, 0xd9, 0x2c, 0x24, 0x66, 0x87, 0x04, 0x24, 0x66, 0x58, 0xc3
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_watcom_detect.json b/tests/programs/x87_watcom_detect.json
+new file mode 100644
+index 0000000..1114226
+--- /dev/null
++++ b/tests/programs/x87_watcom_detect.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_watcom_detect.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_watcom_detect.lst b/tests/programs/x87_watcom_detect.lst
+new file mode 100644
+index 0000000..9672bb7
+--- /dev/null
++++ b/tests/programs/x87_watcom_detect.lst
+@@ -0,0 +1,108 @@
++     1                                  ; POD's Watcom runtime's 287/387 detection, its bytes, then the control word.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66 00000216 BFC8000000                  mov edi, 200
++    67                                  .again:
++    68 0000021B 31C0                        xor eax, eax
++    69 0000021D 66B87F12                    mov ax, 0x127f
++    70 00000221 E842000000                  call detect
++    71 00000226 89C3                        mov ebx, eax
++    72 00000228 66C705000002000000          mov word [REF], 0
++    73 00000231 D93D00000200                fnstcw [REF]
++    74 00000237 0FB70500000200              movzx eax, word [REF]
++    75 0000023E 663D7F12                    cmp ax, 0x127f
++    76 00000242 7519                        jne bad
++    77                                      ; a divide: inexact, masked, no exception
++    78 00000244 D9E8                        fld1
++    79 00000246 D905[64020100]              fld dword [CODE_BASE + three]
++    80 0000024C DEF9                        fdivp st1, st0
++    81 0000024E D91D40000200                fstp dword [REF + 0x40]
++    82 00000254 9B                          fwait
++    83 00000255 4F                          dec edi
++    84 00000256 75C3                        jnz .again
++    85 00000258 B001                        mov al, 1
++    86 0000025A E6E0                        out STATUS_PORT, al
++    87 0000025C F4                          hlt
++    88                                  
++    89                                  bad:
++    90 0000025D E7E4                        out 0xE4, eax
++    91                                  fail:
++    92 0000025F B0FF                        mov al, 0xff
++    93 00000261 E6E0                        out STATUS_PORT, al
++    94 00000263 F4                          hlt
++    95                                  
++    96 00000264 00004040                three: dd 0x40400000
++    97                                  detect:
++    98 00000268 66509BDBE3D9E8D9EE-         db 0x66, 0x50, 0x9b, 0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xd9, 0xc0, 0xd9, 0xe0, 0xde, 0xd9, 0xdf, 0xe0, 0xb0, 0x02, 0x9e, 0x74, 0x02, 0xb0, 0x03, 0x9b, 0xdb, 0xe3, 0xd9, 0x2c, 0x24, 0x66, 0x87, 0x04, 0x24, 0x66, 0x58, 0xc3
++    98 00000271 DEF9D9C0D9E0DED9DF-
++    98 0000027A E0B0029E7402B0039B-
++    98 00000283 DBE3D92C2466870424-
++    98 0000028C 6658C3             
++    99 0000028F 89C3E4BA                step:  dd 0xbae4c389
++   100 00000293 DB0FC940                limit: dd 0x40c90fdb
++   101                                  
++   102 00000297 00<rep 569h>            times 0x800 - ($ - $$) db 0
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 901bf0e..d3d947e 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -39,7 +39,8 @@ module x87_control
+     output logic        queue_safe,             // Masked exceptions permit one queued command.
+ 
+     // Low-rate hardware diagnostics; sampled only by the MiSTer watchdog.
+-    output logic [31:0] debug_state             // Packed command/executor progress.
++    output logic [31:0] debug_state,            // Packed command/executor progress.
++    output logic [15:0] debug_cw                // The control word, for a logic analyzer.
+ );
+ 
+ typedef enum logic [3:0] {
+@@ -303,6 +304,7 @@ x87_reg_t             logexp_result;
+ logic   [7:0] v2_exec_uaddr;
+ 
+ wire [15:0] status_word = {status_flags[15:14], top, status_flags[10:0]};
++assign debug_cw = control_word;
+ wire [2:0] st0_index = top;
+ wire [2:0] cmd_st_index = top + command_fop[2:0];
+ assign debug_state = {
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index fa30c63..2dc4660 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -48,7 +48,8 @@ module x87_unit #(
+     output logic        busy_n,
+     output logic        pereq,
+     output logic        error_n,
+-    output logic [31:0] debug_state
++    output logic [31:0] debug_state,
++    output logic [15:0] debug_cw
+ );
+ 
+ logic        queue_safe;           // Masked-exception mode permits one queued command.
+@@ -151,7 +152,7 @@ if (ENABLE_X87) begin : gen_x87
+         .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+         .read_resp_data(read_resp_data),
+         .busy_n(ctl_busy_n), .pereq(ctl_pereq), .error_n(error_n),
+-        .queue_safe(queue_safe), .debug_state(debug_state)
++        .queue_safe(queue_safe), .debug_state(debug_state), .debug_cw(debug_cw)
+     );
+ end else begin : gen_no_x87
+     assign req_accepted = 1'b0;
+@@ -171,6 +172,7 @@ end else begin : gen_no_x87
+     assign queue_safe = 1'b0;
+     assign direct_ready = 1'b0;
+     assign debug_state = 32'h8000_0000;
++    assign debug_cw = 16'hffff;
+ end
+ endgenerate
+ 
+diff --git a/z486.sv b/z486.sv
+index d691107..d602935 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -74,6 +74,7 @@ module z486
+     output             dbg_pe,
+     output             dbg_vm,
+     output     [31:0]  dbg_x87_state,
++    output     [15:0]  dbg_x87_cw,
+ 
+     // A fault while delivering #DF shuts down the 386 and requests reset.
+     output triple_fault_reset
+@@ -3185,7 +3186,8 @@ x87_unit #(.ENABLE_X87(ENABLE_X87)) x87 (
+     .busy_n(x87_busy_n),
+     .pereq(x87_pereq),
+     .error_n(x87_error_n),
+-    .debug_state(dbg_x87_state)
++    .debug_state(dbg_x87_state),
++    .debug_cw(dbg_x87_cw)
+ );
+ 
+ 

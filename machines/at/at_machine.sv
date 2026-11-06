@@ -388,6 +388,7 @@ module at_machine #(
     logic        cpu_shutdown;      // a triple fault: resets the CPU, as the AT's logic did
     logic [15:0] dbg_cs;            // where the CPU is (z386 and z486; the logic analyzer's)
     logic [31:0] dbg_eip;
+    logic [15:0] dbg_x87_cw = 16'hffff; // the x87's control word (z486; the logic analyzer's)
     wire         cpu_rst = rst || cpu_rst_cnt != 0;
 
     // synthesis translate_off
@@ -431,6 +432,7 @@ module at_machine #(
             .valid(z_valid), .ready(z_ready), .write(z_write), .io(z_io),
             .resp_valid(z_resp), .line_resp_valid(1'b0),
             .intr(intr), .nmi(1'b0), .inta(z_inta), .x87_ferr(fpu_ferr), .x87_ignne(fpu_ignne),
+            .dbg_x87_cw(dbg_x87_cw),
             .snoop_addr({8'd0, dma_waddr}), .snoop_valid(dma_mem_we),
             .a20_enable(a20), .cpu_speed_sel(3'd0),
             .fast_off_req(1'b0), .cache_off_req(1'b0), .x87_off_req(1'b0),
@@ -1845,7 +1847,7 @@ module at_machine #(
                           bus_write ? data_out : din, address};
     assign la_probe[1] = {intr, dma_hlda, dma_hrq, sb_drq16, fdc_drq, sb_drq, dma2_ack, dma_ack,
                           irq2v, irq1v, io_wr, io_rd, la_io};
-    assign la_probe[2] = {is_io && bus_valid ? address[15:0] : 16'hffff, dbg_cs, dbg_eip};
+    assign la_probe[2] = {is_io && bus_valid ? address[15:0] : dbg_x87_cw, dbg_cs, dbg_eip};
     assign la_probe[3] = {5'd0, dma_ddr_done, irq1v[6], irq1v[5], dma_hlda, dma_hrq, sb_drq16,
                           fdc_drq, sb_drq, dma_eop_n, dma_mw_n, dma_mr_n, dma2_ack, dma_ack,
                           dma_wbyte, dma_rbyte, dma_addr};
