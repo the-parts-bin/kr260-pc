@@ -1,3 +1,173 @@
+diff --git a/tests/programs/x87_pf_after.asm b/tests/programs/x87_pf_after.asm
+new file mode 100644
+index 0000000..55fdaf2
+--- /dev/null
++++ b/tests/programs/x87_pf_after.asm
+@@ -0,0 +1,99 @@
++; An FSTP that finished, then an integer store that faults: the pop stands.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fstp qword [REF]
++    call unmap
++    fstp qword [REF + 0x100]
++fault_op:
++    mov [edx], eax
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_after.json b/tests/programs/x87_pf_after.json
+new file mode 100644
+index 0000000..545dfa1
+--- /dev/null
++++ b/tests/programs/x87_pf_after.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_after.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
 diff --git a/tests/programs/x87_pf_env.asm b/tests/programs/x87_pf_env.asm
 new file mode 100644
 index 0000000..1b3d1eb
@@ -1170,6 +1340,381 @@ index 0000000..f69795c
 +  "requires_x87": true
 +}
 \ No newline at end of file
+diff --git a/tests/programs/x87_pf_sav_split.asm b/tests/programs/x87_pf_sav_split.asm
+new file mode 100644
+index 0000000..5d96ad1
+--- /dev/null
++++ b/tests/programs/x87_pf_sav_split.asm
+@@ -0,0 +1,94 @@
++; An FNSAVE across into a page that is not present: its state stays until done.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE - 64
++    fninit
++    fld1
++    fld1
++    call unmap
++fault_op:
++    fnsave [edx]
++    fnstsw ax
++    and ax, 0x3800
++    jnz fail
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_sav_split.json b/tests/programs/x87_pf_sav_split.json
+new file mode 100644
+index 0000000..cb589e0
+--- /dev/null
++++ b/tests/programs/x87_pf_sav_split.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_sav_split.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_sincos.asm b/tests/programs/x87_pf_sincos.asm
+new file mode 100644
+index 0000000..1fdeca7
+--- /dev/null
++++ b/tests/programs/x87_pf_sincos.asm
+@@ -0,0 +1,139 @@
++; MMUTILSE.DLL's sine and cosine tables, their pages demand-mapped by #PF.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    push ebx
++    inc dword [REF + 0x3f00]
++    mov eax, cr2
++    mov ebx, eax
++    shr ebx, 12
++    and eax, 0xfffff000
++    or eax, 3
++    mov [0x1000 + ebx * 4], eax
++    pop ebx
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x3f00], 0
++    ; the two tables' pages not present: 0x21000, 0x22000
++    mov dword [0x1000 + 0x21 * 4], 0
++    mov dword [0x1000 + 0x22 * 4], 0
++    mov eax, 0x21000
++    invlpg [eax]
++    mov eax, 0x22000
++    invlpg [eax]
++    fninit
++    fldz
++    mov ecx, 0x800
++    mov edi, 1000
++.loop:
++    fld st0
++    fld st1
++    fxch st1
++    fsin
++    add ecx, 4
++    fxch st1
++    fcos
++    fxch st2
++    fsub dword [CODE_BASE + step]
++    fxch st1
++    fstp dword [ecx + 0x20800]
++    fxch st1
++    fstp dword [ecx + 0x21800]
++    fcom dword [CODE_BASE + limit]
++    fnstsw ax
++    dec edi
++    jnz .loop
++    fstp st0
++    fnstsw ax
++    and ax, 0x3800
++    jnz fail
++    ; every value finite, past both page boundaries, cos near 1 then falling
++    mov ecx, 0x804
++.chk:
++    mov eax, [ecx + 0x20800]
++    and eax, 0x7f800000
++    cmp eax, 0x7f800000
++    je bad
++    mov eax, [ecx + 0x21800]
++    and eax, 0x7f800000
++    cmp eax, 0x7f800000
++    je bad2
++    add ecx, 4
++    cmp ecx, 0x800 + 4 * 1000
++    jbe .chk
++    cmp dword [REF + 0x3f00], 2
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++bad:
++    mov eax, ecx
++    out 0xE4, eax
++    jmp fail
++bad2:
++    mov eax, ecx
++    or eax, 0x10000
++    out 0xE4, eax
++fail:
++    mov eax, [REF + 0x3f00]
++    shl eax, 24
++    out 0xE4, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_sincos.json b/tests/programs/x87_pf_sincos.json
+new file mode 100644
+index 0000000..a515a18
+--- /dev/null
++++ b/tests/programs/x87_pf_sincos.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_sincos.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
 diff --git a/tests/programs/x87_pf_st_bcd.asm b/tests/programs/x87_pf_st_bcd.asm
 new file mode 100644
 index 0000000..697ad83
@@ -2047,27 +2592,528 @@ index 0000000..0ed010e
 +  "requires_x87": true
 +}
 \ No newline at end of file
+diff --git a/tests/programs/x87_pf_st_split.asm b/tests/programs/x87_pf_st_split.asm
+new file mode 100644
+index 0000000..2612274
+--- /dev/null
++++ b/tests/programs/x87_pf_st_split.asm
+@@ -0,0 +1,105 @@
++; An FSTP m64 across into a page that is not present: the second word faults.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE - 4
++    fninit
++    fld1
++    fldpi
++    fmul st0, st1
++    fld st0
++    fstp qword [REF]
++    call unmap
++fault_op:
++    fstp qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    mov eax, [REF + 0]
++    cmp eax, [PAGE - 4]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE]
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_split.json b/tests/programs/x87_pf_st_split.json
+new file mode 100644
+index 0000000..4428e36
+--- /dev/null
++++ b/tests/programs/x87_pf_st_split.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_split.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_sincos_loop.asm b/tests/programs/x87_sincos_loop.asm
+new file mode 100644
+index 0000000..a4453ae
+--- /dev/null
++++ b/tests/programs/x87_sincos_loop.asm
+@@ -0,0 +1,116 @@
++; MMUTILSE.DLL's sine and cosine tables: FSIN, FCOS, FXCH and FSTP m32 in a loop.
++; The #PF handler maps the page and returns to the instruction, as Windows does.
++; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++; Windows 98 Setup locked up on an FSTP m64 here.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    nop
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    fninit
++    fldz
++    xor ecx, ecx
++    mov edi, 1000
++.loop:
++    fld st0
++    fld st1
++    fxch st1
++    fsin
++    add ecx, 4
++    fxch st1
++    fcos
++    fxch st2
++    fsub dword [CODE_BASE + step]
++    fxch st1
++    fstp dword [ecx + REF]
++    fxch st1
++    fstp dword [ecx + REF + 0x1000]
++    fcom dword [CODE_BASE + limit]
++    fnstsw ax
++    dec edi
++    jnz .loop
++    fstp st0
++    fnstsw ax
++    and ax, 0x3800
++    jnz fail
++    cmp dword [REF + 4 + 0x1000], 0x3f800000    ; cos 0
++    jne fail
++    cmp dword [REF + 4], 0
++    jne fail
++    mov eax, [REF + 4 + 0x1000 + 400]
++    and eax, 0x7f800000
++    cmp eax, 0x7f800000                         ; no NaN at step 100
++    je fail
++    mov eax, [REF + 4 + 400]
++    and eax, 0x7f800000
++    cmp eax, 0x7f800000
++    je fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++step:  dd 0xbae4c389
++limit: dd 0x40c90fdb
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_sincos_loop.json b/tests/programs/x87_sincos_loop.json
+new file mode 100644
+index 0000000..434a850
+--- /dev/null
++++ b/tests/programs/x87_sincos_loop.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_sincos_loop.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_sincos_loop.lst b/tests/programs/x87_sincos_loop.lst
+new file mode 100644
+index 0000000..ea1dd1a
+--- /dev/null
++++ b/tests/programs/x87_sincos_loop.lst
+@@ -0,0 +1,119 @@
++     1                                  ; MMUTILSE.DLL's sine and cosine tables: FSIN, FCOS, FXCH and FSTP m32 in a loop.
++     2                                  ; The #PF handler maps the page and returns to the instruction, as Windows does.
++     3                                  ; An x87 transfer must survive that: nothing committed before the restart, nothing left waiting.
++     4                                  ; Windows 98 Setup locked up on an FSTP m64 here.
++     5                                  
++     6                                  BITS 32
++     7                                  ORG 0
++     8                                  
++     9                                  STATUS_PORT equ 0xE0
++    10                                  CODE_BASE   equ 0x00010000
++    11                                  PAGE        equ 0x00030000
++    12                                  PTE         equ 0x00001000 + (PAGE >> 12) * 4
++    13                                  REF         equ 0x00020000
++    14                                  
++    15                                  align 8
++    16                                  gdt:
++    17 00000000 0000000000000000            dq 0
++    18 00000008 FFFF0000019BCF00            dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    19 00000010 FFFF00000093CF00            dq 0x00cf93000000ffff     ; 0x10: data, base 0
++    20                                  gdt_end:
++    21                                  
++    22                                  gdt_desc:
++    23 00000018 1700                        dw gdt_end - gdt - 1
++    24 0000001A [00000100]                  dd CODE_BASE + gdt
++    25                                  
++    26                                  pf_handler:
++    27 0000001E 50                          push eax
++    28 0000001F FF0500020200                inc dword [REF + 0x200]
++    29 00000025 0F20D0                      mov eax, cr2
++    30 00000028 3D00000300                  cmp eax, PAGE
++    31 0000002D 7519                        jne fail_handler
++    32 0000002F 837C240402                  cmp dword [esp + 4], 2
++    33 00000034 7512                        jne fail_handler
++    34 00000036 90                          nop
++    35 00000037 750F                        jne fail_handler
++    36 00000039 C705C0100000030003-         mov dword [PTE], PAGE | 3
++    36 00000042 00                 
++    37 00000043 58                          pop eax
++    38 00000044 83C404                      add esp, 4
++    39 00000047 CF                          iretd
++    40                                  
++    41                                  fail_handler:
++    42 00000048 B0FF                        mov al, 0xff
++    43 0000004A E6E0                        out STATUS_PORT, al
++    44 0000004C F4                          hlt
++    45                                  
++    46 0000004D 90<rep 3h>              align 8
++    47                                  idt:
++    48 00000050 0000000000000000-           times 14 dq 0
++    48 00000050 <rep Eh>           
++    49 000000C0 [1E00]                      dw pf_handler
++    50 000000C2 0800                        dw 0x0008
++    51 000000C4 00                          db 0
++    52 000000C5 8E                          db 0x8e
++    53 000000C6 0000                        dw 0
++    54                                  idt_end:
++    55                                  
++    56                                  idt_desc:
++    57 000000C8 7700                        dw idt_end - idt - 1
++    58 000000CA [50000100]                  dd CODE_BASE + idt
++    59                                  
++    60 000000CE 90<rep 132h>            times 0x200 - ($ - $$) db 0x90
++    61                                  start:
++    62 00000200 FA                          cli
++    63 00000201 2E0F0115[18000000]          lgdt [cs:gdt_desc]
++    64 00000209 2E0F011D[C8000000]          lidt [cs:idt_desc]
++    65 00000211 BC00800000                  mov esp, 0x8000
++    66 00000216 DBE3                        fninit
++    67 00000218 D9EE                        fldz
++    68 0000021A 31C9                        xor ecx, ecx
++    69 0000021C BFE8030000                  mov edi, 1000
++    70                                  .loop:
++    71 00000221 D9C0                        fld st0
++    72 00000223 D9C1                        fld st1
++    73 00000225 D9C9                        fxch st1
++    74 00000227 D9FE                        fsin
++    75 00000229 83C104                      add ecx, 4
++    76 0000022C D9C9                        fxch st1
++    77 0000022E D9FF                        fcos
++    78 00000230 D9CA                        fxch st2
++    79 00000232 D825[9E020100]              fsub dword [CODE_BASE + step]
++    80 00000238 D9C9                        fxch st1
++    81 0000023A D99900000200                fstp dword [ecx + REF]
++    82 00000240 D9C9                        fxch st1
++    83 00000242 D99900100200                fstp dword [ecx + REF + 0x1000]
++    84 00000248 D815[A2020100]              fcom dword [CODE_BASE + limit]
++    85 0000024E DFE0                        fnstsw ax
++    86 00000250 4F                          dec edi
++    87 00000251 75CE                        jnz .loop
++    88 00000253 DDD8                        fstp st0
++    89 00000255 DFE0                        fnstsw ax
++    90 00000257 66250038                    and ax, 0x3800
++    91 0000025B 753C                        jnz fail
++    92 0000025D 813D04100200000080-         cmp dword [REF + 4 + 0x1000], 0x3f800000    ; cos 0
++    92 00000266 3F                 
++    93 00000267 7530                        jne fail
++    94 00000269 833D0400020000              cmp dword [REF + 4], 0
++    95 00000270 7527                        jne fail
++    96 00000272 A194110200                  mov eax, [REF + 4 + 0x1000 + 400]
++    97 00000277 250000807F                  and eax, 0x7f800000
++    98 0000027C 3D0000807F                  cmp eax, 0x7f800000                         ; no NaN at step 100
++    99 00000281 7416                        je fail
++   100 00000283 A194010200                  mov eax, [REF + 4 + 400]
++   101 00000288 250000807F                  and eax, 0x7f800000
++   102 0000028D 3D0000807F                  cmp eax, 0x7f800000
++   103 00000292 7405                        je fail
++   104 00000294 B001                        mov al, 1
++   105 00000296 E6E0                        out STATUS_PORT, al
++   106 00000298 F4                          hlt
++   107                                  
++   108                                  fail:
++   109 00000299 B0FF                        mov al, 0xff
++   110 0000029B E6E0                        out STATUS_PORT, al
++   111 0000029D F4                          hlt
++   112                                  
++   113 0000029E 89C3E4BA                step:  dd 0xbae4c389
++   114 000002A2 DB0FC940                limit: dd 0x40c90fdb
++   115                                  
++   116 000002A6 00<rep 55Ah>            times 0x800 - ($ - $$) db 0
 diff --git a/x87/x87_control.sv b/x87/x87_control.sv
-index fc7fa6c..f4bc9c1 100644
+index fc7fa6c..901bf0e 100644
 --- a/x87/x87_control.sv
 +++ b/x87/x87_control.sv
-@@ -31,6 +31,7 @@ module x87_control
+@@ -31,6 +31,8 @@ module x87_control
      output logic        read_resp_valid,        // read_resp_data is valid.
      output logic [31:0] read_resp_data,         // x87-to-CPU status/result data.
  
 +    input  logic        tx_abort,               // The CPU's store faulted: drop the transfer.
++    input  logic        tx_commit,              // The CPU issued its next instruction.
      output logic        busy_n,                 // Active-low arithmetic busy status.
      output logic        pereq,                  // CPU operand-transfer/completion request.
      output logic        error_n,                // Active-low unmasked-error status.
-@@ -160,6 +161,7 @@ logic         bcd_sign;
+@@ -160,6 +162,11 @@ logic         bcd_sign;
  logic         bcd_load_pending;          // FBLD: BCD-to-binary steps in tx_state_shift.
  logic         bcd_load_negate;           // FBLD: the loaded value takes the BCD sign.
  logic         pop_pending;
-+logic         tx_pop;                  // A store's pop, due with its last word.
++logic         tx_pop;                  // A store's pop, due when it has committed.
++// The CPU has every word, but its write can still fault: until it goes on to
++// the next instruction (or the next x87 command comes), the store may restart.
++logic         tx_done_pending;
++tx_kind_t     tx_done_kind;
  logic         result_write_pending;    // Serialized architectural stack replacement.
  logic [2:0]   result_write_index;
  logic [79:0]  result_write_raw;
-@@ -827,7 +829,8 @@ assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
+@@ -745,6 +752,7 @@ wire restartable_rx_command = !core_cmd_direct && (rx_kind != RX_NONE) &&
+ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
+                    (tx_kind == TX_NONE) &&
+                    (transfer_count == 2'd0) &&
++                   !tx_done_pending &&
+                    !command_pending && !stack_write_a && !stack_write_b &&
+                    !push_pending &&
+                    (!memory_math_pending || restartable_rx_command) &&
+@@ -827,7 +835,8 @@ assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
  // operand transfers. Keep it asserted throughout an accepted command because
  // a one-cycle completion pulse can precede the CPU's CORWAIT sample.
  assign pereq = (rx_kind != RX_NONE) || poly_active ||
@@ -2077,7 +3123,7 @@ index fc7fa6c..f4bc9c1 100644
                 direct_m32_pending || command_pending ||
                 stack_write_a || stack_write_b ||
                 push_pending || memory_math_pending ||
-@@ -944,7 +947,7 @@ assign v2_exec_op_port = v2_exec_op;
+@@ -944,7 +953,7 @@ assign v2_exec_op_port = v2_exec_op;
  x87_transfer_fifo transfer_fifo (
      .clk(clk),
      .reset(reset),
@@ -2086,15 +3132,17 @@ index fc7fa6c..f4bc9c1 100644
      .push_valid(transfer_push_valid),
      .push_data(transfer_push_data),
      .push_ready(transfer_push_ready),
-@@ -1134,6 +1137,7 @@ always_ff @(posedge clk) begin
+@@ -1134,6 +1143,9 @@ always_ff @(posedge clk) begin
          bcd_load_pending <= 1'b0;
          bcd_load_negate <= 1'b0;
          pop_pending <= 1'b0;
 +        tx_pop <= 1'b0;
++        tx_done_pending <= 1'b0;
++        tx_done_kind <= TX_NONE;
          result_write_pending <= 1'b0;
          result_write_index <= 3'd0;
          result_write_raw <= 80'h0;
-@@ -1286,7 +1290,7 @@ always_ff @(posedge clk) begin
+@@ -1286,7 +1298,7 @@ always_ff @(posedge clk) begin
                  tx_kind <= TX_VALUE;
                  tx_generation_done <= 1'b0;
                  if (store_pop && (!store_source_empty || control_word[0]))
@@ -2103,7 +3151,7 @@ index fc7fa6c..f4bc9c1 100644
              end else begin
                  v2_exec_op <= store_integer ? X87_CONVERT_FIST
                                : (store_width == 2'd0)
-@@ -1353,7 +1357,7 @@ always_ff @(posedge clk) begin
+@@ -1353,7 +1365,7 @@ always_ff @(posedge clk) begin
                              if (!v2_exec_invalid)
                                  raise_invalid();
                              if (store_pop && control_word[0])
@@ -2112,7 +3160,7 @@ index fc7fa6c..f4bc9c1 100644
                          end else begin
                              tx_state_shift <= {96'h0, bcd_magnitude};
                              bcd_shift_count <= 7'd64;
-@@ -1399,7 +1403,7 @@ always_ff @(posedge clk) begin
+@@ -1399,7 +1411,7 @@ always_ff @(posedge clk) begin
                           ? (!(v2_exec_invalid || store_source_empty) ||
                              control_word[0])
                           : (!store_source_empty || control_word[0])))
@@ -2121,7 +3169,7 @@ index fc7fa6c..f4bc9c1 100644
                  end
                  default: ;
              endcase
-@@ -1420,7 +1424,7 @@ always_ff @(posedge clk) begin
+@@ -1420,7 +1432,7 @@ always_ff @(posedge clk) begin
                  bcd_convert_pending <= 1'b0;
                  store_bcd <= 1'b0;
                  if (store_pop && (!store_source_empty || control_word[0]))
@@ -2130,31 +3178,57 @@ index fc7fa6c..f4bc9c1 100644
              end
          end
  
-@@ -2736,6 +2740,22 @@ always_ff @(posedge clk) begin
-             tx_index <= 5'd0;
-             tx_generation_done <= 1'b0;
-             tx_byte_offset <= 3'd0;
-+            // (a store's pop only now: until its last word is taken, a #PF
-+            // may yet restart the instruction, which needs the value)
-+            pop_pending <= tx_pop;
-+            tx_pop <= 1'b0;
-+        end
-+
-+        // The CPU's write faulted, the instruction will start over: nothing
-+        // of the transfer stays (a restarted store finds the x87 idle, its
-+        // value still on the stack; saves' side effects come only at the end)
-+        if (tx_abort && tx_kind != TX_NONE) begin
+@@ -2720,22 +2732,44 @@ always_ff @(posedge clk) begin
+             read_resp_valid <= 1'b1;
+         end
+ 
+-        // Architectural save side effects occur only after the CPU consumes
+-        // the final queued word, preserving the previous visible ordering.
+         if (tx_consume_fire && tx_generation_done &&
+             (transfer_count == 2'd1)) begin
+-            if (tx_kind == TX_ENV)
++            tx_done_pending <= 1'b1;
++            tx_done_kind <= tx_kind;
 +            tx_kind <= TX_NONE;
 +            tx_index <= 5'd0;
 +            tx_generation_done <= 1'b0;
 +            tx_byte_offset <= 3'd0;
++        end
++
++        // A store's pop and a save's side effects, once it can't fault: the
++        // CPU takes the last word before it writes it, and a restarted store
++        // needs its value. (Before the next command in any case: that sees
++        // them, and it can't come from a store still faulting.)
++        if (tx_done_pending && (tx_commit || core_cmd_valid)) begin
++            if (tx_done_kind == TX_ENV)
+                 control_word[5:0] <= 6'h3f;
+-            else if (tx_kind == TX_STATE) begin
++            else if (tx_done_kind == TX_STATE) begin
+                 control_word <= 16'h037f;
+                 status_flags <= 16'h0000;
+                 top <= 3'd0;
+                 clear_stack();
+             end
++            pop_pending <= tx_pop;
 +            tx_pop <= 1'b0;
++            tx_done_pending <= 1'b0;
++        end
++
++        // The CPU's write faulted, the instruction will start over: nothing
++        // of the transfer stays, it finds the x87 idle, its value on the stack
++        if (tx_abort && (tx_kind != TX_NONE || tx_done_pending)) begin
+             tx_kind <= TX_NONE;
+             tx_index <= 5'd0;
+             tx_generation_done <= 1'b0;
+             tx_byte_offset <= 3'd0;
++            tx_pop <= 1'b0;
++            tx_done_pending <= 1'b0;
 +            pop_pending <= 1'b0;
          end
      end
  
 diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
-index a530ca7..1cd80f9 100644
+index a530ca7..fa30c63 100644
 --- a/x87/x87_unit.sv
 +++ b/x87/x87_unit.sv
 @@ -43,6 +43,7 @@ module x87_unit #(
@@ -2170,7 +3244,7 @@ index a530ca7..1cd80f9 100644
  
      x87_control control (
 -        .clk(clk), .reset(!reset_n),
-+        .clk(clk), .reset(!reset_n), .tx_abort(tx_abort),
++        .clk(clk), .reset(!reset_n), .tx_abort(tx_abort), .tx_commit(direct_launch),
          .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
          .direct_m32_valid(direct_valid), .direct_m32_fop(direct_fop),
          .direct_m32_data(direct_data_r), .direct_m32_ready(direct_ready),
