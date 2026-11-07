@@ -1,0 +1,101 @@
+p5 x87: a register form waits for the bridge instead of taking the 386 routine
+
+A register-form instruction that found the bridge still holding an
+older command fell back to the 386 coprocessor routine, so every other
+instruction of a dependent chain paid its handshake. With FAST it now
+takes the direct path and its word is held until the bridge takes the
+command (on the bridge's registered idle state: its acceptance depends
+on paging's request and so on the stall), so no command outlives its
+instruction. Dependent FADD/FMUL 9.6 to 7 clocks. A 486 keeps its
+routine.
+
+diff --git a/x87/x87_bridge.sv b/x87/x87_bridge.sv
+index 0e5773d..8061dcb 100644
+--- a/x87/x87_bridge.sv
++++ b/x87/x87_bridge.sv
+@@ -16,6 +16,7 @@ module x87_bridge (
+     output logic        req_read_complete,
+     output logic [31:0] req_rdata,
+     output logic        posted_pending,     // a posted write still awaits dispatch
++    output logic        idle,               // the next request is accepted at once (registered state)
+ 
+     output logic        cmd_valid,          // Registered command-stream request.
+     output logic [10:0] cmd_fop,            // ESC opcode plus complete ModR/M FOP.
+@@ -61,6 +62,7 @@ always_comb begin
+                    ((state == BR_COMPLETE) && !write_r);
+     req_read_complete = (state == BR_COMPLETE) && !write_r;
+     posted_pending = (state == BR_DISPATCH) && write_r;
++    idle = (state == BR_IDLE);
+     req_rdata = rdata_r;
+ 
+     // Keep the command-stream exclusion seen by the direct m32 path behind
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 3b68e25..6c5ccb7 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -68,16 +68,18 @@ logic [31:0] direct_data_r;        // Buffered direct m32 operand.
+ // still sit in the bridge (posted, or a register form's not yet accepted).
+ wire         bridge_drained;
+ wire         direct_valid = direct_active && direct_data_valid_r && bridge_drained;
+-// Register forms: the FOP is posted to the bridge as a command write, in the
+-// executing instruction's first cycle. Taken only when the 386 routine would
+-// post it at once: CR0 allows x87 use, no unmasked exception is pending, the
+-// x87 is idle or may queue one command, and the bridge is free (no posted or
+-// direct command still waiting), so the bridge accepts it immediately.
++// Register forms: the FOP is posted to the bridge as a command write from the
++// executing instruction's first cycle. Taken when CR0 allows x87 use, no
++// unmasked exception is pending and the x87 is idle or may queue one command.
++// With FAST, when the bridge still holds an older command, the instruction's
++// word is held until the bridge takes this one, so no command outlives its
++// instruction (an interrupt's cancel would drop it); a 486 takes its routine.
+ logic        direct_reg_r;         // The issued instruction took the register path.
+ logic        dcmd_pending_r;       // ...and its command awaits bridge acceptance.
+ logic        posted_pending;       // The bridge holds a posted write.
+ assign       bridge_drained = !posted_pending && !dcmd_pending_r;
+ logic        br_accepted, br_complete;
++logic        br_idle;              // Registered: a request now is accepted now.
+ logic        br_read_complete;
+ logic [31:0] br_rdata;
+ // m32 stores: in the store word, post the FOP, then read the result from the
+@@ -113,7 +115,10 @@ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+ assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE)) || ld64_hold;
+-assign direct_stall = (direct_active && !direct_release) || store_hold;
++// (the bridge's registered idle state, not its acceptance: that depends on
++// paging's request and so on this stall)
++assign direct_stall = (direct_active && !direct_release) || store_hold ||
++                      (dcmd_pending_r && !br_idle);
+ 
+ generate
+ if (ENABLE_X87) begin : gen_x87
+@@ -155,7 +160,7 @@ if (ENABLE_X87) begin : gen_x87
+         .req_wdata(own_cmd ? {21'd0, direct_fop} : req_wdata),
+         .req_accepted(br_accepted), .req_complete(br_complete),
+         .req_read_complete(br_read_complete), .req_rdata(br_rdata),
+-        .posted_pending(posted_pending),
++        .posted_pending(posted_pending), .idle(br_idle),
+         .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+         .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+         .word_in_data(word_in_data), .word_in_ready(word_in_ready),
+@@ -190,6 +195,7 @@ end else begin : gen_no_x87
+     assign br_rdata = 32'h0;
+     assign br_complete = 1'b0;
+     assign posted_pending = 1'b0;
++    assign br_idle = 1'b1;
+     assign req_read_complete = 1'b0;
+     assign req_rdata = 32'h0;
+     assign busy_n = 1'b1;
+@@ -264,10 +270,10 @@ always_ff @(posedge clk) begin
+                                  !posted_pending && !dcmd_pending_r && (st_state == ST_IDLE);
+             direct_reg_r        <= ENABLE_X87 && direct_candidate && direct_reg &&
+                                  direct_allowed && error_n && (busy_n || queue_safe) &&
+-                                 !posted_pending && !dcmd_pending_r;
++                                 (FAST || !posted_pending) && !dcmd_pending_r;
+             dcmd_pending_r      <= ENABLE_X87 && direct_candidate && direct_reg &&
+                                  direct_allowed && error_n && (busy_n || queue_safe) &&
+-                                 !posted_pending && !dcmd_pending_r;
++                                 (FAST || !posted_pending) && !dcmd_pending_r;
+             direct_issued_r     <= 1'b0;
+             direct_crossing_r   <= 1'b0;
+             direct_data_valid_r <= 1'b0;
