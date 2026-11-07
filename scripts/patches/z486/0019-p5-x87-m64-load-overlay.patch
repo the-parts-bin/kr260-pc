@@ -1,0 +1,906 @@
+p5 x87: FLD m64 and the DC m64 arithmetic go straight to the x87
+
+An overlay (A10-A17) for 4DB in 32-bit code on the Pentium-like CPU:
+microcode reads both dwords (limits and page faults before anything is
+posted), the x87 unit takes the low one from OPR_R as the high one is
+read and the high one in the last word, which posts the FOP with both
+and holds until control accepts; control pushes the high dword the cycle
+after the command. With FAST a normal double converts in one step, as a
+normal single already does. FLD m64 about 24 to 8 clocks, FADD m64 36.5
+to 16, FMUL m64 35 to 13.
+
+A direct operand (m32 too) now waits until no older command is left in
+the bridge: a register form's command not yet accepted could otherwise
+be overtaken.
+
+Test x87_m64_operands: m64 operands with nonzero low dwords, cached,
+after different predecessors, against double-precision results.
+
+diff --git a/pla_group_entry.hex b/pla_group_entry.hex
+index 24fda1e..aec3133 100644
+--- a/pla_group_entry.hex
++++ b/pla_group_entry.hex
+@@ -671,7 +671,7 @@
+ 1c2744709d11c2744709d1
+ 005380014e0005380014e0
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+ 001304004c1001304004c1
+ 1c2744709d11c2744709d1
+@@ -863,21 +863,21 @@
+ 000ea8003aa000ea8003aa
+ 000ea8003aa000ea8003aa
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 1c2744709d11c2744709d1
+-00536c014db00536c014db
++20684081a1020684081a10
+ 000f34003cd000f34003cd
+ 246714919c5246714919c5
+ 000f34003cd000f34003cd
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index 780f2c7..a4e04fb 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00
++        6'd8: begin  // 9D3 A00 A10
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index a32ad98..1fd1437 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -93,6 +93,7 @@ class OverlayQualifier(IntEnum):
+     X87_REG = 4
+     X87_ST_M32 = 5
+     X87_ST_M64 = 6
++    X87_LD_M64 = 7
+ 
+ 
+ class RecipeAction(IntEnum):
+@@ -341,6 +342,29 @@ PATCHES = [
+     Patch(0xA0B, "x87 m64 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
++    # FLD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
++    # CPU's: both dwords read by microcode (so limits and paging fault before
++    # the command). A read's data is in OPR_R the word after its DLY word, so
++    # hardware takes the low dword as the high one is read, and the high one
++    # in the last word, which posts the FOP with both to the x87 and holds
++    # until the x87 accepts. Falls back to 4DB when not taken.
++    Patch(0xA10, "x87 m64 load overlay: fallback point",
++          copy_from=0x20E),
++    Patch(0xA11, "x87 m64 load overlay: fallback delay slot",
++          copy_from=0x20E),
++    Patch(0xA12, "x87 m64 load overlay: read the low dword into OPR_R",
++          copy_from=0x030, fields=dict(bus=0x16)),
++    Patch(0xA13, "x87 m64 load overlay: after the read (DLY), IND += 4",
++          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
++    Patch(0xA14, "x87 m64 load overlay: read the high dword; the low one (OPR_R now) to the x87",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, bus=0x16)),
++    Patch(0xA15, "x87 m64 load overlay: wait for the read (DLY)",
++          copy_from=0x030, fields=dict(sub=0, bus=0x3F)),
++    Patch(0xA16, "x87 m64 load overlay: FOP and both dwords posted, retire",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, op=0)),
++    Patch(0xA17, "x87 m64 load overlay: RNI delay slot",
++          copy_from=0x047),
++
+     # Cached RMW alternate entries. RD_FAST/WR_FAST are semantic actions owned
+     # by the entry, while the ordinary fields keep ALU, flags, OPR_R/OPR_W and
+     # RNI behavior in the microcode/data-unit path. Rejected RD_FAST probes
+@@ -660,6 +684,10 @@ OVERLAY_RECIPES = [
+                   (0x9D3, 0x9D4, 0x9D5, 0x9D6, 0x9D7, 0x9D8), OverlayQualifier.X87_ST_M32,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
++    OverlayRecipe("x87-ld-m64", 0x4DB, 0xA10, EarlyKind.SEQ,
++                  tuple(range(0xA10, 0xA18)), OverlayQualifier.X87_LD_M64,
++                  RecipeAction.X87_OVERLAY, "x87-direct-load64",
++                  ("ea", "paging", "x87-order"), True),
+     OverlayRecipe("x87-st-m64", 0x540, 0xA00, EarlyKind.SEQ,
+                   tuple(range(0xA00, 0xA0C)), OverlayQualifier.X87_ST_M64,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+@@ -890,6 +918,9 @@ def render_recipe_svh(words: list[int]) -> str:
+         if recipe.qualifier == OverlayQualifier.X87_ST_M64:
+             return "(modrm[7:6] != 2'b11) && (opcode == 8'hDD) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))"
++        if recipe.qualifier == OverlayQualifier.X87_LD_M64:
++            return "(modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || " \
++                   "((opcode == 8'hDD) && (modrm[5:3] == 3'd0)))"
+         if recipe.qualifier == OverlayQualifier.RMW_UNARY:
+             return "(modrm[7:6] != 2'b11) && ((((opcode == 8'hF6) || (opcode == 8'hF7)) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || " \
+diff --git a/tests/programs/x87_m64_operands.asm b/tests/programs/x87_m64_operands.asm
+new file mode 100644
+index 0000000..6ae661f
+--- /dev/null
++++ b/tests/programs/x87_m64_operands.asm
+@@ -0,0 +1,274 @@
++; 64-bit memory operands (FLD m64 and the DC m64 arithmetic) with nonzero
++; low dwords, after different kinds of x87 instruction and with the operand
++; cached, against results rounded to double precision (PC = 53 bits).
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    fldcw [0x10000+cw]
++    fld qword [0x10000+d]       ; touch the operands once
++    fstp st0
++    fld1
++    fadd qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x000000
++    cmp dword [0x10000+out], 0x9999999a
++    jne bad
++    cmp dword [0x10000+out+4], 0x3ff19999
++    jne bad
++    fld1
++    fsub qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x010000
++    cmp dword [0x10000+out], 0x55555556
++    jne bad
++    cmp dword [0x10000+out+4], 0x3fe55555
++    jne bad
++    fld1
++    fsubr qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x020000
++    cmp dword [0x10000+out], 0x8b145769
++    jne bad
++    cmp dword [0x10000+out+4], 0xc00dbf0a
++    jne bad
++    fld1
++    fmul qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x030000
++    cmp dword [0x10000+out], 0xe63c53d7
++    jne bad
++    cmp dword [0x10000+out+4], 0x40c81cd6
++    jne bad
++    fld1
++    fdiv qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x040000
++    cmp dword [0x10000+out], 0x00000000
++    jne bad
++    cmp dword [0x10000+out+4], 0x40240000
++    jne bad
++    fld1
++    fdivr qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x050000
++    cmp dword [0x10000+out], 0x55555555
++    jne bad
++    cmp dword [0x10000+out+4], 0x3fd55555
++    jne bad
++    fld dword [0x10000+f32]
++    fadd qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x060000
++    cmp dword [0x10000+out], 0xb1457690
++    jne bad
++    cmp dword [0x10000+out+4], 0xbfcbf0a8
++    jne bad
++    fld dword [0x10000+f32]
++    fsub qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x070000
++    cmp dword [0x10000+out], 0xe63c53d7
++    jne bad
++    cmp dword [0x10000+out+4], 0xc0c81b96
++    jne bad
++    fld dword [0x10000+f32]
++    fsubr qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x080000
++    cmp dword [0x10000+out], 0x33333333
++    jne bad
++    cmp dword [0x10000+out+4], 0xc0033333
++    jne bad
++    fld dword [0x10000+f32]
++    fmul qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x090000
++    cmp dword [0x10000+out], 0xaaaaaaaa
++    jne bad
++    cmp dword [0x10000+out+4], 0x3feaaaaa
++    jne bad
++    fld dword [0x10000+f32]
++    fdiv qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x0a0000
++    cmp dword [0x10000+out], 0xc3b82b06
++    jne bad
++    cmp dword [0x10000+out+4], 0xbfed6e2b
++    jne bad
++    fld dword [0x10000+f32]
++    fdivr qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x0b0000
++    cmp dword [0x10000+out], 0x84fd0fdf
++    jne bad
++    cmp dword [0x10000+out+4], 0x40b34a45
++    jne bad
++    fld qword [0x10000+d+8]
++    fadd qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x0c0000
++    cmp dword [0x10000+out], 0xbbbbbbbc
++    jne bad
++    cmp dword [0x10000+out+4], 0x3fdbbbbb
++    jne bad
++    fld qword [0x10000+d+8]
++    fsub qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x0d0000
++    cmp dword [0x10000+out], 0x00000000
++    jne bad
++    cmp dword [0x10000+out+4], 0x00000000
++    jne bad
++    fld qword [0x10000+d+8]
++    fsubr qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x0e0000
++    cmp dword [0x10000+out], 0x35bf0214
++    jne bad
++    cmp dword [0x10000+out+4], 0xc00869b5
++    jne bad
++    fld qword [0x10000+d+8]
++    fmul qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x0f0000
++    cmp dword [0x10000+out], 0xeed2e28f
++    jne bad
++    cmp dword [0x10000+out+4], 0x40b01339
++    jne bad
++    fld qword [0x10000+d+8]
++    fdiv qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x100000
++    cmp dword [0x10000+out], 0xaaaaaaaa
++    jne bad
++    cmp dword [0x10000+out+4], 0x400aaaaa
++    jne bad
++    fld qword [0x10000+d+8]
++    fdivr qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x110000
++    cmp dword [0x10000+out], 0x00000000
++    jne bad
++    cmp dword [0x10000+out+4], 0x3ff00000
++    jne bad
++    fild dword [0x10000+i32]
++    fadd qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x120000
++    cmp dword [0x10000+out], 0xba75d44c
++    jne bad
++    cmp dword [0x10000+out+4], 0x4011207a
++    jne bad
++    fild dword [0x10000+i32]
++    fsub qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x130000
++    cmp dword [0x10000+out], 0xe63c53d7
++    jne bad
++    cmp dword [0x10000+out+4], 0xc0c81956
++    jne bad
++    fild dword [0x10000+i32]
++    fsubr qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x140000
++    cmp dword [0x10000+out], 0x9999999a
++    jne bad
++    cmp dword [0x10000+out+4], 0xc01b9999
++    jne bad
++    fild dword [0x10000+i32]
++    fmul qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x150000
++    cmp dword [0x10000+out], 0xaaaaaaaa
++    jne bad
++    cmp dword [0x10000+out+4], 0x4002aaaa
++    jne bad
++    fild dword [0x10000+i32]
++    fdiv qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x160000
++    cmp dword [0x10000+out], 0x6f675151
++    jne bad
++    cmp dword [0x10000+out+4], 0xc00499eb
++    jne bad
++    fild dword [0x10000+i32]
++    fdivr qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x170000
++    cmp dword [0x10000+out], 0x74d73b3f
++    jne bad
++    cmp dword [0x10000+out+4], 0x409b8eac
++    jne bad
++    fld1
++    fstp st0
++    fld qword [0x10000+d+0]
++    fstp qword [0x10000+out]
++    mov eax, 0x180000
++    cmp dword [0x10000+out], 0x9999999a
++    jne bad
++    cmp dword [0x10000+out+4], 0x3fb99999
++    jne bad
++    fld1
++    fstp st0
++    fld qword [0x10000+d+8]
++    fstp qword [0x10000+out]
++    mov eax, 0x190000
++    cmp dword [0x10000+out], 0x55555555
++    jne bad
++    cmp dword [0x10000+out+4], 0x3fd55555
++    jne bad
++    fld1
++    fstp st0
++    fld qword [0x10000+d+16]
++    fstp qword [0x10000+out]
++    mov eax, 0x1a0000
++    cmp dword [0x10000+out], 0x8b145769
++    jne bad
++    cmp dword [0x10000+out+4], 0xc005bf0a
++    jne bad
++    fld1
++    fstp st0
++    fld qword [0x10000+d+24]
++    fstp qword [0x10000+out]
++    mov eax, 0x1b0000
++    cmp dword [0x10000+out], 0xe63c53d7
++    jne bad
++    cmp dword [0x10000+out+4], 0x40c81cd6
++    jne bad
++    fld1
++    fcomp qword [0x10000+d+8]   ; 1 > 1/3: C3=C2=C0=0
++    fnstsw ax
++    mov ebx, eax
++    mov eax, 0x1c0000
++    and bx, 0x4500
++    jnz bad
++    fld qword [0x10000+d]
++    fcomp qword [0x10000+d+8]   ; 0.1 < 1/3: C0
++    fnstsw ax
++    mov ebx, eax
++    mov eax, 0x1d0000
++    and bx, 0x4500
++    cmp bx, 0x0100
++    jne bad
++    fnstsw ax
++    and ax, 0x3800
++    jnz bad
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad:
++    or eax, 0xBAD00000
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++align 16
++d: dq 0.1, 0.3333333333333333, -2.718281828459045, 12345.678901234567
++f32: dd 2.5
++i32: dd 7
++cw: dw 0x027f
++align 16
++out: dq 0
+diff --git a/tests/programs/x87_m64_operands.json b/tests/programs/x87_m64_operands.json
+new file mode 100644
+index 0000000..e22f782
+--- /dev/null
++++ b/tests/programs/x87_m64_operands.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_m64_operands.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 400000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index b0f1453..2fb00a0 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2574,14 +2574,14 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFFD6
++1FFFFFFF3F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.hex b/ucode.hex
+index b0f1453..2fb00a0 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2574,14 +2574,14 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFFD6
++1FFFFFFF3F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index e9bb15f..4e6b003 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2581,14 +2581,14 @@ CONTENT BEGIN
+     A0D : 1FFFFFFFFF;
+     A0E : 1FFFFFFFFF;
+     A0F : 1FFFFFFFFF;
+-    A10 : 1FFFFFFFFF;
+-    A11 : 1FFFFFFFFF;
+-    A12 : 1FFFFFFFFF;
+-    A13 : 1FFFFFFFFF;
+-    A14 : 1FFFFFFFFF;
+-    A15 : 1FFFFFFFFF;
+-    A16 : 1FFFFFFFFF;
+-    A17 : 1FFFFFFFFF;
++    A10 : 1FFFFFFF3F;
++    A11 : 1FFFFFFF3F;
++    A12 : 1FFFFFFFD6;
++    A13 : 19FFFFFF1F;
++    A14 : 1FF1FFFFD6;
++    A15 : 1FFFFFFF3F;
++    A16 : 1FF1FFF8FF;
++    A17 : 1FFFFFFF3F;
+     A18 : 1FFFFFFFFF;
+     A19 : 1FFFFFFFFF;
+     A1A : 1FFFFFFFFF;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index fde302c..489454a 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -53,8 +53,9 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-m32-load` | `4D7` | `9C5` | `X87_OVERLAY` | `9C5 9C6` | ea, paging, x87-order |
+ | `x87-reg` | `4C1` | `9D1` | `X87_OVERLAY` | `9D1 9D2` | x87-order |
+ | `x87-st-m32` | `53C` | `9D3` | `X87_OVERLAY` | `9D3 9D4 9D5 9D6 9D7 9D8` | ea, paging, x87-order |
++| `x87-ld-m64` | `4DB` | `A10` | `X87_OVERLAY` | `A10 A11 A12 A13 A14 A15 A16 A17` | ea, paging, x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07 A08 A09 A0A A0B` | ea, paging, x87-order |
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 6.
++Qualified overlays: 7.
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index 10e8b27..df9531d 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -33,6 +33,10 @@ function automatic logic [11:0] recipe_effective_entry(
+             if ((modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
+                 recipe_effective_entry = 12'h9D3;
+         end
++        12'h4DB: begin
++            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || ((opcode == 8'hDD) && (modrm[5:3] == 3'd0))))
++                recipe_effective_entry = 12'hA10;
++        end
+         12'h540: begin
+             if ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
+                 recipe_effective_entry = 12'hA00;
+@@ -58,6 +62,7 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'h9C5: recipe_fallback_entry = 12'h4D7;
+         12'h9D1: recipe_fallback_entry = 12'h4C1;
+         12'h9D3: recipe_fallback_entry = 12'h53C;
++        12'hA10: recipe_fallback_entry = 12'h4DB;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'h9CB: recipe_fallback_entry = 12'h04A;
+         12'h9CE: recipe_fallback_entry = 12'h04E;
+@@ -70,6 +75,7 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'h9C5: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D1: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D3: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hA10: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9CB: recipe_action = RECIPE_ACTION_RMW_FAST;
+         12'h9CE: recipe_action = RECIPE_ACTION_RMW_FAST;
+@@ -358,6 +364,10 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hA10: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA00: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 0cb3fef..223597d 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -20,6 +20,8 @@ module x87_control
+     input  logic [10:0] direct_m32_fop,         // Memory-form FOP for direct_m32_data.
+     input  logic [31:0] direct_m32_data,        // Operand returned by demand memory.
+     output logic        direct_m32_ready,       // One-entry direct command queue is available.
++    input  logic        direct_m64,             // ...the operand is an m64: direct_m32_data low, this high.
++    input  logic [31:0] direct_m64_hi,
+ 
+     input  logic        word_in_valid,          // Operand-transfer word is valid.
+     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
+@@ -99,6 +101,9 @@ x87_exec_op_t        v2_exec_op_port;  // Executor operation as presented to the
+ logic        direct_m32_pending;       // One direct FOP/data pair waiting for dispatch.
+ logic [10:0] direct_m32_fop_r;
+ logic [31:0] direct_m32_data_r;
++logic        direct_m64_r;             // The pending direct operand has a high dword...
++logic [31:0] direct_m64_hi_r;
++logic        direct_hi_pending;        // ...still to push after the command.
+ 
+ logic [2:0] stack_addr_a;              // Retained physical stack address for port A.
+ logic [2:0] stack_addr_b;              // Retained physical stack address for port B.
+@@ -458,6 +463,19 @@ function automatic logic [79:0] normal_m32_to_m80(input logic [31:0] raw);
+ endfunction
+ 
+ 
++// A normal double is exact in the extended format: rebias, explicit 1.
++function automatic logic m64_is_normal(input logic [63:0] raw);
++    return (raw[62:52] != 11'h000) && (raw[62:52] != 11'h7ff);
++endfunction
++
++function automatic logic [79:0] normal_m64_to_m80(input logic [63:0] raw);
++    logic [14:0] extended_exp;
++    begin
++        extended_exp = {4'h0, raw[62:52]} + 15'd15360;
++        return {raw[63], extended_exp, 1'b1, raw[51:0], 11'h0};
++    end
++endfunction
++
+ function automatic logic [15:0] architectural_tag_word();
+     return tag_word;
+ endfunction
+@@ -772,8 +790,8 @@ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
+                    !read_resp_valid;
+ // Direct memory commands remain ordered ahead of later bridge commands. Only
+ // masked-exception mode permits capture while a predecessor is still active.
+-assign direct_m32_ready = !direct_m32_pending && !cmd_valid && queue_safe;
+-assign cmd_ready = !direct_m32_pending && core_cmd_ready;
++assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe;
++assign cmd_ready = !direct_m32_pending && !direct_hi_pending && core_cmd_ready;
+ assign word_in_ready = (rx_kind != RX_NONE) && transfer_push_ready;
+ assign read_req_ready = !read_resp_valid &&
+                         (!read_req_data_port ||
+@@ -841,7 +859,7 @@ assign busy_n = !(((v2_exec_owner == EXEC_MATH) &&
+ assign pereq = (rx_kind != RX_NONE) || poly_active ||
+                ((tx_kind != TX_NONE) &&
+                 (transfer_pop_valid || !tx_generation_done)) ||
+-               direct_m32_pending || command_pending ||
++               direct_m32_pending || direct_hi_pending || command_pending ||
+                stack_write_a || stack_write_b ||
+                push_pending || memory_math_pending ||
+                store_pending || bcd_convert_pending || bcd_load_pending ||
+@@ -889,6 +907,9 @@ always_comb begin
+     if (core_cmd_direct && core_cmd_valid && core_cmd_ready) begin
+         transfer_push_valid = 1'b1;
+         transfer_push_data = {4'hf, direct_m32_data_r};
++    end else if (direct_hi_pending) begin
++        transfer_push_valid = 1'b1;
++        transfer_push_data = {4'hf, direct_m64_hi_r};
+     end else begin
+         transfer_push_valid = (rx_kind != RX_NONE)
+                             ? word_in_valid : tx_produce_valid;
+@@ -1102,6 +1123,9 @@ always_ff @(posedge clk) begin
+         direct_m32_pending <= 1'b0;
+         direct_m32_fop_r <= 11'h000;
+         direct_m32_data_r <= 32'h0;
++        direct_m64_r <= 1'b0;
++        direct_m64_hi_r <= 32'h0;
++        direct_hi_pending <= 1'b0;
+         stack_addr_a <= 3'd0;
+         stack_addr_b <= 3'd1;
+         stack_write_a <= 1'b0;
+@@ -1234,7 +1258,11 @@ always_ff @(posedge clk) begin
+             direct_m32_pending <= 1'b1;
+             direct_m32_fop_r <= direct_m32_fop;
+             direct_m32_data_r <= direct_m32_data;
++            direct_m64_r <= direct_m64;
++            direct_m64_hi_r <= direct_m64_hi;
+         end
++        if (direct_hi_pending && transfer_push_ready)
++            direct_hi_pending <= 1'b0;
+ 
+         // Transfer conversion and TOP-dependent stack selection are separate
+         // cycles. PEREQ keeps the CPU stalled until this commit completes.
+@@ -1915,8 +1943,10 @@ always_ff @(posedge clk) begin
+                              (core_cmd_fop == 11'h1f9) ||   // FYL2XP1
+                              (core_cmd_fop == 11'h1fd))     // FSCALE
+                           ? top + 3'd1 : top + core_cmd_fop[2:0];
+-            if (core_cmd_direct)
++            if (core_cmd_direct) begin
+                 direct_m32_pending <= 1'b0;
++                direct_hi_pending <= direct_m64_r;
++            end
+         end
+ 
+         if (word_in_valid && word_in_ready)
+@@ -2581,7 +2611,13 @@ always_ff @(posedge clk) begin
+                     end
+                 end
+                 RX_M64: begin
+-                    if (rx_byte_count_next >= 4'd8) begin
++                    if ((rx_byte_count_next >= 4'd8) && FAST &&
++                        m64_is_normal(rx_payload_next[63:0])) begin
++                        push_pending_raw <= normal_m64_to_m80(rx_payload_next[63:0]);
++                        push_pending_tag <= 2'b00;
++                        push_pending <= 1'b1;
++                        rx_kind <= RX_NONE;
++                    end else if (rx_byte_count_next >= 4'd8) begin
+                         v2_exec_op <= X87_CONVERT_FLD_M64;
+                         v2_exec_owner <= EXEC_LOAD;
+                         v2_exec_size <= 2'd0;
+@@ -2838,3 +2874,4 @@ endfunction
+ `endif
+ 
+ endmodule
++
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 006991c..b87b02f 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -26,9 +26,11 @@ module x87_unit #(
+     input  logic        direct_reg,         // The issuing x87 form is a register form.
+     input  logic        direct_store,       // ...an m32 store (FST/FSTP/FIST/FISTP m32).
+     input  logic        direct_store64,     // ...an m64 store (FST/FSTP m64): two result words.
++    input  logic        direct_load64,      // ...an m64 load (FLD m64, DC m64): microcode reads both words.
+     input  logic        direct_data32,      // ...in 32-bit operand size.
+     input  logic        store_word,         // The store overlay's command/read word is current.
+     input  logic        store_go,           // ...and its destination check completed (no memory stall).
++    input  logic        store_exec,         // ...and the word executes this cycle.
+     output logic        store_opr_commit,   // The store result arrived: write OPR_R.
+     output logic        store_hold,         // Hold the ROM at the store word until then.
+     output logic [31:0] store_opr_data,
+@@ -61,7 +63,10 @@ logic        direct_issued_r;      // Demand read has crossed the paging handsha
+ logic        direct_crossing_r;    // Dword spans two naturally aligned memory words.
+ logic        direct_data_valid_r;  // Complete fault-checked operand is buffered.
+ logic [31:0] direct_data_r;        // Buffered direct m32 operand.
+-wire         direct_valid = direct_active && direct_data_valid_r;
++// A direct operand goes to control only behind every older command: none may
++// still sit in the bridge (posted, or a register form's not yet accepted).
++wire         bridge_drained;
++wire         direct_valid = direct_active && direct_data_valid_r && bridge_drained;
+ // Register forms: the FOP is posted to the bridge as a command write, in the
+ // executing instruction's first cycle. Taken only when the 386 routine would
+ // post it at once: CR0 allows x87 use, no unmasked exception is pending, the
+@@ -70,6 +75,7 @@ wire         direct_valid = direct_active && direct_data_valid_r;
+ logic        direct_reg_r;         // The issued instruction took the register path.
+ logic        dcmd_pending_r;       // ...and its command awaits bridge acceptance.
+ logic        posted_pending;       // The bridge holds a posted write.
++assign       bridge_drained = !posted_pending && !dcmd_pending_r;
+ logic        br_accepted, br_complete;
+ logic        br_read_complete;
+ logic [31:0] br_rdata;
+@@ -79,6 +85,13 @@ typedef enum logic [1:0] {ST_IDLE, ST_CMD, ST_READ, ST_DONE} st_state_t;
+ st_state_t   st_state;
+ logic        direct_st_r;          // The issued instruction took the store path.
+ logic        direct_ld_r;          // ...the direct m32 load path.
++// m64 loads: the overlay's microcode reads both dwords into OPR_R; its first
++// store word hands over the low one, its last posts the FOP with both and holds
++// until the x87 accepts them.
++logic        direct_ld64_r;        // The issued instruction took the m64 load path.
++logic        ld64_hi_r;            // ...the low dword is captured.
++logic        ld64_done_r;          // ...the x87 accepted the command and both dwords.
++logic [31:0] ld64_lo_r;
+ logic        st64_r;               // ...an m64 store, its second word still to read.
+ logic        st_word2_r;           // The m64 store's next store word reads the second word.
+ wire         st_cmd = direct_st_r && store_go && !cancel && !st_word2_r &&
+@@ -88,13 +101,16 @@ logic        st_read_issued_r;     // The bridge accepted the result read.
+ wire         dcmd_sel = dcmd_pending_r || st_cmd || st_read_req;
+ wire         own_cmd = dcmd_pending_r || st_cmd;     // a command write (F8)
+ wire         own_read = st_read_req && !st_read_issued_r;
+-assign direct_taken = direct_active || direct_reg_r || direct_st_r;
++assign direct_taken = direct_active || direct_reg_r || direct_st_r || direct_ld64_r;
++wire         ld64_valid = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_go && bridge_drained;
++wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
++                         !(ld64_valid && direct_ready);
+ assign direct_reg_taken = direct_reg_r;
+-assign direct_load_taken = direct_ld_r;
++assign direct_load_taken = direct_ld_r || direct_ld64_r;
+ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+-assign store_hold = direct_st_r && store_word && (st_state != ST_DONE);
++assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE)) || ld64_hold;
+ assign direct_stall = (direct_active && !direct_release) || store_hold;
+ 
+ generate
+@@ -150,8 +166,9 @@ if (ENABLE_X87) begin : gen_x87
+     x87_control #(.FAST(FAST)) control (
+         .clk(clk), .reset(!reset_n), .tx_abort(tx_abort), .tx_commit(direct_launch),
+         .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+-        .direct_m32_valid(direct_valid), .direct_m32_fop(direct_fop),
+-        .direct_m32_data(direct_data_r), .direct_m32_ready(direct_ready),
++        .direct_m32_valid(direct_valid || ld64_valid), .direct_m32_fop(direct_fop),
++        .direct_m32_data(ld64_valid ? ld64_lo_r : direct_data_r), .direct_m32_ready(direct_ready),
++        .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),
+         .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+         .word_in_data(word_in_data), .word_in_ready(word_in_ready),
+         .read_req_valid(read_req_valid),
+@@ -187,6 +204,10 @@ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+         direct_st_r         <= 1'b0;
+         direct_ld_r         <= 1'b0;
++        direct_ld64_r       <= 1'b0;
++        ld64_hi_r           <= 1'b0;
++        ld64_done_r         <= 1'b0;
++        ld64_lo_r           <= 32'h0;
+         st64_r              <= 1'b0;
+         st_word2_r          <= 1'b0;
+         st_state            <= ST_IDLE;
+@@ -226,9 +247,14 @@ always_ff @(posedge clk) begin
+ 
+         if (direct_launch) begin
+             direct_active       <= ENABLE_X87 && direct_candidate && !direct_reg &&
+-                                 !direct_store && direct_allowed && queue_safe;
++                                 !direct_store && !direct_load64 && direct_allowed && queue_safe;
+             direct_ld_r         <= ENABLE_X87 && direct_candidate && !direct_reg &&
+-                                 !direct_store && direct_allowed && queue_safe;
++                                 !direct_store && !direct_load64 && direct_allowed && queue_safe;
++            direct_ld64_r       <= ENABLE_X87 && direct_candidate && !direct_reg &&
++                                 !direct_store && direct_load64 && direct_data32 &&
++                                 direct_allowed && queue_safe;
++            ld64_hi_r           <= 1'b0;
++            ld64_done_r         <= 1'b0;
+             st64_r              <= direct_store64;
+             st_word2_r          <= 1'b0;
+             direct_st_r         <= ENABLE_X87 && direct_candidate && direct_store && direct_data32 &&
+@@ -245,6 +271,13 @@ always_ff @(posedge clk) begin
+             direct_data_valid_r <= 1'b0;
+         end
+ 
++        if (direct_ld64_r && store_exec && !ld64_hi_r) begin
++            ld64_lo_r <= split_rdata;
++            ld64_hi_r <= 1'b1;
++        end
++        if (ld64_valid && direct_ready)
++            ld64_done_r <= 1'b1;
++
+         if (direct_mem_req && mem_accepted) begin
+             direct_issued_r   <= 1'b1;
+             direct_crossing_r <= mem_addr_low != 2'b00;
+@@ -261,6 +294,9 @@ always_ff @(posedge clk) begin
+         if (cancel) begin
+             direct_st_r         <= 1'b0;
+             direct_ld_r         <= 1'b0;
++            direct_ld64_r       <= 1'b0;
++            ld64_hi_r           <= 1'b0;
++            ld64_done_r         <= 1'b0;
+             st64_r              <= 1'b0;
+             st_word2_r          <= 1'b0;
+             st_state            <= ST_IDLE;
+diff --git a/z486.sv b/z486.sv
+index 00b7497..41bdc00 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -3172,7 +3172,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     // keeps its routine)
+     .direct_allowed(!CR0[3] && !CR0[2] && !x87_off &&
+                     ((P5 != 0) || (i_bus.modrm[7:6] == 2'b11) ||
+-                     !((i_bus.opcode == 8'hDA) || (i_bus.opcode == 8'hDD) ||
++                     !((i_bus.opcode == 8'hDA) || (i_bus.opcode == 8'hDC) || (i_bus.opcode == 8'hDD) ||
+                        ((i_bus.opcode == 8'hDB) && (i_bus.modrm[5:3] == 3'd0))))),
+     .direct_fop(i.fop),
+     .direct_reg(i_bus.modrm[7:6] == 2'b11),
+@@ -3180,9 +3180,12 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+                   ((i_bus.opcode == 8'hD9) || (i_bus.opcode == 8'hDB) || (i_bus.opcode == 8'hDD)) &&
+                   ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))),
+     .direct_store64(i_bus.opcode == 8'hDD),
++    .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
++                   ((i_bus.opcode == 8'hDC) || (i_bus.opcode == 8'hDD))),
+     .direct_data32(i_bus.data32),
+     .store_word(uc_active && (uc_dest == DEST_USTEP_X87_STORE)),
+     .store_go(uc_active && (uc_dest == DEST_USTEP_X87_STORE) && !stall_mem),
++    .store_exec(uc_exec && (uc_dest == DEST_USTEP_X87_STORE)),
+     .store_opr_commit(x87_store_opr_commit),
+     .store_opr_data(x87_store_opr_data),
+     .store_hold(x87_store_hold),
