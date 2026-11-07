@@ -1,0 +1,44 @@
+diff --git a/sst1_device.sv b/sst1_device.sv
+index 8614621..a318be1 100644
+--- a/sst1_device.sv
++++ b/sst1_device.sv
+@@ -113,12 +113,15 @@ module sst1_device #(
+ 
+     assign busy = frontend_busy || !fbi_idle || !tmu_idle ||
+                   !memory_writes_idle || swaps_pending != 0;
+-    assign render_cmd_ready = render_cmd.kind == SST1_COMMAND_SWAPBUFFER ?
++    // The command processor blocks on a SWAPBUFF until the swap has happened
++    // (SST-1 spec, 6.22): what follows would draw on the buffer about to show
++    assign render_cmd_ready = swaps_pending != 0 ? 1'b0 :
++                              render_cmd.kind == SST1_COMMAND_SWAPBUFFER ?
+                               (video_swap_ready && fbi_idle && tmu_idle &&
+                                memory_writes_idle) :
+                               (fbi_render_cmd_ready && tmu_idle &&
+                                memory_writes_idle);
+-    assign lfb_cmd_ready = fbi_lfb_cmd_ready && tmu_idle;
++    assign lfb_cmd_ready = fbi_lfb_cmd_ready && tmu_idle && swaps_pending == 0;
+     assign texture_cmd_ready = tmu_texture_cmd_ready && fbi_idle;
+ 
+     // Valid and ready must describe the same transfer at each consumer.  The
+@@ -127,8 +130,9 @@ module sst1_device #(
+     // head on every cycle while the frontend correctly waited to pop it.
+     assign fbi_render_cmd_valid = render_cmd_valid &&
+                                   render_cmd.kind != SST1_COMMAND_SWAPBUFFER &&
+-                                  tmu_idle && memory_writes_idle;
+-    assign fbi_lfb_cmd_valid = lfb_cmd_valid && tmu_idle;
++                                  tmu_idle && memory_writes_idle &&
++                                  swaps_pending == 0;
++    assign fbi_lfb_cmd_valid = lfb_cmd_valid && tmu_idle && swaps_pending == 0;
+     assign tmu_texture_cmd_valid = texture_cmd_valid && fbi_idle;
+ 
+     sst1_core frontend_core (
+@@ -187,7 +191,8 @@ module sst1_device #(
+ 
+     assign video_swap_valid = render_cmd_valid &&
+                               render_cmd.kind == SST1_COMMAND_SWAPBUFFER &&
+-                              fbi_idle && tmu_idle && memory_writes_idle;
++                              fbi_idle && tmu_idle && memory_writes_idle &&
++                              swaps_pending == 0;
+ 
+     sst1_video_control video_control (
+         .clk, .reset_n,
