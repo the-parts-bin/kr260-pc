@@ -1,0 +1,438 @@
+x87: FSTENV/FSAVE report the instruction pointer, and direct loads record the pointers
+
+Microcode source 1Bh (FSVeIP, read by 415/42F) was missing from the
+data unit's source mux, so the saved instruction offset always read 0.
+The direct m32 load path (D8, D9 /0, and on the Pentium-like CPU DA
+and DB /0) skipped the original routine's moves, leaving FCS:FOP and
+the operand offset of an older instruction: the data unit now records
+them as it does for the register and store paths.
+
+Test x87_env_pointers checks FIP, FOP and FDP after each memory form.
+
+Harness: the VCD dump needs exactly +trace (+trace_io no longer starts
+one), Z486_SIM_TIMEOUT raises the 120 s limit and Z486_PRINT_STDOUT
+prints the simulator output without the verbose traces.
+
+diff --git a/data_unit.sv b/data_unit.sv
+index ca48410..98262be 100644
+--- a/data_unit.sv
++++ b/data_unit.sv
+@@ -101,6 +101,7 @@ module data_unit
+     output logic [7:0]  pend_write_mask,          // GPRs a late producer writes on this edge
+     input  logic        x87_reg_commit,           // a direct register-form x87 op records FIP/FCS/FOP
+     input  logic        x87_store_commit,         // a direct m32 store records FIP/FCS:FOP/operand
++    input  logic        x87_load_commit,          // a direct m32 load records FIP/FCS:FOP/operand
+     input  logic [31:0] ind,
+     input  logic [31:0] ea,
+ 
+@@ -644,6 +645,7 @@ function automatic logic [31:0] read_source(input logic [5:0] field);
+         SRC_DR6: read_source = dr6;
+         SRC_DR7: read_source = dr7;
+         SRC_CSOPCD: read_source = csopcd;
++        SRC_FSVeIP: read_source = fsveip;
+         SRC_OPROFF: read_source = oproff;
+         // MDTMP is factored beside this generic mux below. Keeping its
+         // registered mul/div result out of this large source tree shortens
+@@ -857,6 +859,13 @@ always_ff @(posedge clk) begin
+         end
+         // The store routine's moves: CSOPCD = FOP << 16 | CS (53D/555/557),
+         // OPROFF = the operand offset (53E/575), FSVeIP (56E), TMPF (56A).
++        // The load routine's moves (4CE/4CF, 50C/534: OPROFF = the offset).
++        if (x87_load_commit) begin
++            fsveip <= tmpeip;
++            csopcd <= {5'd0, instr.fop, cs};
++            oproff <= ea;
++            tmpf   <= {21'd0, instr.fop};
++        end
+         if (x87_store_commit) begin
+             fsveip <= tmpeip;
+             csopcd <= {5'd0, instr.fop, cs};
+diff --git a/tests/programs/x87_env_pointers.asm b/tests/programs/x87_env_pointers.asm
+new file mode 100644
+index 0000000..eaca799
+--- /dev/null
++++ b/tests/programs/x87_env_pointers.asm
+@@ -0,0 +1,192 @@
++; FSTENV's instruction pointer, opcode and operand pointer after each kind of
++; memory-operand x87 instruction, direct paths included (the m32 loads and the
++; m32/m64 stores), then the instruction pointer after a register form.
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins0: fadd dword [0x10000+f32]
++    fnstenv [0x15000]
++    mov eax, 0x00000000
++    cmp dword [0x15000+12], ins0
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x005 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+f32
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins1: fld dword [0x10000+f32+4]
++    fnstenv [0x15000]
++    mov eax, 0x01000000
++    cmp dword [0x15000+12], ins1
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x105 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+f32+4
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins2: fiadd dword [0x10000+i32]
++    fnstenv [0x15000]
++    mov eax, 0x02000000
++    cmp dword [0x15000+12], ins2
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x205 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+i32
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins3: fild dword [0x10000+i32+4]
++    fnstenv [0x15000]
++    mov eax, 0x03000000
++    cmp dword [0x15000+12], ins3
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x305 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+i32+4
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins4: fmul qword [0x10000+f64]
++    fnstenv [0x15000]
++    mov eax, 0x04000000
++    cmp dword [0x15000+12], ins4
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x40d << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+f64
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins5: fld qword [0x10000+f64+8]
++    fnstenv [0x15000]
++    mov eax, 0x05000000
++    cmp dword [0x15000+12], ins5
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x505 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+f64+8
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins6: fst dword [0x10000+out]
++    fnstenv [0x15000]
++    mov eax, 0x06000000
++    cmp dword [0x15000+12], ins6
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x115 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+out
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins7: fstp qword [0x10000+out+8]
++    fnstenv [0x15000]
++    mov eax, 0x07000000
++    cmp dword [0x15000+12], ins7
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x51d << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+out+8
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins8: fst qword [0x10000+out+16]
++    fnstenv [0x15000]
++    mov eax, 0x08000000
++    cmp dword [0x15000+12], ins8
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x515 << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+out+16
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins9: fistp dword [0x10000+out+24]
++    fnstenv [0x15000]
++    mov eax, 0x09000000
++    cmp dword [0x15000+12], ins9
++    jne bad
++    or eax, 0x10000
++    cmp dword [0x15000+16], (0x31d << 16) | 8
++    jne bad
++    or eax, 0x20000
++    cmp dword [0x15000+20], 0x10000+out+24
++    jne bad
++    fninit
++    fld qword [0x10000+f64]
++    fld qword [0x10000+f64+8]
++    fld qword [0x10000+f64]
++    fadd st0, st1
++ins10: fadd st0, st1
++    fnstenv [0x15000]
++    mov eax, 0x0a000000
++    cmp dword [0x15000+12], ins10
++    jne bad
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad:
++    or eax, 0xBAD00000
++    out 0xE4, eax
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++align 16
++f32: dd 1.5, 2.5
++i32: dd 7, -3
++f64: dq 1.25, 3.5
++out: times 8 dd 0
+diff --git a/tests/programs/x87_env_pointers.json b/tests/programs/x87_env_pointers.json
+new file mode 100644
+index 0000000..82ee2d3
+--- /dev/null
++++ b/tests/programs/x87_env_pointers.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_env_pointers.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 300000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+diff --git a/tests/sim_main_protected_mode.cpp b/tests/sim_main_protected_mode.cpp
+index a0eb7be..242b7e0 100644
+--- a/tests/sim_main_protected_mode.cpp
++++ b/tests/sim_main_protected_mode.cpp
+@@ -8,7 +8,11 @@ int main(int argc, char** argv) {
+     Vtb_protected_mode* top = new Vtb_protected_mode;
+ 
+     VerilatedVcdC* tfp = nullptr;
+-    if (Verilated::commandArgsPlusMatch("trace")) {
++    bool want_trace = false;
++    for (int index = 1; index < argc; index++)
++        if (std::strcmp(argv[index], "+trace") == 0)
++            want_trace = true;
++    if (want_trace) {
+         const char* tracefile = "trace.vcd";
+         for (int index = 1; index < argc; index++) {
+             static constexpr const char prefix[] = "+tracefile=";
+diff --git a/tests/test_protected_mode.py b/tests/test_protected_mode.py
+index 4dbdf99..e8dc02e 100755
+--- a/tests/test_protected_mode.py
++++ b/tests/test_protected_mode.py
+@@ -335,9 +335,9 @@ def run_simulation(test_name, test_config, hex_file, code_phys_base, verbose=Fal
+     if verbose:
+         print(f"  Running: {' '.join(cmd[:5])}...")
+ 
+-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
++    result = subprocess.run(cmd, capture_output=True, text=True, timeout=int(os.environ.get('Z486_SIM_TIMEOUT', '120')))
+ 
+-    if verbose:
++    if verbose or os.environ.get('Z486_PRINT_STDOUT'):
+         print(result.stdout)
+         if result.stderr:
+             print(f"  stderr: {result.stderr}")
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 78de5f7..006991c 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -34,6 +34,7 @@ module x87_unit #(
+     output logic [31:0] store_opr_data,
+     output logic        direct_taken,       // The issued x87 overlay went direct.
+     output logic        direct_reg_taken,   // ...as a register form (no operand).
++    output logic        direct_load_taken,  // ...as a memory-operand load (records FIP/FOP/FDP).
+     output logic        direct_active,      // One direct transport owns instruction issue.
+     output logic        direct_mem_req,     // Launch fault-checked demand read through paging.
+     output logic        direct_stall,       // Hold retirement until control accepts the operand.
+@@ -77,6 +78,7 @@ logic [31:0] br_rdata;
+ typedef enum logic [1:0] {ST_IDLE, ST_CMD, ST_READ, ST_DONE} st_state_t;
+ st_state_t   st_state;
+ logic        direct_st_r;          // The issued instruction took the store path.
++logic        direct_ld_r;          // ...the direct m32 load path.
+ logic        st64_r;               // ...an m64 store, its second word still to read.
+ logic        st_word2_r;           // The m64 store's next store word reads the second word.
+ wire         st_cmd = direct_st_r && store_go && !cancel && !st_word2_r &&
+@@ -88,6 +90,7 @@ wire         own_cmd = dcmd_pending_r || st_cmd;     // a command write (F8)
+ wire         own_read = st_read_req && !st_read_issued_r;
+ assign direct_taken = direct_active || direct_reg_r || direct_st_r;
+ assign direct_reg_taken = direct_reg_r;
++assign direct_load_taken = direct_ld_r;
+ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+@@ -183,6 +186,7 @@ endgenerate
+ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+         direct_st_r         <= 1'b0;
++        direct_ld_r         <= 1'b0;
+         st64_r              <= 1'b0;
+         st_word2_r          <= 1'b0;
+         st_state            <= ST_IDLE;
+@@ -223,6 +227,8 @@ always_ff @(posedge clk) begin
+         if (direct_launch) begin
+             direct_active       <= ENABLE_X87 && direct_candidate && !direct_reg &&
+                                  !direct_store && direct_allowed && queue_safe;
++            direct_ld_r         <= ENABLE_X87 && direct_candidate && !direct_reg &&
++                                 !direct_store && direct_allowed && queue_safe;
+             st64_r              <= direct_store64;
+             st_word2_r          <= 1'b0;
+             direct_st_r         <= ENABLE_X87 && direct_candidate && direct_store && direct_data32 &&
+@@ -254,6 +260,7 @@ always_ff @(posedge clk) begin
+ 
+         if (cancel) begin
+             direct_st_r         <= 1'b0;
++            direct_ld_r         <= 1'b0;
+             st64_r              <= 1'b0;
+             st_word2_r          <= 1'b0;
+             st_state            <= ST_IDLE;
+diff --git a/z486.sv b/z486.sv
+index 1a02d47..00b7497 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -449,6 +449,7 @@ wire        x87_error_n;
+ wire        x87_direct_active;
+ wire        x87_direct_taken;          // the issued x87 overlay went direct
+ wire        x87_direct_reg_taken;      // ...as a register form
++wire        x87_direct_load_taken;     // ...as an m32 load
+ wire        x87_store_opr_commit;      // the x87 m32 store result arrived for OPR_R
+ wire [31:0] x87_store_opr_data;
+ wire        x87_store_hold;            // the store word waits for the x87 result
+@@ -3080,6 +3081,8 @@ data_unit #(.P5(P5 != 0), .P5_FPU(ENABLE_X87 != 0)) data_unit_inst (
+     .pend_write_mask(pend_write_mask),
+     .x87_reg_commit(uc_exec && i_first && x87_direct_reg_taken &&
+                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
++    .x87_load_commit(uc_exec && i_first && x87_direct_load_taken &&
++                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     .x87_store_commit(x87_store_opr_commit),
+     .ind(IND),
+     .ea(ea_reg),
+@@ -3185,6 +3188,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .store_hold(x87_store_hold),
+     .direct_taken(x87_direct_taken),
+     .direct_reg_taken(x87_direct_reg_taken),
++    .direct_load_taken(x87_direct_load_taken),
+     .direct_active(x87_direct_active),
+     .direct_mem_req(x87_direct_mem_req),
+     .direct_stall(stall_x87_direct),
+diff --git a/z486_pkg.sv b/z486_pkg.sv
+index da2bfd3..09bc377 100644
+--- a/z486_pkg.sv
++++ b/z486_pkg.sv
+@@ -985,6 +985,7 @@ localparam SRC_TMPeSP = 6'h17;        // Saved ESP for fault handling
+ localparam SRC_DR6 = 6'h18;           // Debug register 6
+ localparam SRC_DR7 = 6'h19;           // Debug register 7
+ localparam SRC_CSOPCD = 6'h1A;        // CS opcode temp (also called TMPM)
++localparam SRC_FSVeIP = 6'h1B;        // Saved FPU instruction offset (FSTENV/FSAVE's FIP)
+ localparam SRC_OPROFF = 6'h1C;        // Operand offset
+ localparam SRC_MDTMP = 6'h1D;         // Multiplier/divider temp (quotient/product)
+ localparam SRC_SIGMA = 6'h1E;

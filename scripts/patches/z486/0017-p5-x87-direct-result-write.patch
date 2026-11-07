@@ -1,0 +1,32 @@
+p5 x87: the arithmetic result goes to the stack in the done cycle
+
+With FAST (the Pentium-like CPU) the result is written straight to the
+stack row instead of through result_write_pending a cycle later, so
+the next command is accepted a cycle sooner. The 486 keeps the
+serial write.
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index d51c161..0cb3fef 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1884,10 +1884,16 @@ always_ff @(posedge clk) begin
+                 if (arith_write_result &&
+                     (v2_exec_commit == X87_COMMIT_REPLACE_ST0) &&
+                     !((arith_pop_count != 0) && (arith_dest_index == top))) begin
+-                    result_write_index <= arith_dest_index;
+-                    result_write_raw <= x87_to_m80(math_result);
+-                    result_write_pending <= 1'b1;
+-                    command_complete_pulse <= 1'b0;
++                    if (FAST) begin
++                        // The result to the stack now, not a cycle later:
++                        // the next command is accepted a cycle sooner.
++                        write_stack_raw(arith_dest_index, x87_to_m80(math_result));
++                    end else begin
++                        result_write_index <= arith_dest_index;
++                        result_write_raw <= x87_to_m80(math_result);
++                        result_write_pending <= 1'b1;
++                        command_complete_pulse <= 1'b0;
++                    end
+                 end
+                 if (arith_pop_count != 0) begin
+                     pop_tags(arith_pop_count);
