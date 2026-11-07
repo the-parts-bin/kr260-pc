@@ -58,7 +58,8 @@
 //                              a key every 20 ms
 //   key NAME...                press and release keys in turn: enter, esc,
 //                              tab, space, backspace, up, down, left, right,
-//                              f1-f12, or a character
+//                              f1-f12, or a character; ctrl+ and alt+ before
+//                              any of them hold those keys around it
 //   monitor rgb|composite      the CGA picture (can change any time)
 //   picture SATURATION HUE     the composite picture's settings
 //   display auto|vga           the Voodoo's picture when it is on, or always
@@ -102,6 +103,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "control.h"
@@ -724,35 +726,51 @@ int main(int argc, char **argv)
 			printf("machine reset\n");
 		} else if ((w[0] == "type" && w.size() == 2) || (w[0] == "key" && w.size() >= 2)) {
 			// The keys' make and break codes, Shift around those that take it
-			std::vector<std::pair<unsigned, bool>> ks;
+			std::vector<std::tuple<unsigned, bool, std::vector<unsigned>>> ks;
 			if (w[0] == "type") {
 				for (char c : w[1]) {
 					unsigned code;
 					bool shift;
 					if (!char_key(c, code, shift))
 						return "error no key for a character";
-					ks.push_back({code, shift});
+					ks.push_back({code, shift, {}});
 				}
 			} else
 				for (size_t i = 1; i < w.size(); i++) {
 					unsigned code;
 					bool shift;
-					if (!named_key(w[i], code, shift))
+					std::string name = w[i];
+					std::vector<unsigned> held;
+					for (;;) {
+						if (name.rfind("ctrl+", 0) == 0) {
+							held.push_back(KEY_LEFTCTRL);
+							name = name.substr(5);
+						} else if (name.rfind("alt+", 0) == 0) {
+							held.push_back(KEY_LEFTALT);
+							name = name.substr(4);
+						} else
+							break;
+					}
+					if (!named_key(name, code, shift))
 						return "error no key " + w[i];
-					ks.push_back({code, shift});
+					ks.push_back({code, shift, held});
 				}
-			for (auto [code, shift] : ks) {
+			for (auto &[code, shift, held] : ks) {
 				std::vector<uint8_t> v;
 				auto push = [&](unsigned c, bool down) {
 					for (uint8_t b : key_bytes(kbd, c, down))
 						v.push_back(b);
 				};
+				for (unsigned h : held)
+					push(h, true);
 				if (shift)
 					push(KEY_LEFTSHIFT, true);
 				push(code, true);
 				push(code, false);
 				if (shift)
 					push(KEY_LEFTSHIFT, false);
+				for (auto h = held.rbegin(); h != held.rend(); ++h)
+					push(*h, false);
 				typed.push_back(v);
 			}
 		} else if (w[0] == "monitor" && w.size() == 2 && (w[1] == "rgb" || w[1] == "composite")) {
