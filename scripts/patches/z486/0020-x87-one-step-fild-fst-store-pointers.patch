@@ -1,0 +1,214 @@
+x87: one-step FILD and FST m32/m64 (Pentium-like), store pointers at the first word
+
+With FAST, an m16/m32 integer load (FILD, and the operand of FIADD and
+the rest) converts in one step, and FST/FSTP m32/m64 of a zero or of a
+normal value whose result is normal whatever the rounding rounds in one
+step (C1 = rounded up, PE on inexact); anything else keeps the executor.
+FILD m32 about 15 to 5 clocks, FSTP m64 about 34 to 27.
+
+A direct store recorded FIP/FCS:FOP/the operand offset when the result
+arrived, a cycle the data unit only takes while a microcode word
+executes, and the store word is held then: usually lost, and an m64
+store had a second one at EA+4. Both CPUs now record at the store's
+first word, as the load and register paths do.
+
+diff --git a/data_unit.sv b/data_unit.sv
+index 98262be..06445da 100644
+--- a/data_unit.sv
++++ b/data_unit.sv
+@@ -100,7 +100,7 @@ module data_unit
+     input  logic [31:0] forwarded_esp,            // ESP including pending stack update
+     output logic [7:0]  pend_write_mask,          // GPRs a late producer writes on this edge
+     input  logic        x87_reg_commit,           // a direct register-form x87 op records FIP/FCS/FOP
+-    input  logic        x87_store_commit,         // a direct m32 store records FIP/FCS:FOP/operand
++    input  logic        x87_store_commit,         // a direct store records FIP/FCS:FOP/operand (its first word)
+     input  logic        x87_load_commit,          // a direct m32 load records FIP/FCS:FOP/operand
+     input  logic [31:0] ind,
+     input  logic [31:0] ea,
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 223597d..62b5fb5 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -463,6 +463,72 @@ function automatic logic [79:0] normal_m32_to_m80(input logic [31:0] raw);
+ endfunction
+ 
+ 
++// An integer is exact in the extended format: magnitude normalized by its
++// leading zeros, zero as +0 (tag 01).
++function automatic logic [79:0] int32_to_m80(input logic [31:0] value);
++    logic [31:0] mag;
++    logic [4:0]  lz;
++    begin
++        mag = value[31] ? (~value + 32'd1) : value;
++        lz = 5'd0;
++        for (int b = 0; b < 32; b++)
++            if (mag[b]) lz = 5'(31 - b);
++        if (mag == 32'd0)
++            return 80'h0;
++        return {value[31], 15'd16414 - {10'd0, lz}, mag << lz, 32'h0};
++    end
++endfunction
++
++// FST m32/m64 of a zero, or of a normal value whose result is normal whatever
++// the rounding (biased exponent 1..max-1, so a carry stays in range), in one
++// step: {ok, rounded up (C1), inexact, the stored bits}.
++function automatic logic [66:0] fast_fst(input logic [79:0] raw,
++                                         input logic m64,
++                                         input logic [1:0] rc);
++    logic        sign, guard, sticky, inc, ok;
++    logic [14:0] exp;
++    logic [63:0] mant;
++    logic [52:0] keep;
++    logic [53:0] sum;
++    logic [15:0] bexp;
++    logic [63:0] value;
++    begin
++        sign = raw[79];
++        exp = raw[78:64];
++        mant = raw[63:0];
++        if (exp == 15'd0 && mant == 64'd0)
++            return {1'b1, 1'b0, 1'b0, m64 ? {sign, 63'd0} : {32'd0, sign, 31'd0}};
++        if (m64) begin
++            keep = mant[63:11];
++            guard = mant[10];
++            sticky = |mant[9:0];
++            bexp = {1'b0, exp} - 16'd15360;
++            ok = mant[63] && (exp > 15'd15360) && (exp < 15'd17406);
++        end else begin
++            keep = {29'd0, mant[63:40]};
++            guard = mant[39];
++            sticky = |mant[38:0];
++            bexp = {1'b0, exp} - 16'd16256;
++            ok = mant[63] && (exp > 15'd16256) && (exp < 15'd16510);
++        end
++        case (rc)
++            2'b00: inc = guard && (sticky || keep[0]);
++            2'b01: inc = sign && (guard || sticky);
++            2'b10: inc = !sign && (guard || sticky);
++            default: inc = 1'b0;
++        endcase
++        sum = {1'b0, keep} + {53'd0, inc};
++        if (m64) begin
++            if (sum[53]) value = {sign, bexp[10:0] + 11'd1, 52'd0};
++            else         value = {sign, bexp[10:0], sum[51:0]};
++        end else begin
++            if (sum[24]) value = {32'd0, sign, bexp[7:0] + 8'd1, 23'd0};
++            else         value = {32'd0, sign, bexp[7:0], sum[22:0]};
++        end
++        return {ok, inc, guard || sticky, value};
++    end
++endfunction
++
+ // A normal double is exact in the extended format: rebias, explicit 1.
+ function automatic logic m64_is_normal(input logic [63:0] raw);
+     return (raw[62:52] != 11'h000) && (raw[62:52] != 11'h7ff);
+@@ -1331,6 +1397,27 @@ always_ff @(posedge clk) begin
+                 tx_generation_done <= 1'b0;
+                 if (store_pop && (!store_source_empty || control_word[0]))
+                     tx_pop <= 1'b1;
++            end else if (FAST && !store_integer && !store_source_empty &&
++                         fast_fst(store_source_raw, store_width[0],
++                                  control_word[11:10])[66]) begin
++                logic [66:0] f;
++                f = fast_fst(store_source_raw, store_width[0], control_word[11:10]);
++                tx_state_shift <= {96'h0, f[63:0]};
++                tx_count <= store_width[0] ? 2'd2 : 2'd1;
++                tx_last_be <= 4'hf;
++                tx_index <= 5'd0;
++                tx_kind <= TX_VALUE;
++                tx_generation_done <= 1'b0;
++                status_flags[9] <= f[65];
++                if (f[64]) begin
++                    status_flags[5] <= 1'b1;
++                    if (!control_word[5]) begin
++                        status_flags[7] <= 1'b1;
++                        status_flags[15] <= 1'b1;
++                    end
++                end
++                if (store_pop)
++                    tx_pop <= 1'b1;
+             end else begin
+                 v2_exec_op <= store_integer ? X87_CONVERT_FIST
+                               : (store_width == 2'd0)
+@@ -2644,7 +2731,12 @@ always_ff @(posedge clk) begin
+                     end
+                 end
+                 RX_I16: begin
+-                    if (rx_byte_count_next >= 4'd2) begin
++                    if ((rx_byte_count_next >= 4'd2) && FAST) begin
++                        push_pending_raw <= int32_to_m80({{16{rx_payload_next[15]}}, rx_payload_next[15:0]});
++                        push_pending_tag <= (rx_payload_next[15:0] == 16'h0) ? 2'b01 : 2'b00;
++                        push_pending <= 1'b1;
++                        rx_kind <= RX_NONE;
++                    end else if (rx_byte_count_next >= 4'd2) begin
+                         v2_exec_op <= X87_CONVERT_FILD;
+                         v2_exec_owner <= EXEC_LOAD;
+                         v2_exec_size <= 2'd0;
+@@ -2654,7 +2746,12 @@ always_ff @(posedge clk) begin
+                     end
+                 end
+                 RX_I32: begin
+-                    if (rx_byte_count_next >= 4'd4) begin
++                    if ((rx_byte_count_next >= 4'd4) && FAST) begin
++                        push_pending_raw <= int32_to_m80(rx_payload_next[31:0]);
++                        push_pending_tag <= (rx_payload_next[31:0] == 32'h0) ? 2'b01 : 2'b00;
++                        push_pending <= 1'b1;
++                        rx_kind <= RX_NONE;
++                    end else if (rx_byte_count_next >= 4'd4) begin
+                         v2_exec_op <= X87_CONVERT_FILD;
+                         v2_exec_owner <= EXEC_LOAD;
+                         v2_exec_size <= 2'd1;
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index b87b02f..3b68e25 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -37,6 +37,7 @@ module x87_unit #(
+     output logic        direct_taken,       // The issued x87 overlay went direct.
+     output logic        direct_reg_taken,   // ...as a register form (no operand).
+     output logic        direct_load_taken,  // ...as a memory-operand load (records FIP/FOP/FDP).
++    output logic        direct_store_taken, // ...as a store (records FIP/FOP/FDP).
+     output logic        direct_active,      // One direct transport owns instruction issue.
+     output logic        direct_mem_req,     // Launch fault-checked demand read through paging.
+     output logic        direct_stall,       // Hold retirement until control accepts the operand.
+@@ -107,6 +108,7 @@ wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_wor
+                          !(ld64_valid && direct_ready);
+ assign direct_reg_taken = direct_reg_r;
+ assign direct_load_taken = direct_ld_r || direct_ld64_r;
++assign direct_store_taken = direct_st_r;
+ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+diff --git a/z486.sv b/z486.sv
+index 41bdc00..6fc6296 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -449,7 +449,8 @@ wire        x87_error_n;
+ wire        x87_direct_active;
+ wire        x87_direct_taken;          // the issued x87 overlay went direct
+ wire        x87_direct_reg_taken;      // ...as a register form
+-wire        x87_direct_load_taken;     // ...as an m32 load
++wire        x87_direct_load_taken;     // ...as an m32/m64 load
++wire        x87_direct_store_taken;    // ...as a store
+ wire        x87_store_opr_commit;      // the x87 m32 store result arrived for OPR_R
+ wire [31:0] x87_store_opr_data;
+ wire        x87_store_hold;            // the store word waits for the x87 result
+@@ -3083,7 +3084,10 @@ data_unit #(.P5(P5 != 0), .P5_FPU(ENABLE_X87 != 0)) data_unit_inst (
+                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     .x87_load_commit(uc_exec && i_first && x87_direct_load_taken &&
+                      (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+-    .x87_store_commit(x87_store_opr_commit),
++    // at the first word, like the others: the result's arrival is held
++    // (no uc_exec), and an m64 store has two
++    .x87_store_commit(uc_exec && i_first && x87_direct_store_taken &&
++                      (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     .ind(IND),
+     .ea(ea_reg),
+     // Segmentation and protection: selectors, descriptor and protection sources
+@@ -3192,6 +3196,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .direct_taken(x87_direct_taken),
+     .direct_reg_taken(x87_direct_reg_taken),
+     .direct_load_taken(x87_direct_load_taken),
++    .direct_store_taken(x87_direct_store_taken),
+     .direct_active(x87_direct_active),
+     .direct_mem_req(x87_direct_mem_req),
+     .direct_stall(stall_x87_direct),
