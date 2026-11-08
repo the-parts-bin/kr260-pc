@@ -1,0 +1,167 @@
+p5 x87: the m64 store overlay without the write checks
+
+FST/FSTP m64 on the Pentium-like CPU checked both destination dwords
+for writing before the command, so a fault could not follow the pop.
+The pop only commits when the next instruction issues and a fault now
+also restores the status word, so the checks go: 12 words to 8. A limit
+or page fault on the second dword now comes after the first is written.
+FSTP m64 27.5 to 21.5 clocks.
+
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index da2dd13..35f6d11 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -314,34 +314,29 @@ PATCHES = [
+     Patch(0x9D8, "x87 m32 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+-    # FST/FSTP m64 (540) in 32-bit code, the Pentium-like CPU's: both dwords
+-    # checked for writing before the command (FSTP pops), then the FOP posted
+-    # and the low dword read into OPR_R and written, then the high dword read
+-    # (no second command) and written at EA+4. Each IND step waits (DLY) for
+-    # the bus operation before it. Falls back to 540 when not taken.
++    # FST/FSTP m64 (540) in 32-bit code, the Pentium-like CPU's: the FOP
++    # posted and the low dword read into OPR_R and written, then the high
++    # dword read (no second command) and written at EA+4. No write check
++    # first: the x87 commits a store's pop only when the next instruction
++    # issues, and a faulting write drops the transfer and restores the
++    # status word, so the restarted store finds the x87 as it was. Each IND
++    # step waits (DLY) for the write before it. Falls back to 540 when not
++    # taken.
+     Patch(0xA00, "x87 m64 store overlay: fallback point",
+           copy_from=0x20E),
+     Patch(0xA01, "x87 m64 store overlay: fallback delay slot",
+           copy_from=0x20E),
+-    Patch(0xA02, "x87 m64 store overlay: check the low dword for writing",
+-          copy_from=0x030, fields=dict(bus=0x0A)),
+-    Patch(0xA03, "x87 m64 store overlay: after the check (DLY), IND += 4",
+-          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
+-    Patch(0xA04, "x87 m64 store overlay: check the high dword for writing",
+-          copy_from=0x030, fields=dict(bus=0x0A)),
+-    Patch(0xA05, "x87 m64 store overlay: after the check (DLY), IND -= 4",
+-          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x37, sub=0)),
+-    Patch(0xA06, "x87 m64 store overlay: command and low dword read into OPR_R",
++    Patch(0xA02, "x87 m64 store overlay: command and low dword read into OPR_R",
+           copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
+-    Patch(0xA07, "x87 m64 store overlay: write the low dword",
++    Patch(0xA03, "x87 m64 store overlay: write the low dword",
+           copy_from=0x0AE),
+-    Patch(0xA08, "x87 m64 store overlay: after the write (DLY), IND += 4",
++    Patch(0xA04, "x87 m64 store overlay: after the write (DLY), IND += 4",
+           copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
+-    Patch(0xA09, "x87 m64 store overlay: high dword read into OPR_R",
++    Patch(0xA05, "x87 m64 store overlay: high dword read into OPR_R",
+           copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
+-    Patch(0xA0A, "x87 m64 store overlay: write the high dword and retire",
++    Patch(0xA06, "x87 m64 store overlay: write the high dword and retire",
+           copy_from=0x0AE, fields=dict(op=0)),
+-    Patch(0xA0B, "x87 m64 store overlay: RNI delay slot waits for the write",
++    Patch(0xA07, "x87 m64 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+     # FLD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+@@ -723,7 +718,7 @@ OVERLAY_RECIPES = [
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+                   ("x87-order",)),
+     OverlayRecipe("x87-st-m64", 0x540, 0xA00, EarlyKind.SEQ,
+-                  tuple(range(0xA00, 0xA0C)), OverlayQualifier.X87_ST_M64,
++                  tuple(range(0xA00, 0xA08)), OverlayQualifier.X87_ST_M64,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
+     OverlayRecipe("rmw-m-r-fast", 0x04A, 0x9CB, EarlyKind.RMW,
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index a4b918c..3703767 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2560,10 +2560,6 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+-1FFFFFFFCA
+-19FFFFFF1F
+-1FFFFFFFCA
+-1BFFFFFF1F
+ 1FF1FFFF3F
+ 1FFFFFFFDA
+ 19FFFFFF1F
+@@ -2574,6 +2570,10 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFFFFD6
+diff --git a/ucode.hex b/ucode.hex
+index a4b918c..3703767 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2560,10 +2560,6 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+-1FFFFFFFCA
+-19FFFFFF1F
+-1FFFFFFFCA
+-1BFFFFFF1F
+ 1FF1FFFF3F
+ 1FFFFFFFDA
+ 19FFFFFF1F
+@@ -2574,6 +2570,10 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFFFFD6
+diff --git a/ucode.mif b/ucode.mif
+index e5860d6..bbad444 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2567,16 +2567,16 @@ CONTENT BEGIN
+     9FF : 1FFFFFFFFF;
+     A00 : 1FFFFFFF3F;
+     A01 : 1FFFFFFF3F;
+-    A02 : 1FFFFFFFCA;
+-    A03 : 19FFFFFF1F;
+-    A04 : 1FFFFFFFCA;
+-    A05 : 1BFFFFFF1F;
+-    A06 : 1FF1FFFF3F;
+-    A07 : 1FFFFFFFDA;
+-    A08 : 19FFFFFF1F;
+-    A09 : 1FF1FFFF3F;
+-    A0A : 1FFFFFF8DA;
+-    A0B : 1FFFFFFF3F;
++    A02 : 1FF1FFFF3F;
++    A03 : 1FFFFFFFDA;
++    A04 : 19FFFFFF1F;
++    A05 : 1FF1FFFF3F;
++    A06 : 1FFFFFF8DA;
++    A07 : 1FFFFFFF3F;
++    A08 : 1FFFFFFFFF;
++    A09 : 1FFFFFFFFF;
++    A0A : 1FFFFFFFFF;
++    A0B : 1FFFFFFFFF;
+     A0C : 1FFFFFFFFF;
+     A0D : 1FFFFFFFFF;
+     A0E : 1FFFFFFFFF;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 756486a..5873573 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -56,7 +56,7 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-ld-m64` | `4DB` | `A10` | `X87_OVERLAY` | `A10 A11 A12 A13 A14 A15 A16 A17` | ea, paging, x87-order |
+ | `x87-fnstsw-ax` | `3DA` | `A20` | `X87_OVERLAY` | `A20 A21 A22 A23 A24` | x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+-| `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07 A08 A09 A0A A0B` | ea, paging, x87-order |
++| `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 

@@ -1,0 +1,261 @@
+x87: a faulting store leaves the status word as it was
+
+A store's pop already waited for the next instruction and a fault on
+the CPU's write dropped it, but the flags the conversion set (C1, PE
+and ES, a stack fault) stayed. With an unmasked precision exception the
+restarted FSTP then found ES set and froze (CR0.NE=0) or raised #MF
+before storing, where a 486's integrated x87 leaves a faulting store
+unmade. Control now saves the status word when a store starts and puts
+it back on the abort. Both CPUs.
+
+Test x87_pf_st_m64_pe: an inexact FSTP m64 with PE unmasked into a page
+that is not present.
+
+diff --git a/tests/programs/x87_pf_st_m64_pe.asm b/tests/programs/x87_pf_st_m64_pe.asm
+new file mode 100644
+index 0000000..f8861bb
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64_pe.asm
+@@ -0,0 +1,116 @@
++; An inexact FSTP m64 (a value loaded with FLD m80 keeps 64 mantissa bits),
++; precision exception unmasked, into a page that is not present. The #PF
++; handler maps the page and returns to the instruction. The fault must leave
++; the x87 as it was, status word included: with ES already set, the
++; restarted FSTP (a waiting instruction, CR0.NE=0) would freeze. After it,
++; the double is the correctly rounded one, and PE and ES are set.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    cmp dword [esp + 8], fault_op
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    fninit
++    fld tword [CODE_BASE + val]
++    fstp qword [REF]            ; the reference, PE masked
++    fnclex
++    fldcw [CODE_BASE + cw_pe]   ; PE unmasked
++    fld tword [CODE_BASE + val]
++    call unmap
++fault_op:
++    fstp qword [edx]
++    fnstsw ax
++    mov ebx, eax
++    and ax, 0x38a0              ; TOP back to 0, PE, ES
++    cmp ax, 0x00a0
++    jne fail
++    fnclex
++    mov eax, [REF + 0]
++    cmp eax, [PAGE + 0]
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [PAGE + 4]
++    jne fail
++    cmp dword [REF + 4], 0x3ff55555     ; 4/3 rounded: 3ff5555555555555
++    jne fail
++
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++val:   dq 0xaaaaaaaaaaaaaaab   ; 4/3 to 64 bits
++       dw 0x3fff
++cw_pe: dw 0x035f
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_m64_pe.json b/tests/programs/x87_pf_st_m64_pe.json
+new file mode 100644
+index 0000000..2b2c4c4
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64_pe.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_m64_pe.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 62b5fb5..6776968 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -171,6 +171,8 @@ logic         bcd_load_pending;          // FBLD: BCD-to-binary steps in tx_stat
+ logic         bcd_load_negate;           // FBLD: the loaded value takes the BCD sign.
+ logic         pop_pending;
+ logic         tx_pop;                  // A store's pop, due when it has committed.
++logic [15:0]  store_status_save;       // The status word before the store...
++logic         store_status_saved;      // ...to put back if the CPU's write faults.
+ // The CPU has every word, but its write can still fault: until it goes on to
+ // the next instruction (or the next x87 command comes), the store may restart.
+ logic         tx_done_pending;
+@@ -740,6 +742,8 @@ task automatic start_store(
+     logic source_empty;
+     begin
+         source_empty = stack_empty(st0_index);
++        store_status_save <= status_flags;
++        store_status_saved <= 1'b1;
+         store_pending <= 1'b1;
+         store_bcd <= 1'b0;
+         store_integer <= integer_store;
+@@ -765,6 +769,8 @@ task automatic start_bcd_store;
+     logic source_empty;
+     begin
+         source_empty = stack_empty(st0_index);
++        store_status_save <= status_flags;
++        store_status_saved <= 1'b1;
+         store_pending <= 1'b1;
+         store_bcd <= 1'b1;
+         store_integer <= 1'b1;
+@@ -1232,6 +1238,8 @@ always_ff @(posedge clk) begin
+         store_source_raw <= 80'h0;
+         store_bcd <= 1'b0;
+         bcd_convert_pending <= 1'b0;
++        store_status_save <= 16'h0;
++        store_status_saved <= 1'b0;
+         bcd_shift_count <= 7'd0;
+         bcd_sign <= 1'b0;
+         bcd_load_pending <= 1'b0;
+@@ -2904,6 +2912,7 @@ always_ff @(posedge clk) begin
+             pop_pending <= tx_pop;
+             tx_pop <= 1'b0;
+             tx_done_pending <= 1'b0;
++            store_status_saved <= 1'b0;
+         end
+ 
+         // The CPU's write faulted, the instruction will start over: nothing
+@@ -2916,6 +2925,13 @@ always_ff @(posedge clk) begin
+             tx_pop <= 1'b0;
+             tx_done_pending <= 1'b0;
+             pop_pending <= 1'b0;
++            // ...and the status word as it was (C1, PE and ES, a stack
++            // fault): a 486's integrated x87 leaves a faulting store
++            // unmade, so the restart neither raises nor waits on its flags
++            // (FAST stores also skip the CPU's write check on this)
++            if (store_status_saved)
++                status_flags <= store_status_save;
++            store_status_saved <= 1'b0;
+         end
+     end
+ 
