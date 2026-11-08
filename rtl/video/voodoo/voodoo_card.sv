@@ -505,9 +505,12 @@ module voodoo_card (
             line_buf[{f_buf, f_word}] <= m_axi_s_rdata;
             f_word <= f_word + 1'b1;
         end
-        // The front buffer, a frame at a time (swaps come at the retrace)
-        if (vc == height + 11'd20)
-            front <= fbi_base + (displayed_buffer[0] ? 40'(buffer_size) : 40'd0);
+        // The front buffer as zSST has it now: a swap synchronized with the
+        // retrace comes then, but an unsynchronized one (swapbufferCMD bit 0
+        // clear) comes mid-frame, and the real card showed the new buffer from
+        // there on (a tear). Latched once a frame, the scanout kept showing
+        // the old one while the game cleared it: black from that line down.
+        front <= fbi_base + (displayed_buffer[0] ? 40'(buffer_size) : 40'd0);
         if (g_rst)
             fst <= F_IDLE;
         else
