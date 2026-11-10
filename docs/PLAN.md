@@ -306,7 +306,8 @@ Each milestone ends with something that boots on the board.
   fast unit), a faster IMUL, MMX (the Pentium MMX's; late games and POD's MMX
   mixer need it), CMPXCHG8B, the 64-bit data bus.
 - Bus-master IDE DMA (the PIIX3's): Windows 98's PIIX driver uses it for the
-  disk and the CD; without it every sector is PIO through the CPU.
+  disk and the CD; without it every sector is PIO through the CPU. Design in
+  docs/IDE-DMA.md.
 - A game port (joystick or wheel from a USB pad on the board) and MPU-401
   MIDI with a decision on what plays it (an external synth, a soft synth on
   the PS, a wavetable core).
