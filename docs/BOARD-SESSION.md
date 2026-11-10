@@ -164,6 +164,17 @@ analyzer's pc samples in a race: the mixer's share against 27%, and where the
 sound driver's and kernel's 30% goes (port I/O to the SB16 and the 8237 is the
 suspect). Then a few menu to race switches: no black menu.
 
+## Block 0b: Second Reality's key (10 minutes, unattended)
+
+At 100.2 MHz the loader decrypts with a wrong key (cache/sr-ref/README.txt has the
+mechanism and QEMU's reference). Capture the CPU's writes to linear 0xBE88-0xC1A0
+(0BD1:0178-0490, stage 1's area; low memory is in UltraRAM, so through the `cpu`
+probe set, not /dev/mem) from SECOND's start to the hang, and compare them with
+cache/sr-ref/loader_0bd1_after_120k_steps.bin. The first wrong word gives the
+iteration; then trace that step's trap frames (an extra or missing INT 1, a wrong
+AX). A store-queue race, a trap lost to an interrupt and a handler patching its
+return are ruled out in simulation (z486 patch 0028).
+
 ## Block 1: does it work? (10 minutes, unattended)
 
     ./bs.sh use s85                 # 85.9 MHz, 4 MB; the sampler starts here
