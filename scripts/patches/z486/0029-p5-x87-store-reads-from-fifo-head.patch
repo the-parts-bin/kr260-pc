@@ -1,0 +1,163 @@
+p5 x87: a store word's read answered from the FIFO's head
+
+With FAST (the Pentium-like CPU): control answers a result-data read from the
+transfer FIFO's head in the cycle it accepts it (registered state only, as the
+store word's hold depends on it), and the bridge completes the read then, not
+a cycle later from read_resp; the m64 store's second store word takes the
+read-ahead dword in the cycle it arrives. FSTP m64 13 to 11 clocks; POD's
+sound mixer 54.4 to 53.0 clocks a sample in simulation. The rest of the
+store is the overlay's eight words and control's three cycles from the
+command to the first dword.
+
+Full suites on both CPUs; tb_x87_bridge passes; no UNOPTFLAT with the
+loop check.
+
+diff --git a/tests/tb_x87_bridge.sv b/tests/tb_x87_bridge.sv
+index ce28103..fe0141a 100644
+--- a/tests/tb_x87_bridge.sv
++++ b/tests/tb_x87_bridge.sv
+@@ -8,6 +8,8 @@ module tb_x87_bridge;
+     logic req_valid = 1'b0;
+     logic req_fast = 1'b0;
+     logic abort = 1'b0;
++    logic read_now_valid = 1'b0;
++    logic [31:0] read_now_data = 32'h0;
+     logic [31:0] req_addr = 32'h0;
+     wire req_data_port = req_addr[2];
+     logic req_write = 1'b0;
+diff --git a/x87/x87_bridge.sv b/x87/x87_bridge.sv
+index 654a208..98e0494 100644
+--- a/x87/x87_bridge.sv
++++ b/x87/x87_bridge.sv
+@@ -34,7 +34,9 @@ module x87_bridge (
+     output logic  [3:0] read_req_be,
+     input  logic        read_req_ready,
+     input  logic        read_resp_valid,
+-    input  logic [31:0] read_resp_data
++    input  logic [31:0] read_resp_data,
++    input  logic        read_now_valid,     // A result-data read answered in its dispatch cycle.
++    input  logic [31:0] read_now_data
+ );
+ 
+ typedef enum logic [2:0] {
+@@ -54,7 +56,8 @@ logic [31:0]   rdata_r;     // Registered CPU read response.
+ logic          fast_r;      // Captured req_fast: no BR_COMPLETE cycle.
+ // (not gated by abort, which comes from the CPU's fault logic: this
+ // completion feeds the store word's hold; an abort resets the reader anyway)
+-wire           fast_done = (state == BR_READ_WAIT) && fast_r && read_resp_valid;
++wire           fast_now = (state == BR_DISPATCH) && fast_r && !write_r && read_now_valid;
++wire           fast_done = ((state == BR_READ_WAIT) && fast_r && read_resp_valid) || fast_now;
+ 
+ wire dispatch_ready = write_r ? (data_port_r ? word_in_ready : cmd_ready)
+                               : read_req_ready;
+@@ -69,7 +72,7 @@ always_comb begin
+     req_read_complete = ((state == BR_COMPLETE) && !write_r) || fast_done;
+     posted_pending = (state == BR_DISPATCH) && write_r;
+     idle = (state == BR_IDLE);
+-    req_rdata = fast_done ? read_resp_data : rdata_r;
++    req_rdata = fast_now ? read_now_data : fast_done ? read_resp_data : rdata_r;
+ 
+     // Keep the command-stream exclusion seen by the direct m32 path behind
+     // the bridge register boundary. This is exactly the request class that
+@@ -116,7 +119,7 @@ always_ff @(posedge clk) begin
+                     state <= BR_IDLE;
+                 end else if (dispatch_ready) begin
+                     cmd_dispatch_r <= 1'b0;
+-                    state <= write_r ? BR_IDLE : BR_READ_WAIT;
++                    state <= (write_r || fast_now) ? BR_IDLE : BR_READ_WAIT;
+                 end
+             end
+ 
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index bf67907..f7d336c 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -34,6 +34,8 @@ module x87_control
+     output logic        read_req_ready,         // Core can accept the read request.
+     output logic        read_resp_valid,        // read_resp_data is valid.
+     output logic [31:0] read_resp_data,         // x87-to-CPU status/result data.
++    output logic        read_now_valid,         // FAST: a result-data read is answered now...
++    output logic [31:0] read_now_data,          // ...with this (read_resp follows as usual).
+ 
+     input  logic        tx_abort,               // The CPU's store faulted: drop the transfer.
+     input  logic        tx_commit,              // The CPU issued its next instruction.
+@@ -890,6 +892,11 @@ always_ff @(posedge clk) begin
+                transfer_pop_data[35:32], rx_byte_count);
+ end
+ // synthesis translate_on
++// With FAST a result-data read takes its bytes from the FIFO's head in the
++// cycle it is accepted (registered state only: the store word's hold waits on
++// it); the registered read_resp_valid of the next cycle is then not waited for.
++assign read_now_valid = FAST && read_req_valid && read_req_ready && read_req_data_port;
++assign read_now_data = select_transfer_bytes(transfer_pop_data[31:0], tx_byte_offset, read_req_be);
+ wire [2:0] tx_entry_bytes = transfer_byte_count(transfer_pop_data[35:32]);
+ wire [2:0] tx_request_bytes = transfer_byte_count(read_req_be);
+ wire tx_entry_consumed = tx_byte_offset + tx_request_bytes >= tx_entry_bytes;
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 1a29fd9..f7fa3d6 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -125,6 +125,9 @@ wire         pf_read_req = (pf_state == PF_READ);
+ // hold, so no memory stall or fault may enter it; a cancel resets the state)
+ wire         pf_hit = direct_st_r && st_word2_r && store_word &&
+                       (st_state == ST_IDLE) && (pf_state == PF_VALID);
++wire         pf_done_now = (pf_state == PF_READ) && pf_issued_r && br_read_complete; // the read ahead completes now
++wire         pf_hit_now = direct_st_r && st_word2_r && store_word &&
++                          (st_state == ST_IDLE) && pf_done_now;
+ wire         dcmd_sel = dcmd_pending_r || st_cmd || st_read_req || pf_read_req;
+ wire         own_cmd = dcmd_pending_r || st_cmd;     // a command write (F8)
+ wire         own_read = (st_read_req && !st_read_issued_r) || (pf_read_req && !pf_issued_r);
+@@ -165,6 +168,8 @@ if (ENABLE_X87) begin : gen_x87
+     wire        read_req_ready;
+     wire        read_resp_valid;
+     wire [31:0] read_resp_data;
++    wire        read_now_valid;
++    wire [31:0] read_now_data;
+     wire        ctl_busy_n, ctl_pereq;
+     // A posted port write is the x87's as soon as the bridge accepts it: until
+     // it dispatches, report BUSY# and PEREQ as control does for an accepted
+@@ -179,7 +184,7 @@ if (ENABLE_X87) begin : gen_x87
+     assign req_complete = br_complete && !dcmd_sel;
+     assign req_read_complete = br_read_complete && !dcmd_sel;
+     assign req_rdata = br_rdata;
+-    assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit;
++    assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit || pf_hit_now;
+     assign store_opr_data = pf_hit ? pf_data_r : br_rdata;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+@@ -199,7 +204,8 @@ if (ENABLE_X87) begin : gen_x87
+         .read_req_valid(read_req_valid),
+         .read_req_data_port(read_req_data_port), .read_req_be(read_req_be),
+         .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+-        .read_resp_data(read_resp_data)
++        .read_resp_data(read_resp_data),
++        .read_now_valid(read_now_valid), .read_now_data(read_now_data)
+     );
+ 
+     x87_control #(.FAST(FAST)) control (
+@@ -214,6 +220,7 @@ if (ENABLE_X87) begin : gen_x87
+         .read_req_data_port(read_req_data_port), .read_req_be(read_req_be),
+         .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+         .read_resp_data(read_resp_data),
++        .read_now_valid(read_now_valid), .read_now_data(read_now_data),
+         .busy_n(ctl_busy_n), .pereq(ctl_pereq), .error_n(error_n),
+         .queue_safe(queue_safe), .debug_state(debug_state), .debug_cw(debug_cw)
+     );
+@@ -284,7 +291,7 @@ always_ff @(posedge clk) begin
+             ST_IDLE: if (st_cmd) begin
+                          st_state <= br_accepted ? ST_READ : ST_CMD;
+                          st_cmd_done_r <= br_accepted;
+-                     end else if (pf_hit) begin
++                     end else if (pf_hit || pf_hit_now) begin
+                          st_state <= ST_DONE;   // the second word, read ahead
+                          st_word2_r <= 1'b0;
+                          pf_state <= PF_IDLE;
+@@ -316,7 +323,7 @@ always_ff @(posedge clk) begin
+ 
+         if (pf_state == PF_READ) begin
+             if (own_read && br_accepted) pf_issued_r <= 1'b1;
+-            if (pf_issued_r && br_read_complete) begin
++            if (pf_done_now && !pf_hit_now) begin
+                 pf_data_r <= br_rdata;
+                 pf_state <= PF_VALID;
+             end
