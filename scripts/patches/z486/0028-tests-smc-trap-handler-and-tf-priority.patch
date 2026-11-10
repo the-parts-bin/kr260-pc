@@ -1,0 +1,578 @@
+tests: a trap handler that patches code, a fill behind queued stores, TF before INTR
+
+Three tests from the Second Reality hang at 100.2 MHz (its loader single-steps
+a decryption loop whose INT 1 handler patches itself and keys on DEC CX):
+
+- smc_trap_patch_rm: an INT 1 handler decrypts the instruction at its return
+  address (REP MOVSB, XOR byte with a register and an immediate, XOR word),
+  waits a varying number of NOPs and IRETs to it; cold and cached.
+- smc_storeq_fill_race: the patch of an uncached code line with stores queued
+  ahead and up to seven after it (more than the I-cache's patch queue keeps),
+  then a jump to it; for slow memory (+mem_latency).
+- tf_intr_priority_rm: a single-stepped loop under +fuzz_irq_period; the
+  handler must see every DEC CX (no trap lost to an interrupt).
+
+All pass on both CPUs at every memory latency and interrupt rate tried, so
+none reproduces the hang; they keep these paths covered.
+
+diff --git a/tests/programs/smc_trap_patch_rm.asm b/tests/programs/smc_trap_patch_rm.asm
+new file mode 100644
+index 0000000..145ba0e
+--- /dev/null
++++ b/tests/programs/smc_trap_patch_rm.asm
+@@ -0,0 +1,187 @@
++; smc_trap_patch_rm.asm - a single-step handler patches the next instruction
++;
++; Second Reality's loader single-steps itself: its INT 1 handler decrypts the
++; instruction at the return CS:IP and IRETs to it. The CPU must run the new
++; bytes. Here the code area starts with bytes that decode as other
++; instructions of other lengths; each trap decrypts the instruction at the
++; return address, then waits a varying number of NOPs before the IRET. A stale
++; fetch shows in AX, BX, CX or DX. The decryption differs by pass: REP MOVSB of
++; the plain bytes, XOR of each byte in place with a register and with an
++; immediate, XOR of words in place with a register (read-modify-write). Each runs cold,
++; then with the code lines cached.
++;
++; Results: port 0xE0 status (0x01 pass / 0xFF fail), port 0xE4: pass and step.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++
++start:
++    cli
++    cld
++    mov ax, cs
++    mov ds, ax
++    mov es, ax
++    xor ax, ax
++    mov ss, ax
++    mov sp, 0x7000
++    push ds
++    mov ds, ax
++    mov word [1*4], isr_db
++    mov [1*4+2], cs
++    pop ds
++    mov byte [pass], 0
++
++pass_loop:
++    ; encrypt: code = plain XOR 5Ah (other instructions, other lengths)
++    mov si, plain
++    mov di, code
++    mov cx, code_end - code
++.enc:
++    lodsb
++    xor al, 0x5a
++    stosb
++    loop .enc
++    mov word [steps], 0
++    xor ax, ax
++    xor bx, bx
++    xor cx, cx
++    xor dx, dx
++    pushf
++    pop si
++    or si, 0x0100                   ; TF
++    push si
++    push cs
++    push word pre
++    iret                            ; to the NOP before the code: the first trap follows it
++
++
++isr_db:
++    push bp
++    mov bp, sp
++    push ax
++    push si
++    push di
++    push cx
++    mov di, [bp+2]                  ; return IP
++    cmp di, code
++    jb .out
++    cmp di, code_end
++    jae .out
++    mov si, di
++    sub si, code
++    add si, plain
++    mov cx, 6                       ; the longest instruction below
++    mov al, [pass]
++    shr al, 1
++    cmp al, 1
++    je .mov
++    cmp al, 2
++    je .xorb
++    cmp al, 3
++    je .xorw
++    rep movsb
++    jmp .done
++.mov:
++    mov al, [di]                    ; XOR byte with a register: the difference
++    xor al, [si]
++    xor [di], al
++    inc si
++    inc di
++    loop .mov
++    jmp .done
++.xorb:
++    mov al, [di]
++    cmp al, [si]
++    je .skipb                       ; already decrypted (an overlap)
++    xor byte [di], 0x5a
++.skipb:
++    inc si
++    inc di
++    loop .xorb
++    jmp .done
++.xorw:
++    mov cx, 3
++.xw:
++    mov ax, [di]                    ; XOR word with a register: the difference
++    xor ax, [si]
++    xor [di], ax
++    add si, 2
++    add di, 2
++    loop .xw
++.done:
++    inc word [steps]
++    mov cx, [steps]
++    and cx, 7
++    jcxz .go
++.wait:
++    nop
++    loop .wait
++.go:
++.out:
++    pop cx
++    pop di
++    pop si
++    pop ax
++    pop bp
++    iret
++
++; the real instructions, assembled at the code area's offsets
++plain:
++    mov ax, 0x1234                  ; B8 34 12
++    add ax, 0x1111                  ; 05 11 11
++    mov bx, ax                      ; 89 C3
++    add bx, 0x0101                  ; 81 C3 01 01
++    mov cx, 0x5a5a                  ; B9 5A 5A
++    xor cx, bx                      ; 31 D9
++    mov dx, 7                       ; BA 07 00
++    add dx, cx                      ; 01 CA
++    inc ax                          ; 40
++    dec bx                          ; 4B
++    jmp near done - code + plain    ; E9 rel16, right once copied to the code area
++plain_end:
++    times 8 nop
++
++pre:
++    nop
++code:
++    times plain_end - plain db 0x40
++code_end:
++    times 8 db 0x90 ^ 0x5a           ; decrypts to NOPs past the end
++
++done:
++    pushf
++    pop si
++    and si, 0xfeff                  ; TF off
++    push si
++    popf
++    mov si, [steps]
++    cmp ax, 0x2346
++    jne fail
++    cmp bx, 0x2445
++    jne fail
++    cmp cx, 0x7e1c
++    jne fail
++    cmp dx, 0x7e23
++    jne fail
++    inc byte [pass]
++    cmp byte [pass], 8
++    jb pass_loop
++    mov al, 0x01
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, [pass]
++    mov ah, 0
++    shl eax, 16
++    mov ax, si
++    out DATA_PORT, eax
++    mov al, 0xFF
++    out STATUS_PORT, al
++    hlt
++
++pass:  db 0
++steps: dw 0
+diff --git a/tests/programs/smc_trap_patch_rm.json b/tests/programs/smc_trap_patch_rm.json
+new file mode 100644
+index 0000000..9a598fb
+--- /dev/null
++++ b/tests/programs/smc_trap_patch_rm.json
+@@ -0,0 +1,17 @@
++{
++  "asm": "smc_trap_patch_rm.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "cycles": 300000,
++  "page_tables": []
++}
+diff --git a/tests/programs/smc_storeq_fill_race.asm b/tests/programs/smc_storeq_fill_race.asm
+new file mode 100644
+index 0000000..51b2bd6
+--- /dev/null
++++ b/tests/programs/smc_storeq_fill_race.asm
+@@ -0,0 +1,175 @@
++; smc_storeq_fill_race.asm - a fill must see a store still in the store queue
++;
++; The I-cache merges the last few CPU stores into later line fills, so code
++; written just before it is fetched is right while the D-cache's store queue
++; has not yet written it to memory. Second Reality's loader patches its INT 1
++; handler, then INT3 pushes, the handler stores, and only then is the
++; handler's line filled: more stores than the I-cache keeps. Here: stores
++; queued ahead, the patch of an uncached code line, N more stores to other
++; dwords (N = 0..7), then a jump to the patched code. Run with slow memory
++; (+mem_latency) for the store queue to hold the patch when the fill goes out.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++CODE_BASE   equ 0x10000
++SCRATCH     equ 0x30000
++
++start:
++    mov esp, 0x3F000
++    xor ebp, ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_0 + 1], 0x12340000 + 0
++    jmp target_0
++back_0:
++    cmp eax, 0x12340000 + 0
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_1 + 1], 0x12340000 + 1
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    jmp target_1
++back_1:
++    cmp eax, 0x12340000 + 1
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_2 + 1], 0x12340000 + 2
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    jmp target_2
++back_2:
++    cmp eax, 0x12340000 + 2
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_3 + 1], 0x12340000 + 3
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    mov [SCRATCH + 0x200 + 2*0x40], ebp
++    jmp target_3
++back_3:
++    cmp eax, 0x12340000 + 3
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_4 + 1], 0x12340000 + 4
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    mov [SCRATCH + 0x200 + 2*0x40], ebp
++    mov [SCRATCH + 0x200 + 3*0x40], ebp
++    jmp target_4
++back_4:
++    cmp eax, 0x12340000 + 4
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_5 + 1], 0x12340000 + 5
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    mov [SCRATCH + 0x200 + 2*0x40], ebp
++    mov [SCRATCH + 0x200 + 3*0x40], ebp
++    mov [SCRATCH + 0x200 + 4*0x40], ebp
++    jmp target_5
++back_5:
++    cmp eax, 0x12340000 + 5
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_6 + 1], 0x12340000 + 6
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    mov [SCRATCH + 0x200 + 2*0x40], ebp
++    mov [SCRATCH + 0x200 + 3*0x40], ebp
++    mov [SCRATCH + 0x200 + 4*0x40], ebp
++    mov [SCRATCH + 0x200 + 5*0x40], ebp
++    jmp target_6
++back_6:
++    cmp eax, 0x12340000 + 6
++    jne fail
++    inc ebp
++    mov [SCRATCH + 0x000], ebp
++    mov [SCRATCH + 0x040], ebp
++    mov [SCRATCH + 0x080], ebp
++    mov [SCRATCH + 0x0c0], ebp
++    mov dword [CODE_BASE + target_7 + 1], 0x12340000 + 7
++    mov [SCRATCH + 0x200 + 0*0x40], ebp
++    mov [SCRATCH + 0x200 + 1*0x40], ebp
++    mov [SCRATCH + 0x200 + 2*0x40], ebp
++    mov [SCRATCH + 0x200 + 3*0x40], ebp
++    mov [SCRATCH + 0x200 + 4*0x40], ebp
++    mov [SCRATCH + 0x200 + 5*0x40], ebp
++    mov [SCRATCH + 0x200 + 6*0x40], ebp
++    jmp target_7
++back_7:
++    cmp eax, 0x12340000 + 7
++    jne fail
++    inc ebp
++    mov al, 0x01
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov eax, ebp
++    out DATA_PORT, eax
++    mov al, 0xFF
++    out STATUS_PORT, al
++    hlt
++
++; the targets, far from the code above and from each other (never prefetched)
++    times 0x1000 - ($ - $$) db 0x90
++    align 256, db 0x90
++target_0:
++    mov eax, 0
++    jmp back_0
++    align 256, db 0x90
++target_1:
++    mov eax, 0
++    jmp back_1
++    align 256, db 0x90
++target_2:
++    mov eax, 0
++    jmp back_2
++    align 256, db 0x90
++target_3:
++    mov eax, 0
++    jmp back_3
++    align 256, db 0x90
++target_4:
++    mov eax, 0
++    jmp back_4
++    align 256, db 0x90
++target_5:
++    mov eax, 0
++    jmp back_5
++    align 256, db 0x90
++target_6:
++    mov eax, 0
++    jmp back_6
++    align 256, db 0x90
++target_7:
++    mov eax, 0
++    jmp back_7
+diff --git a/tests/programs/smc_storeq_fill_race.json b/tests/programs/smc_storeq_fill_race.json
+new file mode 100644
+index 0000000..3f32d0c
+--- /dev/null
++++ b/tests/programs/smc_storeq_fill_race.json
+@@ -0,0 +1,42 @@
++{
++  "asm": "smc_storeq_fill_race.asm",
++  "start_mode": "protected",
++  "cr0": 17,
++  "cr3": 0,
++  "eip": 0,
++  "seg_cache": {
++    "CS": {
++      "base": 65536,
++      "limit": 1048575,
++      "flags": 43488
++    },
++    "DS": {
++      "base": 0,
++      "limit": 1048575,
++      "flags": 10720
++    },
++    "SS": {
++      "base": 0,
++      "limit": 1048575,
++      "flags": 10720
++    },
++    "ES": {
++      "base": 0,
++      "limit": 1048575,
++      "flags": 10720
++    },
++    "FS": {
++      "base": 0,
++      "limit": 1048575,
++      "flags": 10720
++    },
++    "GS": {
++      "base": 0,
++      "limit": 1048575,
++      "flags": 10720
++    }
++  },
++  "page_tables": [],
++  "mem_latency": 4,
++  "cycles": 100000
++}
+diff --git a/tests/programs/tf_intr_priority_rm.asm b/tests/programs/tf_intr_priority_rm.asm
+new file mode 100644
+index 0000000..3df280f
+--- /dev/null
++++ b/tests/programs/tf_intr_priority_rm.asm
+@@ -0,0 +1,87 @@
++; tf_intr_priority_rm.asm - a single-step trap is not lost to an interrupt
++;
++; Second Reality's loader single-steps a decryption loop; its INT 1 handler
++; adds one to the key each time the next instruction is DEC CX. One lost
++; trap and every later word decrypts wrong. At an instruction boundary with
++; both a single-step trap and INTR pending, the trap goes first (the IRQ
++; follows, after the INT 1 handler's IRET). Run with +fuzz_irq_period for
++; random interrupts (vector 20h); without it, it checks the count alone.
++;
++; Results: port 0xE0 status, port 0xE4: the count seen (low word) and the
++; interrupts taken (high word).
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++LOOPS       equ 500
++
++start:
++    cli
++    cld
++    mov ax, cs
++    mov ds, ax
++    xor ax, ax
++    mov es, ax
++    mov ss, ax
++    mov sp, 0x7000
++    mov word [es:1*4], isr_db
++    mov [es:1*4+2], cs
++    mov word [es:0x20*4], isr_irq
++    mov [es:0x20*4+2], cs
++    mov word [deccx], 0
++    mov word [irqs], 0
++    xor bx, bx
++    mov cx, LOOPS
++    pushf
++    pop ax
++    or ax, 0x0300                   ; TF and IF
++    push ax
++    popf                            ; traps start after the next instruction
++    nop
++step_loop:
++    add bx, 2
++    dec cx
++    jnz step_loop
++    pushf
++    pop ax
++    and ax, 0xfcff
++    push ax
++    popf
++    cli
++    mov ax, [irqs]
++    shl eax, 16
++    mov ax, [deccx]
++    out DATA_PORT, eax
++    cmp word [deccx], LOOPS
++    jne fail
++    cmp bx, LOOPS * 2
++    jne fail
++    mov al, 0x01
++    out STATUS_PORT, al
++    hlt
++fail:
++    mov al, 0xFF
++    out STATUS_PORT, al
++    hlt
++
++isr_db:
++    push bp
++    mov bp, sp
++    push bx
++    mov bx, [bp+2]
++    cmp byte [cs:bx], 0x49          ; DEC CX next
++    jne .out
++    inc word [cs:deccx]
++.out:
++    pop bx
++    pop bp
++    iret
++
++isr_irq:
++    inc word [cs:irqs]
++    iret
++
++deccx: dw 0
++irqs:  dw 0
+diff --git a/tests/programs/tf_intr_priority_rm.json b/tests/programs/tf_intr_priority_rm.json
+new file mode 100644
+index 0000000..835c613
+--- /dev/null
++++ b/tests/programs/tf_intr_priority_rm.json
+@@ -0,0 +1,17 @@
++{
++  "asm": "tf_intr_priority_rm.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "cycles": 4000000,
++  "page_tables": []
++}
