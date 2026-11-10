@@ -93,6 +93,48 @@ ordinary instructions: not yet explained, nor known not to be the analyzer's doi
 Windows also showed a black screen, not its blue one, on the way to a shutdown
 after the crash, and is black at "safe to turn off".
 
+## 2026-11-07 to 11-09: POD at speed, the Pentium-like x87
+
+The user's own POD disc has WPOD3DFX.EXE, a non-MMX 3dfx build, so it has sound
+without MMX. It runs from D:\ with Glide 2.1.1 (GLIDE.DLL and SST1INIT.DLL from the
+Monster 3D 1.05 driver, in C:\WINDOWS\SYSTEM); from C:\POD it fails with "Memory
+error" (GOG's newer data). Its grBufferSwap stub (004E3A54) marks each frame for the
+analyzer: `la arm pc 00000000004E3A50 00000000fffffff0 only=00000000fffffff0`.
+
+| Machine | Bitstream | What changed | POD, standing |
+|---|---|---|---|
+| swp100 | pci-voodoo-100-swap | 100.2 MHz; zSST blocks commands behind a swap (black flashes at the bottom gone) | 7.3 fps |
+| fpu100 | pci-voodoo-100-fpu3 | z486 0015-0022 (the Pentium-like x87); the scanout follows the front buffer at once | 14.7 fps |
+| fpu6100 | pci-voodoo-100-fpu6 | 0023-0026 (FNSTSW/WAIT, faulting stores, FCOMPP at TOP 7) | (sound on: 4.8 fps racing) |
+
+The menus, and once a race, sometimes went black while the Voodoo's frame buffer
+held the right picture: the gamma CLUT was all zeros. SST1INIT computes it at every
+Glide start (menu to race and back) with a pow whose 2^x helper runs FCOMPP; at
+TOP 7 the second popped row stayed in use (z486 patch 0026), the next push
+overflowed, and every entry became integer indefinite, then 0. It depended on where
+earlier code left TOP, so it came and went. The simulator could not show it:
+Verilator wraps the out-of-range index that Vivado drops. A diagnostic bitstream
+(fpu5sw) with the x87 status word on the analyzer's pc set found it. SST1INIT is
+loaded at 0x740000 on the board, not its 0x10000000 base.
+
+With the SB16 enabled again a race ran at 4.8 fps. The analyzer's samples: POD's
+x87 sound mixer (004E20A7-004E20F4: FILD m16, FMUL, FADD of a magic constant, FSTP
+m64, two dword reloads that give left and right) 27% of the CPU, the sound driver
+and the kernel about 30%. Patch 0027 takes the mixer from 84 to 54.4 clocks a
+sample in simulation (FILD m16 26 to 4, FSTP m64 21 to 13); bitstream
+pci-voodoo-100-fpu7.bin, not yet on the board.
+
+Installing the Indeo codec from the disc felt sluggish: 15,600 reads of port 170h
+(the secondary IDE's data port, ATAPI by PIO) in 60 ms, about 40 clocks each, and a
+kernel loop at C02405xx with half the CPU. Bus-master IDE DMA would remove it.
+
+Second Reality's hang at 100.2 MHz: its loader's INT 1 handler patches the
+instruction after the trap, and the CPU runs the old bytes (an instruction-cache
+race), ending in HLT.
+
+The analyzer's pc set shows the I/O port, not the x87 word, during any I/O cycle:
+exclude ports when triggering on the x87 bits.
+
 # The next board session
 
 Board time is the scarce thing, so everything here is ready before the board is,
@@ -112,6 +154,15 @@ Commands below run on the board's console. Fetch the script once:
     mkdir -p /data/pc/session; cd /data/pc/session
     wget http://192.168.17.181:8765/bs.sh; chmod +x bs.sh
     ./bs.sh install
+
+## Block 0: fpu7 and the sound (15 minutes, needs someone at the screen)
+
+Stage pci-voodoo-100-fpu7.bin as machine fpu7100 (from fpu6100, same disk and CMOS).
+POD from D:\ with sound: frames per second standing and racing, with the
+grBufferSwap trigger above, against fpu6100's 4.8 racing. Then 30 s of the
+analyzer's pc samples in a race: the mixer's share against 27%, and where the
+sound driver's and kernel's 30% goes (port I/O to the SB16 and the 8237 is the
+suspect). Then a few menu to race switches: no black menu.
 
 ## Block 1: does it work? (10 minutes, unattended)
 
@@ -193,13 +244,13 @@ then, so it comes last. `./bs.sh send` before powering off.
 
 | Board result | Unblocks | Without it |
 |---|---|---|
-| Gate A: HPC ports work | S3_MB=4 as the default; 64K colours at 1024 x 768; the ViRGE, which needs the memory | stuck at 1 MB; the S3's memory work has no way to show |
+| Gate A: HPC ports work (done: the pci-voodoo machines run Windows 98 on the 4 MB S3) | S3_MB=4 as the default; 64K colours at 1024 x 768; the ViRGE, which needs the memory | stuck at 1 MB; the S3's memory work has no way to show |
 | Copy speed past 1 MB (S3BENCH's FILLH, BLITH) | whether a read must wait only for its own line; whether the UltraRAM copy can shrink to 256 KB (24 URAMs back) | both stay guesses, on simulation's figures alone |
 | `late` and `lost` in the report's second table | trust in the line buffer at high resolutions | a lost line would show as a torn picture, with no way to know why |
 | Gate B: the L2 model | the 512 KB L2 and moving the base memory, or dropping both for good | a large change made blind, or not made |
-| Gate C: 100.2 MHz | the default clock; rebuilding pci-fast with the fixes | 17% left unused |
+| Gate C: 100.2 MHz (done for pci-voodoo: every machine since swp100) | the default clock; rebuilding pci-fast with the fixes | 17% left unused |
 | Doom without the hang | closes the interrupt fix for good | it stays open |
-| Win98 Setup finishing | POD (copied without GOG's glide2x.dll, D3DX9_43.dll, goggame.dll), Win98 as the main test system | the Voodoo's biggest showcase stays unrun |
+| Win98 Setup finishing (done 11-06; POD runs) | POD (copied without GOG's glide2x.dll, D3DX9_43.dll, goggame.dll), Win98 as the main test system | the Voodoo's biggest showcase stays unrun |
 | Non-interlaced 1024 x 768 | a list item closed | |
 
 Waiting behind these, needing no board: the S3 fill path, the card's interrupts,

@@ -299,6 +299,19 @@ Each milestone ends with something that boots on the board.
 - Resource pressure: Pentium + ViRGE + Voodoo will not fit together. Use
   variants (`virge` vs `trio64+voodoo`).
 - Test: Quake, Tomb Raider (Glide and S3D), Win98 with stock drivers.
+- The Pentium-like CPU (decided 2026-11-06): one z486 source, a proper 486
+  and a Pentium-like CPU apart by its `P5` parameter; Pentium-only work behind
+  it. Done: the faster x87 (docs/M7.md 22). To do: the x87's remaining protocol
+  cost (the m64 result path, a deeper command queue, eventually a Pentium-style
+  fast unit), a faster IMUL, MMX (the Pentium MMX's; late games and POD's MMX
+  mixer need it), CMPXCHG8B, the 64-bit data bus.
+- Bus-master IDE DMA (the PIIX3's): Windows 98's PIIX driver uses it for the
+  disk and the CD; without it every sector is PIO through the CPU.
+- A game port (joystick or wheel from a USB pad on the board) and MPU-401
+  MIDI with a decision on what plays it (an external synth, a soft synth on
+  the PS, a wavetable core).
+- An unattended regression run on the board per machine (DOS, Windows 98 to
+  the desktop, a Glide demo with its frame rate).
 
 M3 can run in parallel with M2, and M4/M5 can be pulled forward to share the
 AT chipset with M3. The order above minimises rework: the shell and the bus
@@ -502,7 +515,8 @@ roms/              .gitignored; user-supplied (IBM and vendor ROMs)
 
 ## 7. Status
 
-Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
+Summary (2026-11-10; details in docs/M2.md to docs/M7.md, board sessions in
+docs/BOARD-SESSION.md):
 
 - **M0, M1**: done (below).
 - **M2**: the cycle-exact XT (own 8088, lockstep against XTCE-Blue) runs on
@@ -516,7 +530,9 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   (no-coprocessor ESC handling, BSF); it initialises in simulation, the
   board is next. Second Reality, Unreal, DOS extenders not tried yet. The
   ET4000 moved to M6.
-- **M6**: z486 runs WfW 3.11 and Windows 95 OSR2 on the board. ET4000 (1 MB,
+- **M6**: z486 runs WfW 3.11 and Windows 95 OSR2 on the board, with its x87,
+  the ATAPI CD-ROM, the NE2000 and the ISA PnP cards (docs/M6.md has the
+  details; the list below is from 2026-10-27). ET4000 (1 MB,
   the 256-colour modes) and SB16 (16-bit DMA on the second 8237) pass in
   simulation and are built for the board. Next: x87, ATAPI CD-ROM, NE2000;
   then the mailbox interrupt (below) with the same board build; the 386's
@@ -540,7 +556,14 @@ Summary (2026-10-27; details in docs/M2.md to docs/M6.md):
   or without a CMOS file; time zone data and a setting for the board's zone;
   `--rtc local|utc` (PC_RTC; default local, as DOS and Windows keep it,
   utc for a guest that wants it).
-- **M7**: started (docs/M7.md): the PCI board (430HX + PIIX3, SeaBIOS) with z486 on the board, z486 with the P5 additions (CPUID, RDTSC, the MSRs), the S3 Trio64V+ (its BIOS, VESA modes, the hardware cursor, its graphics engine), Windows 95 on the S3 driver at up to 1024 x 768, the Voodoo Graphics by the S3 (zSST, `pci-voodoo`).
+- **M7**: (docs/M7.md) the PCI board (430HX + PIIX3, SeaBIOS) at 100.2 MHz,
+  z486 with the P5 additions (CPUID, RDTSC, the MSRs) and the Pentium-like x87
+  (two to six times the 486's on the common instructions), the S3 Trio64V+ with
+  4 MB (its BIOS, VESA modes, the hardware cursor, its graphics engine), the
+  Voodoo Graphics (zSST, `pci-voodoo`). Windows 98 SE runs on it with the S3
+  and SB16 drivers; POD runs on the Voodoo with sound. Open: the ViRGE (not
+  started), MMX, CMPXCHG8B, bus-master IDE, the Second Reality hang at
+  100.2 MHz, a Doom hang and Unreal stopping (may be fixed by z486 0008).
 
 **M0 (platform shell)**, built and simulated, not yet run on the board:
 
