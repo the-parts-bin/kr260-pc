@@ -1,0 +1,192 @@
+x87: FCOMPP and FUCOMPP at TOP 7 free row 0
+
+A double pop marked its second row empty with tag_next[(top + 3'd1)*2 +: 2]:
+the 32-bit 2 widened the sum, so at TOP 7 the index was 16, past the tag
+word, and row 0 stayed in use. The next push into it overflowed (SF, C1) and
+gave the indefinite. POD's menus went black: SST1INIT's gamma pow runs
+FCOMPP at TOP 7 whenever the code before it happens to leave TOP there,
+and every CLUT entry became 0. Both CPUs had it. Verilator wraps the index
+(row 0 freed), so the simulator never showed it; Vivado drops the write.
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -2938,6 +2938,8 @@
+     // Apply this cycle's tag requests in architectural order.
+     begin
+         logic [15:0] tag_next;
++        logic [2:0] pop_second_row;
++        pop_second_row = top + 3'd1;
+         tag_next = tag_full_we ? tag_full_value : tag_word;
+         if (tag_a_we)
+             tag_next[tag_a_index*2 +: 2] = tag_a_value;
+@@ -2945,8 +2947,10 @@
+             tag_next[tag_b_index*2 +: 2] = tag_b_value;
+         if (tag_pop_count != 0)
+             tag_next[top*2 +: 2] = 2'b11;
++        // A 3-bit row: in (top + 3'd1)*2 the 32-bit 2 widened the sum, and
++        // FCOMPP at TOP 7 cleared bit 16 instead of row 0.
+         if (tag_pop_count == 2)
+-            tag_next[(top + 3'd1)*2 +: 2] = 2'b11;
++            tag_next[pop_second_row*2 +: 2] = 2'b11;
+         tag_word <= tag_next;
+     end
+ end
+diff --git a/tests/programs/x87_fcompp_top7.asm b/tests/programs/x87_fcompp_top7.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fcompp_top7.asm
+@@ -0,0 +1,89 @@
++; FCOMPP and FUCOMPP pop two rows. At TOP 7 the second is row 0: it must be
++; freed, or the next push overflows (POD's black menus: SST1INIT's gamma pow
++; then turned every CLUT entry into the integer indefinite).
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov esp, 0x8000
++    mov ebx, 0                ; start TOP
++.round:
++    fninit                    ; masked: an overflow would not trap
++    mov ecx, ebx
++    jecxz .at
++.inc:
++    fincstp
++    loop .inc
++.at:
++    ; two values, ST0 then ST1, compared and both popped
++    fld1
++    fldpi
++    mov eax, 0xc0000000
++    or eax, ebx
++    fcompp
++    call check_empty
++    fld1
++    fldpi
++    mov eax, 0xc1000000
++    or eax, ebx
++    fucompp
++    call check_empty
++    ; a pop-two with a store in between, as SST1INIT's pow does
++    fld1
++    fldpi
++    fcompp
++    fstsw [REF]
++    wait
++    fld1                      ; into the row freed second
++    mov eax, 0xc2000000
++    or eax, ebx
++    fstsw ax
++    test al, 0x41
++    jnz bad
++    fstp st0
++    call check_empty
++    inc ebx
++    cmp ebx, 8
++    jb .round
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++; all rows empty and no stack fault, else EAX tells the case
++check_empty:
++    push eax
++    fnstenv [REF + 0x40]
++    fldenv [REF + 0x40]
++    pop eax
++    cmp word [REF + 0x48], 0xffff     ; tag word
++    jne bad
++    test byte [REF + 0x44], 0x41      ; SF, IE
++    jnz bad
++    ret
++
++bad:
++    out 0xE4, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_fcompp_top7.json b/tests/programs/x87_fcompp_top7.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fcompp_top7.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_fcompp_top7.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 2000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
