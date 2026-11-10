@@ -1,0 +1,1234 @@
+p5 x87: FILD m16 and DE m16 go straight to the x87; faster m64 store
+
+With FAST (the Pentium-like CPU):
+
+- FILD m16 and the DE m16 integer arithmetic (4E0) take an overlay
+  (A2A/A2B) like the m32 load's: a paging-owned word read (segment limit
+  and paging checked as a word), the word taken from its lane (crossing
+  words assembled in OPR_R), posted with the FOP as one 2-byte fragment.
+  A 486 keeps the coprocessor routine. FILD m16 about 26 to 4 clocks.
+- FST/FSTP m64 and FNSTSW AX post their command from the cycle after
+  issue, ahead of the store word (they have no write check); a bridge
+  read for a store word completes with the x87's answer and the store
+  word goes on in that cycle; the m64 store reads its second dword as
+  soon as the first arrives, and a faulting write drops that read in the
+  bridge. FSTP m64 21 to 13 clocks.
+
+POD's sound mixer loop (FILD m16, FMUL, FADD, FSTP m64 and integer
+reload, per sample) 84 to 54.5 clocks in simulation.
+
+Tests x87_m16_operands (every DE op and FILD m16 at each byte lane and
+across pages, masked and unmasked, against the m32 form; FOP/FDP/FIP; a
+word crossing into a page that is not present) and x87_pf_st_m64_hi (an
+m64 store whose high dword faults). tb_x87_bridge declares the bridge's
+idle and new ports again.
+
+diff --git a/data_access.sv b/data_access.sv
+index a2a74bf..32e769e 100644
+--- a/data_access.sv
++++ b/data_access.sv
+@@ -143,6 +143,7 @@ module data_access
+     input  logic                    uc_is_write,
+     input  logic                    uc_p_pure_dly,
+     input  logic                    x87_direct_mem_req,
++    input  logic                    x87_direct_mem_m16,
+     output logic                    pop_direct_r,
+     output logic                    rd_fast_finish,
+     output logic                    rd_fast_valid_r,
+@@ -778,7 +779,7 @@ assign vipt_slow_addr_owned = vipt_load_slow_req_r;
+ wire        ucrd_uc_read = uc_data_busreq && uc_is_mem_busop &&
+     !uc_is_write && !uc_is_check_write && !mem_is_io &&
+     (uc_buscode != BUSOP_RD_IND) && !x87_direct_mem_req;
+-wire [1:0]  ucrd_size_now = x87_direct_mem_req ? 2'd2 : mem_eff_size;
++wire [1:0]  ucrd_size_now = x87_direct_mem_req ? (x87_direct_mem_m16 ? 2'd1 : 2'd2) : mem_eff_size;
+ assign ucrd_route_pre = !hardwired_off && mem_op_eligible && (ucrd_uc_read || x87_direct_mem_req) &&
+     ind_linear_valid && !vipt_load_slow_req_r && !ucrd_valid_r && !ucrd_held_r &&
+     !ucrd_miss_busy && paging_demand_idle &&
+diff --git a/pla_group_entry.hex b/pla_group_entry.hex
+index 8e246f3..905a5c1 100644
+--- a/pla_group_entry.hex
++++ b/pla_group_entry.hex
+@@ -655,21 +655,21 @@
+ 1c2744709d11c2744709d1
+ 286714a19c5286714a19c5
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+ 20684081a1020684081a10
+ 1c2744709d11c2744709d1
+@@ -703,7 +703,7 @@
+ 1c2744709d11c2744709d1
+ 000f64003d9000f64003d9
+ 1c2744709d11c2744709d1
+-005380014e0005380014e0
++2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+ 001304004c1001304004c1
+ 1c2744709d11c2744709d1
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index 90f0895..daff2cc 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -46,7 +46,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd10: begin  // 9C5
++        6'd10: begin  // 9C5 A2A
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.early = 3'd3;
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 35f6d11..4ad8f5c 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -96,6 +96,7 @@ class OverlayQualifier(IntEnum):
+     X87_LD_M64 = 7
+     X87_FNSTSW_AX = 8
+     X87_FWAIT = 9
++    X87_M16_INT = 10
+ 
+ 
+ class RecipeAction(IntEnum):
+@@ -386,6 +387,14 @@ PATCHES = [
+     Patch(0xA29, "x87 FWAIT overlay: retire",
+           copy_from=0x20F),
+ 
++    # FILD m16 and the DE m16 integer arithmetic (4E0), the Pentium-like
++    # CPU's: as the m32 load overlay, a paging-owned demand word read whose
++    # operand hardware posts to the x87 with the FOP. Falls back to 4E0.
++    Patch(0xA2A, "x87 m16 direct-load overlay: wait for fault-checked operand",
++          copy_from=0x20E),
++    Patch(0xA2B, "x87 m16 direct-load overlay: retire after x87 queue accepts operand",
++          copy_from=0x20F),
++
+     # Cached RMW alternate entries. RD_FAST/WR_FAST are semantic actions owned
+     # by the entry, while the ordinary fields keep ALU, flags, OPR_R/OPR_W and
+     # RNI behavior in the microcode/data-unit path. Rejected RD_FAST probes
+@@ -697,6 +706,10 @@ OVERLAY_RECIPES = [
+                   (0x9C5, 0x9C6), OverlayQualifier.X87_M32_FLOAT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-m32",
+                   ("ea", "paging", "x87-order")),
++    OverlayRecipe("x87-m16-load", 0x4E0, 0xA2A, EarlyKind.LOAD,
++                  (0xA2A, 0xA2B), OverlayQualifier.X87_M16_INT,
++                  RecipeAction.X87_OVERLAY, "x87-direct-m32",
++                  ("ea", "paging", "x87-order")),
+     OverlayRecipe("x87-reg", 0x4C1, 0x9D1, EarlyKind.NONE,
+                   (0x9D1, 0x9D2), OverlayQualifier.X87_REG,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+@@ -939,6 +952,9 @@ def render_recipe_svh(words: list[int]) -> str:
+         if recipe.qualifier == OverlayQualifier.X87_M32_FLOAT:
+             return "(opcode == 8'hD8) || ((opcode == 8'hD9) && (modrm[5:3] == 3'd0)) || " \
+                    "(opcode == 8'hDA) || ((opcode == 8'hDB) && (modrm[5:3] == 3'd0))"
++        if recipe.qualifier == OverlayQualifier.X87_M16_INT:
++            return "(modrm[7:6] != 2'b11) && ((opcode == 8'hDE) || " \
++                   "((opcode == 8'hDF) && (modrm[5:3] == 3'd0)))"
+         if recipe.qualifier == OverlayQualifier.X87_REG:
+             return "modrm[7:6] == 2'b11"
+         if recipe.qualifier == OverlayQualifier.X87_ST_M32:
+diff --git a/tests/tb_x87_bridge.sv b/tests/tb_x87_bridge.sv
+index a3690fa..ce28103 100644
+--- a/tests/tb_x87_bridge.sv
++++ b/tests/tb_x87_bridge.sv
+@@ -6,6 +6,8 @@ module tb_x87_bridge;
+ 
+     logic reset = 1'b1;
+     logic req_valid = 1'b0;
++    logic req_fast = 1'b0;
++    logic abort = 1'b0;
+     logic [31:0] req_addr = 32'h0;
+     wire req_data_port = req_addr[2];
+     logic req_write = 1'b0;
+@@ -16,6 +18,7 @@ module tb_x87_bridge;
+     logic req_read_complete;
+     logic [31:0] req_rdata;
+     logic        posted_pending;
++    logic        idle;
+ 
+     logic cmd_valid;
+     logic [10:0] cmd_fop;
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index 3703767..6b90515 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2600,8 +2600,8 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+-1FFFFFFFFF
+-1FFFFFFFFF
++7FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.hex b/ucode.hex
+index 3703767..6b90515 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2600,8 +2600,8 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+-1FFFFFFFFF
+-1FFFFFFFFF
++7FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index bbad444..9d2963d 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2607,8 +2607,8 @@ CONTENT BEGIN
+     A27 : 1FFFFFFFFF;
+     A28 : 3FFFFFFF3F;
+     A29 : 1FFFFFF8FF;
+-    A2A : 1FFFFFFFFF;
+-    A2B : 1FFFFFFFFF;
++    A2A : 7FFFFFFF3F;
++    A2B : 1FFFFFF8FF;
+     A2C : 1FFFFFFFFF;
+     A2D : 1FFFFFFFFF;
+     A2E : 1FFFFFFFFF;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 5873573..e37d0fe 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -51,6 +51,7 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | overlay | architectural entry | effective entry | action | target usteps | hazards |
+ | --- | ---: | ---: | --- | --- | --- |
+ | `x87-m32-load` | `4D7` | `9C5` | `X87_OVERLAY` | `9C5 9C6` | ea, paging, x87-order |
++| `x87-m16-load` | `4E0` | `A2A` | `X87_OVERLAY` | `A2A A2B` | ea, paging, x87-order |
+ | `x87-reg` | `4C1` | `9D1` | `X87_OVERLAY` | `9D1 9D2` | x87-order |
+ | `x87-st-m32` | `53C` | `9D3` | `X87_OVERLAY` | `9D3 9D4 9D5 9D6 9D7 9D8` | ea, paging, x87-order |
+ | `x87-ld-m64` | `4DB` | `A10` | `X87_OVERLAY` | `A10 A11 A12 A13 A14 A15 A16 A17` | ea, paging, x87-order |
+@@ -60,4 +61,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 9.
++Qualified overlays: 10.
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index 729d8a0..070ce70 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -25,6 +25,10 @@ function automatic logic [11:0] recipe_effective_entry(
+             if ((opcode == 8'hD8) || ((opcode == 8'hD9) && (modrm[5:3] == 3'd0)) || (opcode == 8'hDA) || ((opcode == 8'hDB) && (modrm[5:3] == 3'd0)))
+                 recipe_effective_entry = 12'h9C5;
+         end
++        12'h4E0: begin
++            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDE) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd0))))
++                recipe_effective_entry = 12'hA2A;
++        end
+         12'h4C1: begin
+             if (modrm[7:6] == 2'b11)
+                 recipe_effective_entry = 12'h9D1;
+@@ -68,6 +72,7 @@ endfunction
+ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+     unique case (entry)
+         12'h9C5: recipe_fallback_entry = 12'h4D7;
++        12'hA2A: recipe_fallback_entry = 12'h4E0;
+         12'h9D1: recipe_fallback_entry = 12'h4C1;
+         12'h9D3: recipe_fallback_entry = 12'h53C;
+         12'hA10: recipe_fallback_entry = 12'h4DB;
+@@ -83,6 +88,7 @@ endfunction
+ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+     unique case (entry)
+         12'h9C5: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hA2A: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D1: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D3: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA10: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -100,7 +106,7 @@ function automatic logic [2:0] recipe_early_kind(input logic [11:0] entry);
+     unique case (entry)
+         12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28: recipe_early_kind = RECIPE_EARLY_NONE;
+         12'h0B9: recipe_early_kind = RECIPE_EARLY_EA;
+-        12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5: recipe_early_kind = RECIPE_EARLY_LOAD;
++        12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5, 12'hA2A: recipe_early_kind = RECIPE_EARLY_LOAD;
+         12'h013, 12'h015: recipe_early_kind = RECIPE_EARLY_STORE;
+         12'h039, 12'h04A, 12'h9CB, 12'h9CE: recipe_early_kind = RECIPE_EARLY_RMW;
+         12'h065, 12'h06A: recipe_early_kind = RECIPE_EARLY_BRANCH;
+@@ -368,6 +374,10 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hA2A: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'h9D1: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
+diff --git a/x87/x87_bridge.sv b/x87/x87_bridge.sv
+index 8061dcb..654a208 100644
+--- a/x87/x87_bridge.sv
++++ b/x87/x87_bridge.sv
+@@ -7,6 +7,8 @@ module x87_bridge (
+     input  logic        reset,
+ 
+     input  logic        req_valid,          // Paging presents an x87 I/O cycle.
++    input  logic        req_fast,           // ...a read that completes with the x87's answer.
++    input  logic        abort,              // The transfer is dropped: so is a fast read.
+     input  logic        req_data_port,      // 0=f8 command/status; 1=fc operand data.
+     input  logic        req_write,          // CPU-to-x87 when set.
+     input  logic  [3:0] req_be,
+@@ -49,6 +51,10 @@ logic          cmd_dispatch_r; // Captured command-write dispatch predicate.
+ logic [3:0]    be_r;        // Captured byte lanes for partial transfers.
+ logic [31:0]   wdata_r;     // Captured CPU write payload.
+ logic [31:0]   rdata_r;     // Registered CPU read response.
++logic          fast_r;      // Captured req_fast: no BR_COMPLETE cycle.
++// (not gated by abort, which comes from the CPU's fault logic: this
++// completion feeds the store word's hold; an abort resets the reader anyway)
++wire           fast_done = (state == BR_READ_WAIT) && fast_r && read_resp_valid;
+ 
+ wire dispatch_ready = write_r ? (data_port_r ? word_in_ready : cmd_ready)
+                               : read_req_ready;
+@@ -59,11 +65,11 @@ always_comb begin
+     // port order. A read completes when the x87 has answered.
+     req_accepted = (state == BR_IDLE) && req_valid;
+     req_complete = ((state == BR_IDLE) && req_valid && req_write) ||
+-                   ((state == BR_COMPLETE) && !write_r);
+-    req_read_complete = (state == BR_COMPLETE) && !write_r;
++                   ((state == BR_COMPLETE) && !write_r) || fast_done;
++    req_read_complete = ((state == BR_COMPLETE) && !write_r) || fast_done;
+     posted_pending = (state == BR_DISPATCH) && write_r;
+     idle = (state == BR_IDLE);
+-    req_rdata = rdata_r;
++    req_rdata = fast_done ? read_resp_data : rdata_r;
+ 
+     // Keep the command-stream exclusion seen by the direct m32 path behind
+     // the bridge register boundary. This is exactly the request class that
+@@ -90,6 +96,7 @@ always_ff @(posedge clk) begin
+         be_r <= 4'h0;
+         wdata_r <= 32'h0;
+         rdata_r <= 32'h0;
++        fast_r <= 1'b0;
+     end else begin
+         case (state)
+             BR_IDLE: begin
+@@ -99,21 +106,26 @@ always_ff @(posedge clk) begin
+                     cmd_dispatch_r <= req_write && !req_data_port;
+                     be_r <= req_be;
+                     wdata_r <= req_wdata;
++                    fast_r <= req_fast && !req_write;
+                     state <= BR_DISPATCH;
+                 end
+             end
+ 
+             BR_DISPATCH: begin
+-                if (dispatch_ready) begin
++                if (abort && fast_r && !write_r) begin
++                    state <= BR_IDLE;
++                end else if (dispatch_ready) begin
+                     cmd_dispatch_r <= 1'b0;
+                     state <= write_r ? BR_IDLE : BR_READ_WAIT;
+                 end
+             end
+ 
+             BR_READ_WAIT: begin
+-                if (read_resp_valid) begin
++                if (abort && fast_r) begin
++                    state <= BR_IDLE;
++                end else if (read_resp_valid) begin
+                     rdata_r <= read_resp_data;
+-                    state <= BR_COMPLETE;
++                    state <= fast_r ? BR_IDLE : BR_COMPLETE;
+                 end
+             end
+ 
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index b0ab8ed..bf67907 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -977,8 +977,10 @@ always_comb begin
+     endcase
+ 
+     if (core_cmd_direct && core_cmd_valid && core_cmd_ready) begin
++        // (DE and DF direct operands are m16 integers: one word)
+         transfer_push_valid = 1'b1;
+-        transfer_push_data = {4'hf, direct_m32_data_r};
++        transfer_push_data = {(direct_m32_fop_r[10:9] == 2'b11) ? 4'h3 : 4'hf,
++                              direct_m32_data_r};
+     end else if (direct_hi_pending) begin
+         transfer_push_valid = 1'b1;
+         transfer_push_data = {4'hf, direct_m64_hi_r};
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 8580937..1a29fd9 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -30,6 +30,7 @@ module x87_unit #(
+     input  logic        direct_status,      // ...FNSTSW AX: the store path reads the status port.
+     input  logic        direct_wait,        // ...WAIT/FWAIT: taken when there is nothing to wait for.
+     input  logic        direct_data32,      // ...in 32-bit operand size.
++    input  logic        direct_m16,         // ...an m16 integer load (FILD m16, DE m16): a word read.
+     input  logic        store_word,         // The store overlay's command/read word is current.
+     input  logic        store_go,           // ...and its destination check completed (no memory stall).
+     input  logic        store_exec,         // ...and the word executes this cycle.
+@@ -42,6 +43,7 @@ module x87_unit #(
+     output logic        direct_store_taken, // ...as a store (records FIP/FOP/FDP).
+     output logic        direct_active,      // One direct transport owns instruction issue.
+     output logic        direct_mem_req,     // Launch fault-checked demand read through paging.
++    output logic        direct_mem_m16,     // ...of a word, not a dword.
+     output logic        direct_stall,       // Hold retirement until control accepts the operand.
+ 
+     input  logic        mem_accepted,
+@@ -63,7 +65,9 @@ module x87_unit #(
+ logic        queue_safe;           // Masked-exception mode permits one queued command.
+ logic        direct_ready;         // x87_control can capture the direct FOP/data pair.
+ logic        direct_issued_r;      // Demand read has crossed the paging handshake.
+-logic        direct_crossing_r;    // Dword spans two naturally aligned memory words.
++logic        direct_crossing_r;    // Operand spans two naturally aligned memory words.
++logic        direct_m16_r;         // The direct operand is an m16 integer.
++logic  [1:0] direct_lane_r;        // ...its byte lane in the dword read.
+ logic        direct_data_valid_r;  // Complete fault-checked operand is buffered.
+ logic [31:0] direct_data_r;        // Buffered direct m32 operand.
+ // A direct operand goes to control only behind every older command: none may
+@@ -101,13 +105,29 @@ logic        st64_r;               // ...an m64 store, its second word still to
+ logic        st_status_r;          // ...FNSTSW AX: the status port, no pointers recorded.
+ logic        direct_wait_r;        // The issued WAIT found the x87 idle and error-free.
+ logic        st_word2_r;           // The m64 store's next store word reads the second word.
+-wire         st_cmd = direct_st_r && store_go && !cancel && !st_word2_r &&
+-                      (st_state == ST_IDLE || st_state == ST_CMD);
++logic        st_cmd_done_r;        // The store's command is posted.
++logic        st_word_seen_r;       // ...and its store word has come (FAST: may follow the result).
++// With FAST an m64 store and FNSTSW AX (no write check before the command)
++// post their command from the cycle after issue, ahead of the store word.
++wire         st_early = FAST && (st64_r || st_status_r);
++wire         st_cmd = direct_st_r && (store_go || st_early) && !cancel && !st_word2_r &&
++                      !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         st_read_req = (st_state == ST_READ);
+ logic        st_read_issued_r;     // The bridge accepted the result read.
+-wire         dcmd_sel = dcmd_pending_r || st_cmd || st_read_req;
++// With FAST an m64 store reads its second word as soon as the first arrives,
++// into pf_data_r; the second store word takes it from there.
++typedef enum logic [1:0] {PF_IDLE, PF_READ, PF_VALID} pf_state_t;
++pf_state_t   pf_state;
++logic        pf_issued_r;          // The bridge accepted the second word's read.
++logic [31:0] pf_data_r;
++wire         pf_read_req = (pf_state == PF_READ);
++// (registered state and the store word only: this feeds the store word's own
++// hold, so no memory stall or fault may enter it; a cancel resets the state)
++wire         pf_hit = direct_st_r && st_word2_r && store_word &&
++                      (st_state == ST_IDLE) && (pf_state == PF_VALID);
++wire         dcmd_sel = dcmd_pending_r || st_cmd || st_read_req || pf_read_req;
+ wire         own_cmd = dcmd_pending_r || st_cmd;     // a command write (F8)
+-wire         own_read = st_read_req && !st_read_issued_r;
++wire         own_read = (st_read_req && !st_read_issued_r) || (pf_read_req && !pf_issued_r);
+ assign direct_taken = direct_active || direct_reg_r || direct_st_r || direct_ld64_r || direct_wait_r;
+ wire         ld64_valid = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_go && bridge_drained;
+ wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
+@@ -118,7 +138,13 @@ assign direct_store_taken = direct_st_r && !st_status_r;
+ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+-assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE)) || ld64_hold;
++assign direct_mem_m16 = direct_m16_r;
++// A word read that stays in its dword returns the whole dword: take the word
++// from its lane. Crossing reads arrive assembled and zero-extended in OPR_R.
++wire  [31:0] direct_lane_data = mem_rdata >> {direct_lane_r, 3'b000};
++// With FAST the store word goes on in the cycle its result arrives.
++assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE) &&
++                     !(FAST && store_opr_commit)) || ld64_hold;
+ // (the bridge's registered idle state, not its acceptance: that depends on
+ // paging's request and so on this stall)
+ assign direct_stall = (direct_active && !direct_release) || store_hold ||
+@@ -153,11 +179,13 @@ if (ENABLE_X87) begin : gen_x87
+     assign req_complete = br_complete && !dcmd_sel;
+     assign req_read_complete = br_read_complete && !dcmd_sel;
+     assign req_rdata = br_rdata;
+-    assign store_opr_commit = st_read_req && br_read_complete;
+-    assign store_opr_data = br_rdata;
++    assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit;
++    assign store_opr_data = pf_hit ? pf_data_r : br_rdata;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+         .req_valid(own_cmd || own_read || (!dcmd_sel && req_valid)),
++        .req_fast(FAST && !own_cmd && own_read),
++        .abort(FAST && tx_abort),
+         .req_data_port(own_cmd ? 1'b0 : own_read ? !st_status_r : req_data_port),
+         .req_write(own_cmd || (!dcmd_sel && req_write)),
+         .req_be(own_cmd ? 4'h3 : own_read ? (st_status_r ? 4'h3 : 4'hF) : req_be),
+@@ -224,13 +252,20 @@ always_ff @(posedge clk) begin
+         ld64_lo_r           <= 32'h0;
+         st64_r              <= 1'b0;
+         st_word2_r          <= 1'b0;
++        st_cmd_done_r       <= 1'b0;
++        st_word_seen_r      <= 1'b0;
+         st_state            <= ST_IDLE;
+         st_read_issued_r    <= 1'b0;
++        pf_state            <= PF_IDLE;
++        pf_issued_r         <= 1'b0;
++        pf_data_r           <= 32'h0;
+         direct_reg_r        <= 1'b0;
+         dcmd_pending_r      <= 1'b0;
+         direct_active       <= 1'b0;
+         direct_issued_r     <= 1'b0;
+         direct_crossing_r   <= 1'b0;
++        direct_m16_r        <= 1'b0;
++        direct_lane_r       <= 2'd0;
+         direct_data_valid_r <= 1'b0;
+         direct_data_r       <= 32'h0;
+     end else begin
+@@ -243,22 +278,50 @@ always_ff @(posedge clk) begin
+         if (dcmd_pending_r && br_accepted)
+             dcmd_pending_r <= 1'b0;
+ 
++        if (direct_st_r && store_word)
++            st_word_seen_r <= 1'b1;
+         case (st_state)
+-            ST_IDLE: if (st_cmd) st_state <= br_accepted ? ST_READ : ST_CMD;
+-                     else if (direct_st_r && st_word2_r && store_go && !cancel)
++            ST_IDLE: if (st_cmd) begin
++                         st_state <= br_accepted ? ST_READ : ST_CMD;
++                         st_cmd_done_r <= br_accepted;
++                     end else if (pf_hit) begin
++                         st_state <= ST_DONE;   // the second word, read ahead
++                         st_word2_r <= 1'b0;
++                         pf_state <= PF_IDLE;
++                     end else if (direct_st_r && st_word2_r && store_go && !cancel &&
++                                (pf_state == PF_IDLE))
+                          st_state <= ST_READ;   // the m64 store's second word: no command
+-            ST_CMD:  if (br_accepted) st_state <= ST_READ;
++            ST_CMD:  if (br_accepted) begin
++                         st_state <= ST_READ;
++                         st_cmd_done_r <= 1'b1;
++                     end
+             ST_READ: begin
+                 if (own_read && br_accepted) st_read_issued_r <= 1'b1;
+                 if (br_read_complete) begin
+                     st_state <= ST_DONE;
+                     st_read_issued_r <= 1'b0;
+                     st_word2_r <= st64_r && !st_word2_r;
++                    if (FAST && st64_r && !st_word2_r) begin
++                        pf_state <= PF_READ;
++                        pf_issued_r <= 1'b0;
++                    end
+                 end
+             end
+-            ST_DONE: if (!store_word) st_state <= ST_IDLE;
++            // (the store word may come after its result with FAST)
++            ST_DONE: if (!store_word && (st_word_seen_r || !FAST)) begin
++                         st_state <= ST_IDLE;
++                         st_word_seen_r <= 1'b0;
++                     end
+         endcase
+ 
++        if (pf_state == PF_READ) begin
++            if (own_read && br_accepted) pf_issued_r <= 1'b1;
++            if (pf_issued_r && br_read_complete) begin
++                pf_data_r <= br_rdata;
++                pf_state <= PF_VALID;
++            end
++        end
++
+         if (direct_launch) begin
+             direct_active       <= ENABLE_X87 && direct_candidate && !direct_reg &&
+                                  !direct_store && !direct_load64 && !direct_wait && direct_allowed && queue_safe;
+@@ -271,6 +334,9 @@ always_ff @(posedge clk) begin
+             ld64_done_r         <= 1'b0;
+             st64_r              <= direct_store64;
+             st_word2_r          <= 1'b0;
++            st_cmd_done_r       <= 1'b0;
++            st_word_seen_r      <= 1'b0;
++            pf_state            <= PF_IDLE;
+             st_status_r         <= direct_status;
+             // busy_n covers a posted command (see gen_x87); a register form's
+             // is accepted before its instruction retires
+@@ -288,6 +354,7 @@ always_ff @(posedge clk) begin
+                                  (FAST || !posted_pending) && !dcmd_pending_r;
+             direct_issued_r     <= 1'b0;
+             direct_crossing_r   <= 1'b0;
++            direct_m16_r        <= direct_m16;
+             direct_data_valid_r <= 1'b0;
+         end
+ 
+@@ -300,11 +367,12 @@ always_ff @(posedge clk) begin
+ 
+         if (direct_mem_req && mem_accepted) begin
+             direct_issued_r   <= 1'b1;
+-            direct_crossing_r <= mem_addr_low != 2'b00;
++            direct_crossing_r <= direct_m16_r ? (mem_addr_low == 2'b11) : (mem_addr_low != 2'b00);
++            direct_lane_r     <= mem_addr_low;
+         end
+ 
+         if (direct_issued_r && !direct_crossing_r && mem_read_complete) begin
+-            direct_data_r       <= mem_rdata;
++            direct_data_r       <= direct_m16_r ? {16'h0, direct_lane_data[15:0]} : mem_rdata;
+             direct_data_valid_r <= 1'b1;
+         end else if (direct_issued_r && direct_crossing_r && !mem_servicing) begin
+             direct_data_r       <= split_rdata;
+@@ -320,8 +388,12 @@ always_ff @(posedge clk) begin
+             ld64_done_r         <= 1'b0;
+             st64_r              <= 1'b0;
+             st_word2_r          <= 1'b0;
++            st_cmd_done_r       <= 1'b0;
++            st_word_seen_r      <= 1'b0;
+             st_state            <= ST_IDLE;
+             st_read_issued_r    <= 1'b0;
++            pf_state            <= PF_IDLE;
++            pf_issued_r         <= 1'b0;
+             direct_reg_r        <= 1'b0;
+             dcmd_pending_r      <= 1'b0;
+             direct_active       <= 1'b0;
+@@ -336,7 +408,8 @@ end
+ // architectural state covers every ESC instruction the CPU has issued.
+ export "DPI-C" function cosim_x87_idle;
+ function int cosim_x87_idle();
+-    return int'(busy_n && !pereq && !dcmd_pending_r && (st_state == ST_IDLE));
++    return int'(busy_n && !pereq && !dcmd_pending_r && (st_state == ST_IDLE) &&
++                (pf_state == PF_IDLE));
+ endfunction
+ `endif
+ 
+diff --git a/z486.sv b/z486.sv
+index b9cefde..d07281f 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -455,6 +455,7 @@ wire        x87_store_opr_commit;      // the x87 m32 store result arrived for O
+ wire [31:0] x87_store_opr_data;
+ wire        x87_store_hold;            // the store word waits for the x87 result
+ wire        x87_direct_mem_req;
++wire        x87_direct_mem_m16;        // ...of an m16 integer operand
+ 
+ // Microcode and macro-instruction lifecycle interconnect.
+ // After a jump, the next micro-op still executes (delay slot) before jump takes effect.
+@@ -1593,7 +1594,8 @@ wire        issue_eff_mask = (i_bus.stack_op && pe)
+                            ? desc_cache[SEG_SS].D_B : i_bus.addr32;
+ 
+ // Access width for the limit check (source width for MOVZX/MOVSX).
+-wire [1:0] gp_access_adj = uc_is_word_op ? 2'd1 :
++wire [1:0] gp_access_adj = (x87_direct_mem_req && x87_direct_mem_m16) ? 2'd1 :
++                           uc_is_word_op ? 2'd1 :
+                            (srcreg_size == 2'd0) ? 2'd0 : (srcreg_size == 2'd2) ? 2'd3 : 2'd1;
+ 
+ wire        mem_op_eligible, gp_fault_mem_op, gp_fault_wr_op, ss_segment_fault;
+@@ -1892,7 +1894,8 @@ wire        mem_write_now = (x87_direct_mem_req || vipt_slow_submit || ucrd_slow
+ wire [1:0]  paging_mem_eff_size = vipt_slow_submit
+                                 ? vipt_load_slow_r.mem_size
+                                 : ucrd_slow_submit ? ucrd_size_r
+-                                : x87_direct_mem_req ? 2'd2 : mem_eff_size;
++                                : x87_direct_mem_req ? (x87_direct_mem_m16 ? 2'd1 : 2'd2)
++                                : mem_eff_size;
+ wire [31:0] paging_linear_addr = vipt_slow_addr_owned
+                                ? vipt_load_slow_r.linear_addr
+                                : ucrd_slow_req_r ? ucrd_linear_r : ind_linear;
+@@ -2131,6 +2134,7 @@ data_access data_access_inst (
+     .uc_is_write(uc_is_write),
+     .uc_p_pure_dly(uc_p_pure_dly),
+     .x87_direct_mem_req(x87_direct_mem_req),
++    .x87_direct_mem_m16(x87_direct_mem_m16),
+     .pop_direct_r(pop_direct_r),
+     .rd_fast_finish(rd_fast_finish),
+     .rd_fast_valid_r(rd_fast_valid_r),
+@@ -3176,13 +3180,15 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .req_rdata(x87_rdata),
+     .direct_launch(i_issue),
+     .direct_candidate(x87_direct_candidate),
+-    // (the integer m32 forms, FILD and DA: the Pentium-like CPU's alone, a 486
+-    // keeps its routine)
++    // (the integer m32 and m16 forms, FILD, DA and DE: the Pentium-like CPU's
++    // alone, a 486 keeps its routine)
+     .direct_allowed(!CR0[3] && !CR0[2] && !x87_off &&
+                     ((P5 != 0) || (!x87_fnstsw_ax && !x87_fwait)) &&
+                     ((P5 != 0) || (i_bus.modrm[7:6] == 2'b11) ||
+                      !((i_bus.opcode == 8'hDA) || (i_bus.opcode == 8'hDC) || (i_bus.opcode == 8'hDD) ||
+-                       ((i_bus.opcode == 8'hDB) && (i_bus.modrm[5:3] == 3'd0))))),
++                       (i_bus.opcode == 8'hDE) ||
++                       ((i_bus.opcode == 8'hDB) && (i_bus.modrm[5:3] == 3'd0)) ||
++                       ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd0))))),
+     .direct_fop(i.fop),
+     .direct_reg((i_bus.modrm[7:6] == 2'b11) && !x87_fnstsw_ax && !x87_fwait),
+     .direct_store(((i_bus.modrm[7:6] != 2'b11) &&
+@@ -3195,6 +3201,8 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
+                    ((i_bus.opcode == 8'hDC) || (i_bus.opcode == 8'hDD))),
+     .direct_data32(i_bus.data32),
++    .direct_m16((i_bus.modrm[7:6] != 2'b11) &&
++                ((i_bus.opcode == 8'hDE) || (i_bus.opcode == 8'hDF))),
+     .store_word(uc_active && (uc_dest == DEST_USTEP_X87_STORE)),
+     .store_go(uc_active && (uc_dest == DEST_USTEP_X87_STORE) && !stall_mem),
+     .store_exec(uc_exec && (uc_dest == DEST_USTEP_X87_STORE)),
+@@ -3207,6 +3215,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .direct_store_taken(x87_direct_store_taken),
+     .direct_active(x87_direct_active),
+     .direct_mem_req(x87_direct_mem_req),
++    .direct_mem_m16(x87_direct_mem_m16),
+     .direct_stall(stall_x87_direct),
+     .mem_accepted(mem_accepted),
+     .mem_addr_low(ind_linear[1:0]),
+diff --git a/tests/programs/x87_m16_operands.asm b/tests/programs/x87_m16_operands.asm
+new file mode 100644
+index 0000000..53d592b
+--- /dev/null
++++ b/tests/programs/x87_m16_operands.asm
+@@ -0,0 +1,266 @@
++; m16 integer operands: FILD m16 and the DE arithmetic (FIADD, FIMUL, FICOM,
++; FICOMP, FISUB, FISUBR, FIDIV, FIDIVR) at each byte lane of a dword, across
++; a page boundary, with all exceptions masked (the Pentium-like CPU's direct
++; path) and with IM unmasked (the coprocessor routine). Each result is
++; checked against the m32 integer form of the same operation. Then the
++; FOP/FDP/FIP an m16 load records, and a word that crosses into a page that
++; is not present: the #PF handler maps it, the instruction restarts and
++; pushes once. A failure writes its case to port 0xE4.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++CODE_BASE   equ 0x00010000
++REF         equ 0x00020000          ; results and scratch
++OPS         equ 0x00028000          ; operand words
++PAGE        equ 0x00031000          ; unmapped for the fault cases
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++RES         equ REF + 0x100
++DVAL        equ REF + 0x180
++ENV         equ REF + 0x1c0
++NFAULT      equ REF + 0x200
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [NFAULT]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    mov eax, [esp + 8]
++    cmp eax, fault_op1
++    je .ok
++    cmp eax, fault_op2
++    jne fail_handler
++.ok:
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov eax, 0xdead
++    out DATA_PORT, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [NFAULT], 0
++    fninit
++
++    ; ---- values x lanes, masked then IM unmasked ----
++    mov ebp, 0
++pass:
++    fninit
++    fldcw [CODE_BASE + cws + ebp*2]
++    xor ebx, ebx                     ; value index
++next_value:
++    mov eax, [CODE_BASE + values + ebx*4]
++    mov [DVAL], eax
++    xor ecx, ecx                     ; address index
++next_addr:
++    mov esi, [CODE_BASE + addrs + ecx*4]
++    mov eax, [DVAL]
++    mov [esi], ax
++    mov edx, ebp
++    shl edx, 8
++    or edx, ebx
++    shl edx, 8
++    or edx, ecx
++    shl edx, 8                       ; case: pass, value, address, check
++    call check_one
++    inc ecx
++    cmp ecx, NADDR
++    jb next_addr
++    inc ebx
++    cmp ebx, NVAL
++    jb next_value
++    ; the stack is empty again
++    fnstenv [ENV]
++    mov edx, 0xe0000000
++    mov eax, [ENV + 8]
++    cmp ax, 0xffff
++    jne fail
++    test word [ENV + 4], 0x3800
++    jnz fail
++    inc ebp
++    cmp ebp, 2
++    jb pass
++
++    ; ---- pointers ----
++    fninit
++    mov esi, OPS + 3
++    mov word [esi], 77
++ptr_fiadd:
++    fiadd word [esi]
++    fnstenv [ENV]
++    mov edx, 0xe1000000
++    mov eax, [ENV + 12]              ; FIP
++    cmp eax, ptr_fiadd
++    jne fail
++    mov eax, [ENV + 16]
++    shr eax, 16
++    and eax, 0x7ff
++    cmp eax, 0x606                   ; DE 06
++    jne fail
++    mov eax, [ENV + 20]              ; FDP
++    cmp eax, OPS + 3
++    jne fail
++    fninit
++ptr_fild:
++    fild word [esi + 0x10]
++    fnstenv [ENV]
++    mov edx, 0xe2000000
++    mov eax, [ENV + 12]
++    cmp eax, ptr_fild
++    jne fail
++    mov eax, [ENV + 16]
++    shr eax, 16
++    and eax, 0x7ff
++    cmp eax, 0x746                   ; DF 46 10
++    jne fail
++    mov eax, [ENV + 20]
++    cmp eax, OPS + 0x13
++    jne fail
++
++    ; ---- a word crossing into a page that is not present ----
++    fninit
++    mov esi, PAGE - 1
++    mov word [esi], -300
++    call unmap
++fault_op1:
++    fild word [esi]
++    mov edx, 0xe3000000
++    fistp dword [RES]
++    cmp dword [RES], -300
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++    call unmap
++    fld1
++fault_op2:
++    fiadd word [esi]
++    mov edx, 0xe4000000
++    fistp dword [RES]
++    cmp dword [RES], -299
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++    cmp dword [NFAULT], 2
++    jne fail
++
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++fail:
++    mov eax, edx
++    out DATA_PORT, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++; m16 form against the m32 form: base constant, op, stored double
++%macro ARITH 2
++    inc edx
++    fld qword [CODE_BASE + base]
++    %1 word [esi]
++    fstp qword [RES]
++    fld qword [CODE_BASE + base]
++    %1 dword [DVAL]
++    fstp qword [RES + 8]
++    mov eax, [RES]
++    cmp eax, [RES + 8]
++    jne fail
++    mov eax, [RES + 4]
++    cmp eax, [RES + 12]
++    jne fail
++%endmacro
++
++check_one:
++    inc edx
++    fild word [esi]
++    fistp dword [RES]
++    mov eax, [RES]
++    cmp eax, [DVAL]
++    jne fail
++    ARITH fiadd, 0
++    ARITH fimul, 0
++    ARITH fisub, 0
++    ARITH fisubr, 0
++    ARITH fidiv, 0
++    ARITH fidivr, 0
++    ; FICOM and FICOMP: the same condition codes and TOP
++    inc edx
++    fld qword [CODE_BASE + base]
++    ficom word [esi]
++    fnstsw ax
++    mov di, ax
++    ficom dword [DVAL]
++    fnstsw ax
++    fstp st0
++    cmp ax, di
++    jne fail
++    inc edx
++    fld qword [CODE_BASE + base]
++    ficomp word [esi]
++    fnstsw ax
++    mov di, ax
++    fld qword [CODE_BASE + base]
++    ficomp dword [DVAL]
++    fnstsw ax
++    cmp ax, di
++    jne fail
++    test ax, 0x3800
++    jnz fail
++    ret
++
++align 8
++base:   dq 77.0
++cws:    dw 0x037f, 0x037e
++values: dd 0, 1, -1, 77, 0x7fff, -0x8000, 1234, -5678, 3
++NVAL equ ($ - values) / 4
++addrs:  dd OPS + 0, OPS + 0x41, OPS + 0x82, OPS + 0xc3, OPS + 0xfff
++NADDR equ ($ - addrs) / 4
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_m16_operands.json b/tests/programs/x87_m16_operands.json
+new file mode 100644
+index 0000000..ff0e5c7
+--- /dev/null
++++ b/tests/programs/x87_m16_operands.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_m16_operands.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 1000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+diff --git a/tests/programs/x87_pf_st_m64_hi.asm b/tests/programs/x87_pf_st_m64_hi.asm
+new file mode 100644
+index 0000000..6b8aba9
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64_hi.asm
+@@ -0,0 +1,145 @@
++; FSTP m64 and FST m64 whose high dword lies in a page that is not present:
++; the low dword is written, the high one faults. The #PF handler maps the
++; page and returns to the instruction. The Pentium-like CPU reads the high
++; dword from the x87 while the low one is written; the fault must drop that
++; read too, and the restart must store the same double and pop once.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    mov eax, [esp + 8]
++    cmp eax, fault_op1
++    je .ok
++    cmp eax, fault_op2
++    jne fail_handler
++.ok:
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov eax, 0xdead
++    out 0xE4, eax
++    mov eax, [esp+12]
++    out 0xE4, eax
++    mov eax, cr2
++    out 0xE4, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE - 4
++    fninit
++    fldpi
++    fst qword [REF]             ; the reference
++    fld1
++    fstp qword [REF + 8]
++    ; FSTP: 1.0 to PAGE-4, pi left
++    fld1
++    call unmap
++fault_op1:
++    fstp qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800              ; TOP 7: pi alone
++    mov ebx, 1
++    jne fail
++    mov eax, [REF + 8]
++    cmp eax, [edx]
++    mov ebx, 2
++    jne fail
++    mov eax, [REF + 12]
++    cmp eax, [edx + 4]
++    mov ebx, 3
++    jne fail
++    ; FST: pi to PAGE-4, still on the stack
++    call unmap
++    mov dword [edx], 0
++fault_op2:
++    fst qword [edx]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800
++    mov ebx, 4
++    jne fail
++    mov eax, [REF]
++    cmp eax, [edx]
++    mov ebx, 5
++    jne fail
++    mov eax, [REF + 4]
++    cmp eax, [edx + 4]
++    mov ebx, 6
++    jne fail
++    fstp st0
++    fnstsw ax
++    test ax, 0x3841             ; empty, no stack fault (PE is set: pi is inexact)
++    mov ebx, 7
++    jnz fail
++    cmp dword [REF + 0x200], 2
++    mov ebx, 8
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov eax, ebx
++    out 0xE4, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_st_m64_hi.json b/tests/programs/x87_pf_st_m64_hi.json
+new file mode 100644
+index 0000000..ab571fe
+--- /dev/null
++++ b/tests/programs/x87_pf_st_m64_hi.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_st_m64_hi.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
