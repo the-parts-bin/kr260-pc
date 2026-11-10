@@ -155,9 +155,10 @@ Commands below run on the board's console. Fetch the script once:
     wget http://192.168.17.181:8765/bs.sh; chmod +x bs.sh
     ./bs.sh install
 
-## Block 0: fpu7 and the sound (15 minutes, needs someone at the screen)
+## Block 0: fpu8 and the sound (15 minutes, needs someone at the screen)
 
-Stage pci-voodoo-100-fpu7.bin as machine fpu7100 (from fpu6100, same disk and CMOS).
+Stage pci-voodoo-100-fpu8.bin (z486 patches to 0029: FILD m16 direct, FSTP m64 11
+clocks; md5 45ff9144) as machine fpu8100 (from fpu6100, same disk and CMOS).
 POD from D:\ with sound: frames per second standing and racing, with the
 grBufferSwap trigger above, against fpu6100's 4.8 racing. Then 30 s of the
 analyzer's pc samples in a race: the mixer's share against 27%, and where the
