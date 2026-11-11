@@ -516,7 +516,7 @@ roms/              .gitignored; user-supplied (IBM and vendor ROMs)
 
 ## 7. Status
 
-Summary (2026-11-10; details in docs/M2.md to docs/M7.md, board sessions in
+Summary (2026-11-10; details in docs/M1.md to docs/M7.md, board sessions in
 docs/BOARD-SESSION.md):
 
 - **M0, M1**: done (below).
@@ -612,4 +612,5 @@ then C:), the PC speaker, Turbo C++ 1.01 on the XT development disk
 (`make -C tools/dosimg xtdev`). 8088 MPH runs through with good music and
 recognisable effects; its composite colour modes are missing (the CGA has
 RGBI output only) and its timing effects need M2.
-Missing for M1: serial mouse, CGA composite output, DOS 3.3 test images.
+Since then the serial mouse and the CGA's composite output (docs/M1.md has
+the whole milestone); DOS 3.3 test images were not needed.
