@@ -113,6 +113,8 @@ media.
 - docs/BOARD-SESSION.md: the board test sessions.
 - docs/guide/build.md: building and installing, step by step.
 - docs/guide/use.md: using the board: the menu, machines, disk images.
+- docs/guide/guests.md: FreeDOS, MS-DOS and Windows disks, and what each
+  machine's guest needs.
 - docs/IDE-DMA.md, docs/PUBLISH.md: plans in progress.
 
 ## Credits

@@ -245,19 +245,21 @@ $(OUT)/windisk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
 # cylinders MS-DOS reaches through the BIOS; OSR2 wants a disk with no
 # Windows on it.
 W95CD ?= /run/media/$(USER)/USCD1
+# (the setup folder on the CD: the MSDN disc's; a retail CD's is WIN95)
+W95SETUP ?= $(W95CD)/osr2/setup
 WIN95DISK_MB ?= 500
 
 win95disk: $(OUT)/win95disk.img
 
 $(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
-	test -d $(W95CD)/osr2/setup || { echo "no Windows 95 CD at W95CD=$(W95CD)"; exit 1; }
+	test -d $(W95SETUP) || { echo "no Windows 95 setup files at W95SETUP=$(W95SETUP) (W95CD=$(W95CD))"; exit 1; }
 	if [ -d $(OUT)/win95disk ]; then chmod -R u+w $(OUT)/win95disk; fi
 	rm -rf $(OUT)/win95disk && mkdir -p $(OUT)/win95disk
 	cp -r $(OUT)/dos622/. $(OUT)/win95disk/
-	cp -r $(W95CD)/osr2/setup $(OUT)/win95disk/WIN95
+	cp -r $(W95SETUP) $(OUT)/win95disk/WIN95
 	chmod -R u+w $(OUT)/win95disk
-	cp $(W95CD)/osr2/readme.txt $(OUT)/win95disk/WIN95/MSDNREAD.TXT
-	chmod u+w $(OUT)/win95disk/WIN95/MSDNREAD.TXT
+	if [ -f $(W95CD)/osr2/readme.txt ]; then cp $(W95CD)/osr2/readme.txt $(OUT)/win95disk/WIN95/MSDNREAD.TXT; \
+		chmod u+w $(OUT)/win95disk/WIN95/MSDNREAD.TXT; fi
 	printf 'DEVICE=C:\\DOS\\HIMEM.SYS\r\nDOS=HIGH\r\nFILES=40\r\nBUFFERS=20\r\n' > $(OUT)/win95disk/CONFIG.SYS
 	printf '@ECHO OFF\r\nPROMPT $$P$$G\r\nPATH C:\\DOS\r\nC:\\WIN95\\SMARTDRV.EXE\r\nECHO Windows 95 OSR2: C:\\WIN95\\SETUP (product key: C:\\WIN95\\MSDNREAD.TXT)\r\n' > $(OUT)/win95disk/AUTOEXEC.BAT
 	python3 -I mkdosimg.py $@ --size $(WIN95DISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/win95disk/boot.bin \
@@ -268,19 +270,21 @@ $(OUT)/win95disk.img: mkdosimg.py $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS
 # (mkfat32.py; all from the CD, not committed): SETUP in C:\WIN98. Its product
 # key is not on the disk. 128 heads as SeaBIOS translates 2 GB (patch 0005).
 W98CD ?= /run/media/$(USER)/WIN98
+# (the setup folder on the CD: the MSDN disc's; a retail CD's is WIN98)
+W98SETUP ?= $(W98CD)/win98_se/setup/win98
 WIN98DISK_MB ?= 2048
 WIN98DISK_HEADS ?= 128
 
 win98disk: $(OUT)/win98disk.img
 
 $(OUT)/win98disk.img: mkfat32.py mkdosimg.py $(OUT)/mbr.bin
-	@test -d $(W98CD)/win98_se/setup/win98 || { echo "mount the Windows 98 CD (W98CD=$(W98CD))"; exit 1; }
+	@test -d $(W98SETUP) || { echo "no Windows 98 setup files at W98SETUP=$(W98SETUP) (W98CD=$(W98CD))"; exit 1; }
 	if [ -d $(OUT)/win98disk ]; then chmod -R u+w $(OUT)/win98disk; fi
 	rm -rf $(OUT)/win98disk && mkdir -p $(OUT)/win98disk/DOS
-	cp -r $(W98CD)/win98_se/setup/win98 $(OUT)/win98disk/WIN98
+	cp -r $(W98SETUP) $(OUT)/win98disk/WIN98
 	chmod -R u+w $(OUT)/win98disk
 	cabextract -q -d $(OUT)/win98disk/DOS -F winboot.sys -F command.com -F sys.com -F format.com \
-		-F fdisk.exe -F himem.sys -F ifshlp.sys $(W98CD)/win98_se/setup/win98/base4.cab
+		-F fdisk.exe -F himem.sys -F ifshlp.sys $(W98SETUP)/base4.cab
 	mv $(OUT)/win98disk/DOS/winboot.sys $(OUT)/win98disk/IO.SYS
 	cp $(OUT)/win98disk/DOS/command.com $(OUT)/win98disk/COMMAND.COM
 	mv $(OUT)/win98disk/DOS/ifshlp.sys $(OUT)/win98disk/IFSHLP.SYS
