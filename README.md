@@ -141,8 +141,8 @@ the way (docs/PUBLISH.md).
 ## Credits
 
 This project builds on the work of many others, fetched from their own
-repositories at pinned commits (`scripts/fetch.manifest` lists each with its
-licence):
+repositories at pinned commits (THIRD_PARTY.md lists each with its licence,
+its source and our patches to it):
 
 - nand2mario: z386, z486, zSST and z486 XL (Apache-2.0); z386 and z486 carry
   the Intel microcode they recovered, which their licence does not cover.
