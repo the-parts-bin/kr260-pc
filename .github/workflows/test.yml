@@ -1,0 +1,35 @@
+# The tests that need no Vivado and no board: the third-party list up to date,
+# pc-run's unit tests, and z486's tests on both of its CPUs (make test).
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        # (Buildroot, the submodule, is only needed for the board image)
+
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git python3 autoconf flex bison \
+            libfl-dev zlib1g-dev
+
+      # The fetched sources and the Verilator build, kept between runs while
+      # the manifest and the patches stay the same
+      - name: Cache of fetched sources
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: cache-${{ hashFiles('scripts/fetch.manifest', 'scripts/patches/**') }}
+
+      - name: Fetch z486 and Verilator
+        run: scripts/fetch.sh z486 verilator
+
+      - name: Test
+        run: make test
