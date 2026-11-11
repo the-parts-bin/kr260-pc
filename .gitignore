@@ -46,3 +46,7 @@ __pycache__/
 /tools/dosimg/out/
 /tools/seabios/out/
 /sim/marty/Cargo.lock
+
+# Editor settings and local scratch results
+/.vscode/
+/bench/
