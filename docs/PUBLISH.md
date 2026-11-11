@@ -81,12 +81,13 @@ microcode. That makes the build path the product.
 3. NOTICE / THIRD_PARTY.md: every fetched component with its licence and what
    we change (generated from fetch.manifest and the patch directories), and the
    statement about the microcode.
-4. Docs split: `docs/guide/` for users (build, install, use, guest setup),
-   `docs/design/` for the architecture and design notes (PLAN, LA, IDE-DMA),
-   `docs/log/` for M2-M7 and BOARD-SESSION as the development record.
+4. Docs: the existing ones stay where they are (the code refers to them by
+   path 126 times in 71 files) as the design and development record; the
+   user documentation goes into a new `docs/guide/` (build, install, use,
+   guest setup), linked from the README.
 5. Curate the machine profiles: one per supported machine, current clocks and
-   names; the test and experiment profiles under `machines/test/` or out of the
-   image.
+   names (done 2026-11-11: pci-voodoo at 100.2 MHz with its build command and
+   the PS/2 mouse, pci-fast dropped, the ROMs from the image).
 6. A licence header check (a script: every source file has a GPL or upstream
    header).
 7. Decide what to do with the history (section 4).
