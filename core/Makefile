@@ -17,7 +17,7 @@ all: bitstream
 # 486, not the Pentium-like z486 (MACHINE=486 is always a 486). OSC_DIV: the machine clock in
 # multiples of 14.31818 MHz (4; the AT machines take 5, 71.6 MHz). S3_MB: the
 # S3's memory, 4 past the UltraRAM's in DDR (MACHINE=pci, pci-voodoo), or 1.
-# Changing any recreates the project.
+# Changing any (IMPL_STRATEGY too) recreates the project.
 MACHINE ?= xt
 OSC_DIV ?= 4
 S3_MB ?= 4
@@ -25,7 +25,8 @@ EXACT ?= 0
 EGA ?= 0
 VGA ?= 0
 P5 ?= 1
-CFG := build/.cfg-$(MACHINE)-exact$(EXACT)-ega$(EGA)-vga$(VGA)-osc$(OSC_DIV)-s3$(S3_MB)-p5$(P5)
+IMPL_STRATEGY ?=
+CFG := build/.cfg-$(MACHINE)-exact$(EXACT)-ega$(EGA)-vga$(VGA)-osc$(OSC_DIV)-s3$(S3_MB)-p5$(P5)-impl$(or $(IMPL_STRATEGY),default)
 $(CFG):
 	rm -f build/.cfg-* build/.exact-*
 	mkdir -p build

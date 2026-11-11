@@ -57,9 +57,9 @@ docs/PLAN.md §7 has the full status.
 
 **A Linux PC to build on**
 - AMD Vivado 2026.1 (the free edition covers the K26). On recent Ubuntu it
-  needs an ncurses workaround: see docs/guide (to come).
-- About 100 GB of free disk and 32 GB of RAM or more. One bitstream takes 15
-  to 50 minutes; the PCI machine with the Voodoo is the slowest.
+  needs an ncurses workaround, which `scripts/doctor.sh --fix-ncurses` does.
+- About 100 GB of free disk and 32 GB of RAM or more. One bitstream takes 5
+  to 45 minutes; the PCI machine with the Voodoo is the slowest.
 - The usual tools: git, make, a C/C++ compiler, Python 3, nasm, and what
   Buildroot needs.
 
@@ -87,47 +87,22 @@ own media (`tools/dosimg` builds disk images from them).
 
 ## Building and installing
 
-The steps below are the current manual ones; a single top-level build is on
-the way (docs/PUBLISH.md).
+docs/guide/build.md has every step. In short, on a Linux PC with Vivado
+2026.1:
 
-1. **Get the sources**
+    git clone --recursive https://github.com/the-parts-bin/kr260-pc
+    cd kr260-pc
+    scripts/doctor.sh                 # checks the host, says what is missing
+    make fetch                        # third-party sources, pinned, into cache/
+    make bitstreams                   # every machine, about two hours
+                                      #   (or MACHINES="xt pci-voodoo")
+    make image                        # os/output/images/sdcard.img
+    sudo dd if=os/output/images/sdcard.img of=/dev/sdX bs=4M conv=fsync
 
-        git clone --recursive https://github.com/the-parts-bin/kr260-pc
-        cd kr260-pc
-        scripts/fetch.sh            # third-party code, pinned, into cache/
-
-2. **Build the bitstreams** you want, one at a time:
-
-   | Machine | Command | Output to copy to the board |
-   |---|---|---|
-   | XT (CGA) | `make -C core` | packaged in the image |
-   | XT with EGA / VGA | `make -C core EGA=1` / `VGA=1` | `xt-ega.bin` / `xt-vga.bin` |
-   | cycle-exact XT | `make -C core EXACT=1` (with `EGA=1`) | `xt-exact-cga.bin` / `xt-exact-ega.bin` |
-   | AT | `make -C core MACHINE=at` | `at.bin` |
-   | 386 | `make -C core MACHINE=386` | `386.bin` |
-   | 486 | `make -C core MACHINE=486` | `486.bin` |
-   | PCI with the Voodoo | `make -C core MACHINE=pci-voodoo OSC_DIV=7 S3_MB=4 IMPL_STRATEGY=Performance_ExplorePostRoutePhysOpt` | `pci-voodoo.bin` |
-
-   Each build leaves `core/out/core.bin`; copy it to the name in the last
-   column before the next build. After changing only the implementation
-   strategy, `touch core/scripts/create_project.tcl` to force a rebuild.
-
-3. **Build the board image**: build the XT bitstream last (it is the one
-   packaged), then
-
-        make -C os                  # output: os/output/images/sdcard.img
-
-4. **Write the card**: `sudo dd if=os/output/images/sdcard.img of=/dev/sdX
-   bs=4M conv=fsync` (your card's device). Boot the board from it once: the
-   first boot grows the `data` partition to fill the card.
-
-5. **Copy bitstreams and disk images** onto the card's `data` partition
-   (ext4; mount it on your PC): bitstreams in `pc/bitstreams/`, disk images
-   in `pc/images/`, with the names the machine profiles in
-   `/usr/share/pc/machines/` expect.
-
-6. **Boot.** The board starts the last machine (the XT the first time).
-   Press the Menu key (next to the right Windows key) for the on-screen menu.
+The card boots the XT; the Menu key (next to the right Windows key) opens the
+on-screen menu, where the other machines are. `make disks` builds FreeDOS
+disk images; `tools/dosimg` builds MS-DOS and Windows disks from your own
+media.
 
 ## Documentation
 
@@ -136,6 +111,7 @@ the way (docs/PUBLISH.md).
   (the XT, the cycle-exact XT, EGA/VGA, AT, 386, 486, the PCI machine).
 - docs/LA.md: the built-in logic analyser.
 - docs/BOARD-SESSION.md: the board test sessions.
+- docs/guide/build.md: building and installing, step by step.
 - docs/IDE-DMA.md, docs/PUBLISH.md: plans in progress.
 
 ## Credits

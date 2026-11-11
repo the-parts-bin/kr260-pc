@@ -15,4 +15,13 @@ done
 # Compressed kernel for scripts/jtagboot.py (JTAG downloads are slow)
 gzip -9 -n -c "${BINARIES_DIR}/Image" > "${BINARIES_DIR}/Image.gz"
 
-support/scripts/genimage.sh -c "${BOARD_DIR}/genimage.cfg"
+# The data partition holds the machines' bitstreams (staged by pl-firmware
+# in ${BINARIES_DIR}/data), with room to spare; the first boot grows it to
+# fill the card
+mkdir -p "${BINARIES_DIR}/data"
+data_mb=$(( $(du -sm "${BINARIES_DIR}/data" | cut -f1) + 64 ))
+sed -e "/image data.ext4/,/^}/s|^\(\t*\)use-mke2fs = true|&\n\1extraargs = \"-d ${BINARIES_DIR}/data\"|" \
+    -e "/image data.ext4/,/^}/{/^\t*empty = true/d}" \
+    -e "/image data.ext4/,/^}/s|^\(\t*\)size = 64M|\1size = ${data_mb}M|" \
+    "${BOARD_DIR}/genimage.cfg" > "${BINARIES_DIR}/genimage.cfg"
+support/scripts/genimage.sh -c "${BINARIES_DIR}/genimage.cfg"
