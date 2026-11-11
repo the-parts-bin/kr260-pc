@@ -136,6 +136,18 @@ sources/nooonstf.zip file  https://files.scene.org/get/demos/groups/nooon/nooons
 roms/s3-trio64vp-phoenix.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/s3/64V1506.ROM 20de1e7a1ed245b1a27060bfb308a44e005e31ae9ee2a4a87ec6df1b14002dd7
 roms/s3-trio64vp-diamond.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/s3/Diamond%20Stealth64%20Video%202001%20%28S3%20Trio64V%2B%20PCI%29.bin 95fd63097ca415feef6ae6c2838fb6b16fb6607d969bfc7f0629bc4e35086fee
 
+# The vendor BIOSes of the AT-class machines, from 86Box's ROM collection, at
+# the same commit: the IBM 5170's of 11/15/85 (two EPROMs, U27 the even bytes),
+# PhoenixBIOS A286 1.01 (even and odd), the IBM EGA's (6277356) and Tseng's
+# ET4000 BIOS (V8.01X). os's pc-roms package joins and installs them into the
+# image the user builds; they are never part of this repository.
+roms/ibm5170-u27.bin file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/machines/ibmat/BIOS_5170_15NOV85_U27.BIN 096ce496a06002eb68a5bc5db128a38dd7f27a4eda16ad7342c8076f1fc40683
+roms/ibm5170-u47.bin file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/machines/ibmat/BIOS_5170_15NOV85_U47.BIN 4e4692031297e74053e37c8632dc73706de97d847d8f0e12995b4f009e5c71fe
+roms/phoenix-a286-even.bin file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/machines/ibmatpx/BIOS%20ROM%20-%20PhoenixBIOS%20A286%20-%20Version%201.01%20-%20Even.bin 109dc55121cc6afec97068be1f26aceb724902dde4a83fdaaebdf2994b243b5c
+roms/phoenix-a286-odd.bin file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/machines/ibmatpx/BIOS%20ROM%20-%20PhoenixBIOS%20A286%20-%20Version%201.01%20-%20Odd.bin 97530bf4fc4cd0c9fe215210ff5cebb639050dfb777abcc64c5e23ffeb5497fd
+roms/ibm-ega.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/ega/ibm_6277356_ega_card_u44_27128.bin bf1583dd387d6e078ab3f5039bcb3f7020a66a63d5f0e57039883c5081dbbf9c
+roms/et4000-tseng-v801.rom file  https://raw.githubusercontent.com/86Box/roms/848af1090155e02ef046408b25c81d179c7c9a8b/video/et4000/ET4000.BIN d8b09dd8dbd350524cfff8baf9a950dd442924c03362d8feed5d1f18bb0be4dd
+
 # 86Box (GPL-2.0-or-later), its S3 and SVGA emulation: a reference for the
 # S3 card's registers and its graphics engine
 ref/86box/vid_s3.c file  https://raw.githubusercontent.com/86Box/86Box/5946442384ab4a0df5e9a6545eabade28ba8ea32/src/video/vid_s3.c 7fa80878bc4a90403364c6852df51c30d67667aedd2e4fc651722d513c62be3d
