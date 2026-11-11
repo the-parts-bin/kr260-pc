@@ -181,3 +181,21 @@ build guide, doctor, top-level Makefile, all bitstreams into the image), E,
 and F's first round. With the board back: B6 (the clean-clone test, writing a
 card with dd), C (the menu), D's checks. Rough total: four to six weeks of
 work, about half of it possible before the board returns.
+
+## 6. Progress
+
+2026-11-12:
+- A: README; THIRD_PARTY.md (generated, checked); docs/M1.md; `.vscode/`
+  untracked; profiles curated; the history under the ThePartsBin identity.
+  Left: a licence header check (A6).
+- B: `make fetch | bitstreams | image | disks | test` and scripts/doctor.sh;
+  every built bitstream and the FreeDOS disks on the card's data partition;
+  every BIOS fetched (86Box's ROM collection) or built (SeaBIOS) into the
+  image; docs/guide/build.md. A clean clone passes doctor, fetch and test
+  (two fixes found by it: Verilator without help2man). Left: the clean
+  clone's image build, then writing a card from it with dd (needs the board).
+- C: needs the board. The menu's gaps are listed in C3.
+- D: docs/guide/use.md and guests.md written; to check on the board.
+- E: `.github/workflows/test.yml` (make test), not yet run on GitHub.
+- F: not started.
+
