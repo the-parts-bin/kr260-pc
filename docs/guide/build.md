@@ -19,7 +19,7 @@ supports should do.
 
         sudo apt install build-essential gcc-multilib git python3 nasm perl patch \
             rsync cpio unzip wget bc file bzip2 gzip tar autoconf flex bison \
-            libfl-dev zlib1g-dev help2man
+            libfl-dev zlib1g-dev
 
   `gcc-multilib` is for SeaBIOS (32-bit code); autoconf, flex, bison and the
   rest build the Verilator version the tests use.

@@ -602,7 +602,8 @@ VERILATOR_NEW := $(CACHE)/verilator/install/bin/verilator
 $(VERILATOR_NEW):
 	$(ROOT)/scripts/fetch.sh verilator
 	cd $(CACHE)/verilator && autoconf && ./configure --prefix=$(CACHE)/verilator/install && \
-		$(MAKE) && $(MAKE) install
+		$(MAKE) && $(MAKE) installbin installredirect installdata
+# (installing without the man pages, which need help2man)
 
 L1DIFF_CYCLES ?= 2000000
 obj/l1diff/Vtb_l1_diff: z386/tb_l1_diff.sv $(ROOT)/rtl/cpu/z386/l1_cache.sv \
