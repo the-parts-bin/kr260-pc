@@ -33,10 +33,10 @@ for t in git make gcc g++ python3 nasm perl patch rsync cpio unzip wget bc file 
 	if command -v "$t" >/dev/null 2>&1; then ok "$t"
 	else fail "$t missing (Debian/Ubuntu: sudo apt install $t)"; fi
 done
-for t in cabextract 7z; do
+for t in cabextract 7z dosbox; do
 	case $t in 7z) pkg=p7zip-full ;; *) pkg=$t ;; esac
-	if command -v "$t" >/dev/null 2>&1; then ok "$t (disk images from your own media)"
-	else warn "$t missing: only needed for MS-DOS and Windows disk images (sudo apt install $pkg)"; fi
+	if command -v "$t" >/dev/null 2>&1; then ok "$t (the MS-DOS, Windows and games disk images)"
+	else warn "$t missing: only needed for the MS-DOS, Windows and games disk images (sudo apt install $pkg)"; fi
 done
 if echo 'int main(void){return 0;}' | gcc -m32 -x c -o /dev/null - 2>/dev/null; then ok "gcc -m32 (SeaBIOS)"
 else fail "gcc cannot build 32-bit code, which SeaBIOS needs (sudo apt install gcc-multilib)"; fi

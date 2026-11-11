@@ -296,10 +296,10 @@ $(OUT)/win98disk.img: mkfat32.py mkdosimg.py $(OUT)/mbr.bin
 		--format $(OUT)/win98disk/DOS/format.com \
 		$(addprefix $(OUT)/win98disk/,IO.SYS MSDOS.SYS COMMAND.COM IFSHLP.SYS CONFIG.SYS AUTOEXEC.BAT DOS WIN98)
 
-# The games disk: MS-DOS 6.22 with HIMEM.SYS only (stage-games.sh), the
-# user's installed DOS games (DOSGAMES: a directory of game directories,
-# Ultima VII and Serpent Isle), System Shock from Steam (SS1), DOOM and
-# Descent shareware and demos. 500 MB, as win95disk.
+# The games disk: MS-DOS 6.22 with HIMEM.SYS only (stage-games.sh), DOOM and
+# Descent shareware and demos (fetched), and if present the user's installed
+# DOS games (DOSGAMES: a directory of game directories) and System Shock from
+# Steam (SS1). Needs DOSBox on the host (Descent's DOS/4GW binding). 500 MB.
 DOSGAMES ?= $(HOME)/dos
 SS1 ?= $(HOME)/.steam/steam/steamapps/common/SS1
 GAMESDISK_MB ?= 500
@@ -313,7 +313,6 @@ $(addprefix $(CACHE)/sources/,$(GAMES_SOURCES)):
 
 $(OUT)/gamesdisk.img: mkdosimg.py stage-games.sh sbmix/sbmix.asm $(OUT)/mbr.bin $(OUT)/dos622/IO.SYS \
 		$(addprefix $(CACHE)/sources/,$(GAMES_SOURCES))
-	test -d $(SS1)/SSHOCK || { echo "no System Shock at SS1=$(SS1)"; exit 1; }
 	./stage-games.sh $(CACHE) $(OUT)/dos622 $(DOSGAMES) $(SS1) $(OUT)/games
 	python3 -I mkdosimg.py $@ --size $(GAMESDISK_MB) --mbr $(OUT)/mbr.bin --boot $(OUT)/games/boot.bin \
 		$(addprefix $(OUT)/games/,IO.SYS MSDOS.SYS COMMAND.COM CONFIG.SYS AUTOEXEC.BAT GAMES.TXT DOS GAMES DEMOS)

@@ -62,6 +62,15 @@ hours for Windows 98 on the PCI machine. The product key is your disc's.
 
 ## DOS games
 
+    make -C tools/dosimg gamesdisk
+
+makes a 500 MB MS-DOS 6.22 disk (from the MSDN disc at `WINCD`, as
+`windisk`) with DOOM and Descent shareware and a set of demos (Second
+Reality, Unreal, Crystal Dream 2 and others), all fetched, plus your own
+installed DOS games if `DOSGAMES` names a directory of game directories, and
+System Shock if `SS1` has Steam's copy. It needs DOSBox on the build PC (to
+bind Descent to DOS/4GW). `C:\GAMES.TXT`, typed at boot, lists what is on it.
+
 The AT-class machines have a Sound Blaster (Pro on the AT and 386, 16 on the
 486 and PCI) at 220h, IRQ 5, DMA 1 (and high DMA 5 on the SB16), and an OPL2
 or OPL3 at 388h: `SET BLASTER=A220 I5 D1 H5 T6` on the SB16. The 486's and

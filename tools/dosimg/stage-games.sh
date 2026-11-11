@@ -92,20 +92,28 @@ printf '%s\r\n' \
 	'C:\DOS\CTMOUSE.EXE' \
 	'TYPE C:\GAMES.TXT' > "$out/AUTOEXEC.BAT"
 
-# The user's games
+# The user's games, if any: each directory in DOSGAMES as C:\GAMES\NAME
 mkdir -p "$out/GAMES" "$out/DEMOS"
-for g in "$dosgames"/*/; do
-	n=$(basename "$g" | tr a-z A-Z)
-	cp -r "$g" "$out/GAMES/$n"
-done
+user_games=
+if [ -d "$dosgames" ]; then
+	for g in "$dosgames"/*/; do
+		[ -d "$g" ] || continue
+		n=$(basename "$g" | tr a-z A-Z)
+		cp -r "$g" "$out/GAMES/$n"
+		user_games="$user_games $n"
+	done
+fi
 
-# System Shock: Classic, both versions (SSHOCK, the floppy one; CDSHOCK, the
-# CD one, its "CD" data read from the disk), English only
-mkdir -p "$out/GAMES/SSHOCK"
-(cd "$ss1/SSHOCK" && cp -r CDSHOCK.EXE SSHOCK.EXE CYB.CFG README.SS INSTALL.EXE GEN SOUND DATA "$out/GAMES/SSHOCK/")
-chmod -R u+w "$out/GAMES"
-(cd "$out/GAMES/SSHOCK/DATA" && rm -f FRN* GER* LOFR* LOGE* SVFR* SVGE* MFDFRN.RES MFDGER.RES)
-sed -i 's/^cd_data_dir_path .*/cd_data_dir_path C:\\GAMES\\SSHOCK\\DATA\r/' "$out/GAMES/SSHOCK/CYB.CFG"
+# System Shock: Classic, if SS1 has it (Steam's copy): both versions (SSHOCK,
+# the floppy one; CDSHOCK, the CD one, its "CD" data read from the disk),
+# English only
+if [ -d "$ss1/SSHOCK" ]; then
+	mkdir -p "$out/GAMES/SSHOCK"
+	(cd "$ss1/SSHOCK" && cp -r CDSHOCK.EXE SSHOCK.EXE CYB.CFG README.SS INSTALL.EXE GEN SOUND DATA "$out/GAMES/SSHOCK/")
+	chmod -R u+w "$out/GAMES"
+	(cd "$out/GAMES/SSHOCK/DATA" && rm -f FRN* GER* LOFR* LOGE* SVFR* SVGE* MFDFRN.RES MFDGER.RES)
+	sed -i 's/^cd_data_dir_path .*/cd_data_dir_path C:\\GAMES\\SSHOCK\\DATA\r/' "$out/GAMES/SSHOCK/CYB.CFG"
+fi
 
 # DOOM shareware 1.9: DEICE's archive is the two volumes joined (a zip);
 # DEFAULT.CFG with the Sound Blaster for effects and music (OPL)
@@ -141,11 +149,21 @@ demo HEARTQ heartq.zip
 demo VERSES emf_vrs2.zip
 demo STARS nooonstf.zip
 
+# The menu: the known games when they are there, the user's others by name
+{
+	printf '\r\n'
+	for n in $user_games; do
+		case $n in
+		ULTIMA7) printf ' C:\\GAMES\\ULTIMA7  ULTIMA7    Ultima VII: The Black Gate\r\n' ;;
+		SERPENT) printf ' C:\\GAMES\\SERPENT  SERPENT    Ultima VII Part Two: Serpent Isle\r\n' ;;
+		*) printf ' C:\\GAMES\\%s\r\n' "$n" ;;
+		esac
+	done
+	if [ -d "$out/GAMES/SSHOCK" ]; then
+		printf ' C:\\GAMES\\SSHOCK   CDSHOCK    System Shock (CD; SSHOCK: floppy version)\r\n'
+	fi
+} > "$out/GAMES.TXT"
 printf '%s\r\n' \
-	'' \
-	' C:\GAMES\ULTIMA7  ULTIMA7    Ultima VII: The Black Gate' \
-	' C:\GAMES\SERPENT  SERPENT    Ultima VII Part Two: Serpent Isle' \
-	' C:\GAMES\SSHOCK   CDSHOCK    System Shock (CD; SSHOCK: floppy version)' \
 	' C:\GAMES\DOOM     DOOM       DOOM shareware 1.9 (SETUP: settings)' \
 	' C:\GAMES\DESCENT  DESCENT    Descent shareware 1.4 (SETUP first)' \
 	' C:\DEMOS\JUICE    JUICE      Juice, Psychic Link 1995' \
@@ -155,6 +173,6 @@ printf '%s\r\n' \
 	' C:\DEMOS\HEARTQ   HEARTQ     Heartquake, Iguana 1994' \
 	' C:\DEMOS\VERSES   VERSES     Verses, EMF 1994' \
 	' C:\DEMOS\STARS    STARS      Stars: Wonders of the World, NoooN 1995' \
-	'' > "$out/GAMES.TXT"
+	'' >> "$out/GAMES.TXT"
 
 rm -rf "$tmp"
