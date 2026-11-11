@@ -19,6 +19,15 @@ gzip -9 -n -c "${BINARIES_DIR}/Image" > "${BINARIES_DIR}/Image.gz"
 # in ${BINARIES_DIR}/data), with room to spare; the first boot grows it to
 # fill the card
 mkdir -p "${BINARIES_DIR}/data"
+# ...and the free FreeDOS disk images when tools/dosimg has built them (make
+# disks), so that the first boot (the XT, hard disk freedos.img) finds DOS
+REPO="$(cd "${BOARD_DIR}/../../../.." && pwd)"
+for img in freedos.img freedos360.img; do
+	if [ -f "${REPO}/tools/dosimg/out/${img}" ]; then
+		mkdir -p "${BINARIES_DIR}/data/pc/images"
+		cp "${REPO}/tools/dosimg/out/${img}" "${BINARIES_DIR}/data/pc/images/"
+	fi
+done
 data_mb=$(( $(du -sm "${BINARIES_DIR}/data" | cut -f1) + 64 ))
 sed -e "/image data.ext4/,/^}/s|^\(\t*\)use-mke2fs = true|&\n\1extraargs = \"-d ${BINARIES_DIR}/data\"|" \
     -e "/image data.ext4/,/^}/{/^\t*empty = true/d}" \

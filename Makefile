@@ -5,8 +5,8 @@
 #   make bitstreams     every machine in MACHINES, one after another, each with
 #                       its known-good options, into core/out/bitstreams/
 #   make bitstream-M    one machine (e.g. make bitstream-pci-voodoo)
-#   make image          the SD card image with those bitstreams on its data
-#                       partition: os/output/images/sdcard.img
+#   make image          the SD card image with those bitstreams and the FreeDOS
+#                       disks on its data partition: os/output/images/sdcard.img
 #   make disks          the free disk images (FreeDOS) into tools/dosimg/out
 #   make test           the quick tests: z486 on both CPUs, pc-run's unit
 #                       tests, the third-party list up to date
@@ -61,7 +61,7 @@ $(BITS)/%.bin: $(SRCS)
 
 # (Buildroot copies a local package once: ask for the bitstreams and ROMs
 # again each time)
-image: $(MACHINES:%=$(BITS)/%.bin)
+image: $(MACHINES:%=$(BITS)/%.bin) disks
 	$(MAKE) -C os pl-firmware-rebuild pc-roms-rebuild all
 
 disks:

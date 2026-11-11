@@ -124,10 +124,11 @@ microcode. That makes the build path the product.
    profiles; the menu opens with a machine list and says where disk images go.
 2. Getting images onto the board: the SMB share (exists) documented, plus
    USB sticks (images found on an inserted stick).
-3. The menu gains: hard-disk and CD image choice (floppies exist), a new
-   machine from a template (copying a profile, picking disk images and ROMs),
-   CMOS reset, mouse type, the clock where a machine has more than one build,
-   shutdown and restart of the guest.
+3. The menu has floppies, the hard disk, the machine, the SMB share, the
+   monitor and reset (checked 2026-11-11). It gains: the CD image (a profile
+   option today), a new empty hard disk (`pc-disk new`, console only today),
+   a new machine from a template, CMOS reset, mouse type, and power off (only
+   in the board's own window today).
 4. ROMs: a "ROMs missing" screen naming what each machine needs and where to
    put it, not a silent failure.
 5. Network settings in a file on the boot partition (DHCP by default).

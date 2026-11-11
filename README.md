@@ -112,6 +112,7 @@ media.
 - docs/LA.md: the built-in logic analyser.
 - docs/BOARD-SESSION.md: the board test sessions.
 - docs/guide/build.md: building and installing, step by step.
+- docs/guide/use.md: using the board: the menu, machines, disk images.
 - docs/IDE-DMA.md, docs/PUBLISH.md: plans in progress.
 
 ## Credits
