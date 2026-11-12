@@ -194,6 +194,11 @@ work, about half of it possible before the board returns.
   image; docs/guide/build.md. A clean clone passes doctor, fetch and test
   (two fixes found by it: Verilator without help2man). Left: the clean
   clone's image build, then writing a card from it with dd (needs the board).
+  2026-11-12: the image's boot files (this tree's build, the fetched ROMs and
+  SeaBIOS in /usr/share/pc) written to the board with sdflash.py: it boots,
+  autostarts the last machine, Windows 98 starts. The old boot files are in
+  /data/pc/bootbak-20261112. A full card written with dd is still untested, as
+  it would erase the board's /data.
 - C: needs the board. The menu's gaps are listed in C3.
 - D: docs/guide/use.md and guests.md written; to check on the board.
 - E: `.github/workflows/test.yml` (make test), not yet run on GitHub.
