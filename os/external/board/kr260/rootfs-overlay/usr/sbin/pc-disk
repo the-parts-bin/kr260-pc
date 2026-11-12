@@ -121,20 +121,47 @@ ksmbd_reload() {
 	/etc/init.d/S93share reload >/dev/null 2>&1
 }
 
+# The images, each with its uses. Everything that does not depend on the image
+# (the machines' hard disks, the PC's open files) is read once: per image and
+# machine it took about 10 s with many of both, and the menu waits for it.
 cmd_list() {
-	sel_hd=
+	nl='
+'
+	# the running PC's open files, one per line
+	open=
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	if [ -n "$pid" ] && [ -d "/proc/$pid/fd" ]; then
+		open=$nl$(ls -l /proc/"$pid"/fd/ 2>/dev/null | sed -n 's/.* -> //p')$nl
+	fi
+	realdir=$(readlink -f "$IMAGES")
+	# "image<TAB>ID" for each machine with a hard disk
+	hdmap=
+	for id in $(machine_ids); do
+		d=$PC_HD0
+		if [ -f "$DISKS_DIR/$id" ]; then
+			read -r d < "$DISKS_DIR/$id"
+			[ "$d" = none ] && d=
+		fi
+		[ -n "$d" ] && hdmap="$hdmap$d	$id$nl"
+	done
 	for img in "$IMAGES"/*; do
 		[ -f "$img" ] || continue
 		kb=$(($(size_of "$img") / 1024))
-		kind=disk
-		is_floppy "$img" && kind=floppy
+		case $kb in
+		160|180|320|360|720|1200|1440|2880) kind=floppy ;;
+		*) kind=disk ;;
+		esac
 		uses=
-		pc_has_open "$img" && uses="open"
+		real=$realdir/${img##*/}
+		[ -L "$img" ] && real=$(readlink -f "$img")
+		case $open in *"$nl$real$nl"*) uses="open" ;; esac
 		is_shared "$img" && uses="${uses:+$uses }shared"
 		hd=
-		for id in $(machine_ids); do
-			[ "$(machine_hd0 "$id")" = "$img" ] && hd="${hd:+$hd,}$id"
+		IFS=$nl
+		for l in $hdmap; do
+			[ "${l%	*}" = "$img" ] && hd="${hd:+$hd,}${l##*	}"
 		done
+		unset IFS
 		[ -n "$hd" ] && uses="${uses:+$uses }hd:$hd"
 		printf '%s\t%s\t%s\t%s\n' "${img##*/}" "$kb" "$kind" "$uses"
 	done
