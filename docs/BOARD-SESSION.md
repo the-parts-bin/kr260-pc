@@ -135,6 +135,26 @@ race), ending in HLT.
 The analyzer's pc set shows the I/O port, not the x87 word, during any I/O cycle:
 exclude ports when triggering on the x87 bits.
 
+## 2026-11-12: fpu8, the ET4000's ROM, Second Reality's cause
+
+- **fpu8** (machine fpu8100, pci-voodoo-100-fpu8.bin, z486 patches to 0029): POD
+  with sound races at 5.9 fps (117 frames in 20 s, 133-214 ms each), against
+  fpu6100's 4.8. Sound right; menu to race and back several times, no black menu.
+  The analyzer's pc samples in a race (40 windows of 2000 instructions, and 10 of
+  16000): POD 64%, the kernel and drivers (C0000000 up) 26%, Glide 4-10%. The
+  mixer (004E20A7-004E20F4) shows 0-4%, not 27%: it runs in bursts the windows
+  mostly miss, and is no longer the bottleneck. POD's busiest code is now a
+  20-instruction loop at 004E1771-004E179B (about 10%).
+- **ROMs**: the fetched IBM 5170, Phoenix A286, IBM EGA and S3 BIOSes are
+  byte-identical to the board's. The ET4000 V8.01X (new) works on the 486
+  (machine 486v801): DOS, and Juice in 256 colours.
+- **Second Reality** (machine sr100, fpu8, the games disk): the "wrong key" was a
+  misreading. The loader's unstepped loop at 0BD1:0288-028F, ending at a 16-byte
+  line boundary, decrypts the next line and falls into it. The board wrote B8 AC
+  to 029C at 1003.67 us; at 1025.7 us the CPU ran the old 14h there: z486's
+  instruction cache kept a stale dword after the stores. The sim test
+  smc_decrypt_next_line fails the same way on both CPUs at mem_latency 50 and 60.
+
 # The next board session
 
 Board time is the scarce thing, so everything here is ready before the board is,
@@ -154,27 +174,6 @@ Commands below run on the board's console. Fetch the script once:
     mkdir -p /data/pc/session; cd /data/pc/session
     wget http://192.168.17.181:8765/bs.sh; chmod +x bs.sh
     ./bs.sh install
-
-## Block 0: fpu8 and the sound (15 minutes, needs someone at the screen)
-
-Stage pci-voodoo-100-fpu8.bin (z486 patches to 0029: FILD m16 direct, FSTP m64 11
-clocks; md5 45ff9144) as machine fpu8100 (from fpu6100, same disk and CMOS).
-POD from D:\ with sound: frames per second standing and racing, with the
-grBufferSwap trigger above, against fpu6100's 4.8 racing. Then 30 s of the
-analyzer's pc samples in a race: the mixer's share against 27%, and where the
-sound driver's and kernel's 30% goes (port I/O to the SB16 and the 8237 is the
-suspect). Then a few menu to race switches: no black menu.
-
-## Block 0b: Second Reality's key (10 minutes, unattended)
-
-At 100.2 MHz the loader decrypts with a wrong key (cache/sr-ref/README.txt has the
-mechanism and QEMU's reference). Capture the CPU's writes to linear 0xBE88-0xC1A0
-(0BD1:0178-0490, stage 1's area; low memory is in UltraRAM, so through the `cpu`
-probe set, not /dev/mem) from SECOND's start to the hang, and compare them with
-cache/sr-ref/loader_0bd1_after_120k_steps.bin. The first wrong word gives the
-iteration; then trace that step's trap frames (an extra or missing INT 1, a wrong
-AX). A store-queue race, a trap lost to an interrupt and a handler patching its
-return are ruled out in simulation (z486 patch 0028).
 
 ## Block 1: does it work? (10 minutes, unattended)
 

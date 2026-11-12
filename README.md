@@ -32,9 +32,9 @@ kept as patch series in `scripts/patches/`. See [Credits](#credits).
 ## Known issues
 
 - Second Reality hangs at the start of its loader at 100.2 MHz (it runs at
-  85.9 MHz).
-- POD with sound runs at about 5 frames per second in a race: its sound mixer
-  and the sound driver take much of the CPU.
+  85.9 MHz): z486's instruction cache keeps a stale dword after code that
+  decrypts the next cache line.
+- POD with sound runs at about 6 frames per second in a race.
 - Disks and the CD-ROM work by PIO; there is no bus-master DMA yet
   (docs/IDE-DMA.md), so disk-heavy work under Windows is slow.
 - No MMX and no CMPXCHG8B, so software that needs a Pentium MMX or Windows
