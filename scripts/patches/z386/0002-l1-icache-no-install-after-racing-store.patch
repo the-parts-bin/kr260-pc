@@ -1,0 +1,60 @@
+l1_icache: do not install a line that a store raced during its fill
+
+The fill reads memory while stores to the same line can still be on their
+way; those are merged from the patch queue, which keeps only three dwords.
+Code that decrypts the line after it (Second Reality's loader) stores more
+than that during one fill, the oldest store drops out of the queue before
+its beat arrives, and the line is installed with memory's old word. Now a
+fill that a store or invalidate to its line meets, or whose line loses a
+patch-queue entry, delivers its line but does not install it.
+
+The same change as z486 patch 0030; this repository's z386 (rtl/cpu/z386)
+has it too, and sim's z386-l1diff compares the two (20M cycles, 0 differences).
+
+diff -ruN a/l1_icache.sv b/l1_icache.sv
+--- a/l1_icache.sv	2026-11-12 22:16:03.796061875 +0100
++++ b/l1_icache.sv	2026-11-12 22:16:03.796831702 +0100
+@@ -281,6 +281,15 @@
+                            !req_uncacheable_r && lookup_hit;
+ logic [PATCHQ_DEPTH-1:0] patchq_snoop_match;
+ logic patchq_snoop_hit;
++// A store or invalidate hit the line while it was being filled, or the patch
++// queue dropped a store to it: memory may have returned an older word than the
++// store, and the queue no longer holds the store to merge in. Deliver the line
++// but do not install it; the next fetch refills it from memory.
++reg  fill_snooped_r;
++wire fill_snoop_now = snoop_valid_r && (snoop_set_r == fill_set) && (snoop_tag_r == fill_tag);
++wire patchq_evicts_fill_line = snoop_valid_r && snoop_patch_r && !patchq_snoop_hit &&
++                               patchq_valid[patchq_head] &&
++                               line_match_dw(patchq_addr[patchq_head], fill_tag, fill_set);
+ logic [31:0] fill_word_next;
+ logic [127:0] fill_line_base;
+ logic [127:0] fill_line_next;
+@@ -483,11 +492,14 @@
+                     fill_count <= {WORD_OFFSET_BITS{1'b0}};
+                     fill_line <= 128'h0;
+                     fill_requested <= 1'b0;
++                    fill_snooped_r <= 1'b0;
+                     state <= S_FILL;
+                 end
+             end
+ 
+             S_FILL: begin
++                if (fill_snoop_now || patchq_evicts_fill_line)
++                    fill_snooped_r <= 1'b1;
+                 if (!fill_requested && !mem_valid_r && !mem_busy) begin
+                     mem_valid_r <= 1'b1;
+                     mem_addr_r <= {req_addr_r[31:4], 4'b0000};
+@@ -499,8 +511,10 @@
+                     fill_line <= fill_line_next;
+ 
+                     if (fill_count == {WORD_OFFSET_BITS{1'b1}}) begin
+-                        write_cache_line(fill_way, fill_set, fill_line_next);
+-                        write_cache_tag(fill_way, fill_set, fill_tag);
++                        if (!fill_snooped_r && !fill_snoop_now && !patchq_evicts_fill_line) begin
++                            write_cache_line(fill_way, fill_set, fill_line_next);
++                            write_cache_tag(fill_way, fill_set, fill_tag);
++                        end
+                         line_r <= fill_line_next;
+                         resp_valid_r <= 1'b1;
+                         // Only write_cache_tag (above) sets valid for fill_way.

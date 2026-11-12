@@ -1,0 +1,184 @@
+l1_icache: do not install a line that a store raced during its fill
+
+Second Reality's hang at 100.2 MHz. Its loader's XOR loop at 0BD1:0288-028F
+ends at a 16-byte line's end, decrypts the words of the next line and falls
+into them. The prefetcher asks for that line while the loop runs, so the fill
+reads memory while the loop's stores to the same line are still on their way.
+Those stores are merged in from the patch queue, but the queue keeps only three
+dwords, and the loop's next stores (to the rest of the line and the line
+after) push the older ones out before their beat arrives: the fill installs
+the line with memory's old word, and every later fetch hits it. On the board
+the CPU ran the old 14h at 029C 22 us after writing B8h there.
+
+Now a fill that a store or invalidate to its line meets, or whose line loses
+a patch-queue entry, delivers its line to the prefetcher but does not install
+it; the next fetch refills from memory, which has the stores by then. Only
+code that writes the line it is about to run pays the extra fill.
+
+New test smc_decrypt_next_line: the loop shape at a line's end, four passes.
+It failed on both CPUs at +mem_latency=50 and 60 (and ran away at 30 with
++mem_beat_gap=2); it passes now at latencies 0-100 and beat gaps 1-5. Both
+suites pass (157/157 each).
+
+diff -ruN a/l1_icache.sv b/l1_icache.sv
+--- a/l1_icache.sv	2026-11-12 22:12:07.281250386 +0100
++++ b/l1_icache.sv	2026-11-12 22:12:07.282366772 +0100
+@@ -73,6 +73,11 @@
+ wire cpu_uncacheable = !cache_enable ||
+                       (ENABLE_SHARED_MAILBOX && (cpu_addr[31:13] == 19'h67));
+ reg  fill_uncached_r;                  // the current fill must not install
++// A store or invalidate hit the line while it was being filled, or the patch
++// queue dropped a store to it: memory may have returned an older word than the
++// store, and the queue no longer holds the store to merge in. Deliver the line
++// but do not install it; the next fetch refills it from memory.
++reg  fill_snooped_r;
+ 
+ `Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way0 [0:NUM_SETS-1];
+ `Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way1 [0:NUM_SETS-1];
+@@ -372,8 +377,13 @@
+ // both operations need the same way RAM for different lines, the fill may
+ // win: replacing the old tag also invalidates the snooped line.  Only a snoop
+ // targeting the line being filled must leave that fill uncached.
+-wire fill_install_allowed = !fill_uncached_r && !live_snoop_fill_conflict &&
++wire fill_install_allowed = !fill_uncached_r && !fill_snooped_r &&
++                            !live_snoop_fill_conflict &&
+                             !registered_snoop_fill_conflict;
++// a new patch-queue entry overwrites a valid one for the line being filled
++wire patchq_evicts_fill_line = (state == S_FILL) && snoop_valid_r && snoop_patch_r &&
++                               !patchq_snoop_hit && patchq_valid[patchq_head] &&
++                               line_match_dw(patchq_addr[patchq_head], fill_tag, fill_set);
+ wire data_fill_write = tag_fill_write && fill_install_allowed;
+ 
+ always_ff @(posedge clk) begin
+@@ -565,11 +575,14 @@
+                     fill_line <= 128'h0;
+                     fill_requested <= 1'b0;
+                     fill_uncached_r <= req_uncacheable_r;
++                    fill_snooped_r <= 1'b0;
+                     state <= S_FILL;
+                 end
+             end
+ 
+             S_FILL: begin
++                if (registered_snoop_fill_conflict || patchq_evicts_fill_line)
++                    fill_snooped_r <= 1'b1;
+                 if (!fill_requested && !mem_valid_r && !mem_busy) begin
+                     mem_valid_r <= 1'b1;
+                     mem_addr_r <= {req_addr_r[31:4], 4'b0000};
+@@ -606,4 +619,5 @@
+     end
+ end
+ 
++
+ endmodule
+diff -ruN a/tests/programs/smc_decrypt_next_line.asm b/tests/programs/smc_decrypt_next_line.asm
+--- a/tests/programs/smc_decrypt_next_line.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/smc_decrypt_next_line.asm	2026-11-12 22:12:07.283470184 +0100
+@@ -0,0 +1,86 @@
++; smc_decrypt_next_line.asm - a loop that decrypts the line after it, then runs it
++;
++; Second Reality's loader at 100.2 MHz: an unstepped XOR loop that ends at the
++; end of a 16-byte line (0288-028F) decrypts the words from the next line on
++; (0290, 0292, ...) and falls through into them. The CPU ran the old byte at
++; 029C (14h, ADC AL,imm8) 22 us after the loop had written the new one (B8h,
++; MOV AX,imm16): the instruction cache kept a stale dword of that line. Here:
++; the same loop shape at a line's end, the region after it encrypted, the
++; decrypted code a run of MOV AX/ADD AX that a stale byte would derail. Cold
++; and warm passes, the encryption redone each pass through the same stores.
++;
++; Results: port 0xE0 status, port 0xE4: pass number and AX.
++
++BITS 16
++org 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++WORDS       equ 64
++
++start:
++    cli
++    cld
++    mov ax, cs
++    mov ds, ax
++    mov es, ax
++    xor ax, ax
++    mov ss, ax
++    mov sp, 0x7000
++    mov byte [pass], 0
++again:
++    ; encrypt the region: region = plain XOR 5A3Ch (word-wise)
++    mov si, plain
++    mov di, region
++    mov cx, WORDS
++.enc:
++    lodsw
++    xor ax, 0x5a3c
++    stosw
++    loop .enc
++    ; flush anything prefetched, then run the decryptor that falls into region
++    jmp short decrypt
++
++    align 16
++    times (16 - (dec_end - dec_start) % 16) % 16 nop
++decrypt:
++dec_start:
++    mov bx, region
++    mov ax, 0x5a3c
++    mov cx, WORDS
++.l: xor [bx], ax
++    add bx, 2
++    dec cx
++    jnz .l
++dec_end:
++region:                                 ; = the next line's start
++    times WORDS*2 db 0x90
++
++after:
++    cmp ax, 0x1234 + 0x0101 * 8
++    jne fail
++    inc byte [pass]
++    cmp byte [pass], 4
++    jb again
++    mov al, 0x01
++    out STATUS_PORT, al
++    hlt
++fail:
++    mov dl, [pass]
++    shl edx, 16
++    mov dx, ax
++    mov eax, edx
++    out DATA_PORT, eax
++    mov al, 0xFF
++    out STATUS_PORT, al
++    hlt
++
++pass: db 0
++    align 2
++plain:
++    mov ax, 0x1234                      ; B8 34 12: a stale B8 would be a 2-byte op
++%rep 8
++    add ax, 0x0101                      ; 05 01 01
++%endrep
++    jmp near after - region + plain     ; E9: relative, right once in region
++    times WORDS*2 - ($ - plain) db 0x90
+diff -ruN a/tests/programs/smc_decrypt_next_line.json b/tests/programs/smc_decrypt_next_line.json
+--- a/tests/programs/smc_decrypt_next_line.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/smc_decrypt_next_line.json	2026-11-12 22:12:07.283504976 +0100
+@@ -0,0 +1,17 @@
++{
++  "asm": "smc_decrypt_next_line.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "cycles": 2000000,
++  "page_tables": []
++}

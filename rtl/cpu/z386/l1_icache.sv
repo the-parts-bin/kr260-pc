@@ -287,6 +287,16 @@ wire lookup_read_hit_now = (state == S_LOOKUP) && req_valid_r &&
                            !req_uncacheable_r && lookup_hit;
 logic [PATCHQ_DEPTH-1:0] patchq_snoop_match;
 logic patchq_snoop_hit;
+// A store or invalidate hit the line while it was being filled, or the patch
+// queue dropped a store to it: memory may have returned an older word than the
+// store, and the queue no longer holds the store to merge in. Deliver the line
+// but do not install it; the next fetch refills it from memory (z486 patch
+// 0030, Second Reality's loader).
+reg  fill_snooped_r;
+wire fill_snoop_now = snoop_valid_r && (snoop_set_r == fill_set) && (snoop_tag_r == fill_tag);
+wire patchq_evicts_fill_line = snoop_valid_r && snoop_patch_r && !patchq_snoop_hit &&
+                               patchq_valid[patchq_head] &&
+                               line_match_dw(patchq_addr[patchq_head], fill_tag, fill_set);
 logic [31:0] fill_word_next;
 logic [127:0] fill_line_base;
 logic [127:0] fill_line_next;
@@ -552,11 +562,14 @@ always_ff @(posedge clk) begin
                     fill_count <= {WORD_OFFSET_BITS{1'b0}};
                     fill_line <= 128'h0;
                     fill_requested <= 1'b0;
+                    fill_snooped_r <= 1'b0;
                     state <= S_FILL;
                 end
             end
 
             S_FILL: begin
+                if (fill_snoop_now || patchq_evicts_fill_line)
+                    fill_snooped_r <= 1'b1;
                 if (!fill_requested && !mem_valid_r && !mem_busy) begin
                     mem_valid_r <= 1'b1;
                     mem_addr_r <= {req_addr_r[31:4], 4'b0000};
@@ -568,8 +581,10 @@ always_ff @(posedge clk) begin
                     fill_line <= fill_line_next;
 
                     if (fill_count == {WORD_OFFSET_BITS{1'b1}}) begin
-                        write_cache_line(fill_way, fill_set, fill_line_next);
-                        write_cache_tag(fill_way, fill_set, fill_tag);
+                        if (!fill_snooped_r && !fill_snoop_now && !patchq_evicts_fill_line) begin
+                            write_cache_line(fill_way, fill_set, fill_line_next);
+                            write_cache_tag(fill_way, fill_set, fill_tag);
+                        end
                         line_r <= fill_line_next;
                         resp_valid_r <= 1'b1;
                         // Only write_cache_tag (above) sets valid for fill_way.

@@ -24,7 +24,7 @@ ROM collection and go only into the board image the user builds.
 
 80386 core built around the original Intel microcode. RTL is Apache-2.0; ucode/PLA hex files are not covered by that licence.
 
-- **z386**: <https://github.com/nand2mario/z386.git>, commit `b8cd03f807af`; our changes: `scripts/patches/z386/` (1 patch)
+- **z386**: <https://github.com/nand2mario/z386.git>, commit `b8cd03f807af`; our changes: `scripts/patches/z386/` (2 patches)
 
 Verilator (LGPL-3.0/Artistic-2.0), a newer release than the distribution's 5.032, which fails on z386 (an internal error in V3Delayed); built into cache/verilator/install by sim/Makefile (VERILATOR_NEW)
 
@@ -37,7 +37,7 @@ SingleStepTests 80386 (MIT): real-mode captures from a 386EX, and nand2mario's p
 
 80486 core with x87 (successor of z386). Same licence split.
 
-- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (29 patches)
+- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (30 patches)
 
 zSST: the Voodoo Graphics (SST-1) in SystemVerilog (Apache-2.0), and the memory bridge of its first board, z486 XL (Apache-2.0)
 
