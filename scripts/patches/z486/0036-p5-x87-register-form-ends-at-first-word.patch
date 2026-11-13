@@ -1,0 +1,55 @@
+p5: a register-form x87 instruction ends at its overlay's first word
+
+The register-form overlay (9D1, 9D2) posts the instruction to the x87 at
+issue; its first word falls back to the original routine when the direct
+path is not taken (the second is that jump's delay slot), and otherwise the
+second word only retires it. On the Pentium-like CPU a synthetic RNI
+(x87_reg_rni, as the folded Jcc's and the direct load's) now ends an
+instruction that went direct at the first word, so register-form x87
+instructions issue one a clock instead of every three or so; a fallback is
+unchanged. No microcode change; the 486 build is unchanged. The term leaves
+uc_exec out, as the ROM word's own RNI does, to keep the stall out of
+i_rni's cone.
+
+FXCH 3 to 1 clock (x87_timing), dependent FADD/FMUL three clocks apart
+(the x87 unit's latency), POD's vertex loop (x87_pod_loop_timing) 64 to 53
+clocks a pass. Both suites 159/159; 1000 random chains agree with the 486
+build.
+
+diff -ruN a/microsequencer.sv b/microsequencer.sv
+--- a/microsequencer.sv	2026-11-13 16:04:29.680419482 +0100
++++ b/microsequencer.sv	2026-11-13 16:04:29.682509867 +0100
+@@ -63,6 +63,7 @@
+     input  logic        jcc_fold_active,      // a folded Jcc supplies a synthetic RNI
+     input  logic        branch_ustep_rni,     // a hardwired branch supplies a synthetic RNI
+     input  logic        load_wb_retire,       // a direct-load hit supplies a synthetic RNI
++    input  logic        x87_reg_rni,          // P5: an x87 register form went direct (its first word ends it)
+     output logic        i_rni,                // the executing word ends the instruction
+     output logic        i_rni_delay,          // the RNI delay slot is executing
+     output logic        i_rni_delay_ea,       // low-fanout copy for the D2 EA bypass
+@@ -124,7 +125,7 @@
+                  !jump_taken_prev) ||
+                 ((uc_opcode == 3'b001) && jump_taken_prev);
+ assign i_rni = rni_base || jcc_fold_active || branch_ustep_rni ||
+-               load_wb_retire;
++               load_wb_retire || x87_reg_rni;
+ 
+ seq_redirect_t exec_redirect;
+ 
+diff -ruN a/z486.sv b/z486.sv
+--- a/z486.sv	2026-11-13 16:04:29.681391056 +0100
++++ b/z486.sv	2026-11-13 16:04:29.682567606 +0100
+@@ -2629,6 +2629,13 @@
+     .jcc_fold_active(jcc_fold_active),
+     .branch_ustep_rni(branch_ustep_rni),
+     .load_wb_retire(direct_wb_retire),
++    // P5: a register-form x87 instruction that went to the x87 unit directly
++    // ends at its overlay's first word (the second only retires it); one that
++    // did not go direct falls back from that word as before
++    // (no uc_exec here, as in the ROM word's own RNI: i_rni's users qualify
++    // it, and the stall stays out of this cone)
++    .x87_reg_rni((P5 != 0) && i_first && x87_direct_reg_taken &&
++                 (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     .i_rni(i_rni_raw),
+     .i_rni_delay(i_rni_delay),
+     .i_rni_delay_ea(i_rni_delay_ea),
