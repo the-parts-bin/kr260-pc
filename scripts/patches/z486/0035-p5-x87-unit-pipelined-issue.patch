@@ -1,0 +1,569 @@
+p5 x87: the new unit, register arithmetic and loads issued in a pipeline
+
+The P5 build's x87 (FAST) gets the unit of docs/FPU-P5.md phase 1, inside
+x87_control behind its command interface (no change on z486's integer
+side). Register FADD/FSUB/FSUBR/FMUL in all forms, FLD ST(i), FXCH and the
+direct loads (FLD m32/m64, FILD m16/m32) are taken into a four-entry queue
+with masked exceptions (queue_safe) and issued from its head, one a clock,
+in order: arithmetic into x87_p5_pipe (patch 0034), the others into a delay
+line of the same three clocks, so results are written back in order three
+clocks after issue, as the core's completion does (the value and its tag,
+C1 from the rounding or 0 for a push, PE). TOP, the tags of pushes and
+pops and FXCH's map swap (patch 0032) happen at issue; a scoreboard per
+physical row holds an instruction whose source is still in flight, with a
+bypass from the writeback, so dependent arithmetic is three clocks apart
+and independent arithmetic one. The stack RAM gets two combinational read
+ports for the unit; its writeback uses port A and a third tag port.
+
+What the unit cannot do (a stack fault, an operand that is not normal, a
+load that is not a normal number) is replayed into the core as an ordinary
+command once the unit is empty: register forms through the command path,
+loads through the direct-operand registers. Every other command, and every
+other direct operand, waits until the unit is empty. Control's top,
+tag_word, rmap and status_flags are the only copy of the state, so nothing
+is copied between the two. The FXCH hold of patch 0032 is no longer used.
+A simulation check compares the unit's decode of the arithmetic forms with
+x87_command_decode on every issue (+trace_p5 prints the unit's work).
+
+x87_pod_loop_timing had dropped POD's first FILD (a disassembly two bytes
+off), which left the stack shrinking and faulting each pass; it now has
+the loop's three FILDs over a four-value row. Measured on it: 94 clocks a
+pass before, 64 now.
+
+Both suites 159/159; 800 random chains (kr260-pc's scripts/x87_chains.py)
+agree with the 486 build.
+
+diff -ruN a/boards/common/rtl_sources.f b/boards/common/rtl_sources.f
+--- a/boards/common/rtl_sources.f	2026-11-13 15:31:05.908747952 +0100
++++ b/boards/common/rtl_sources.f	2026-11-13 15:31:05.912854234 +0100
+@@ -29,6 +29,7 @@
+ x87/x87_ucode_rom.sv
+ x87/x87_sequencer.sv
+ x87/x87_executor.sv
++x87/x87_p5_pipe.sv
+ x87/x87_transfer_fifo.sv
+ x87/x87_stack_mem.sv
+ x87/x87_command_rom.sv
+diff -ruN a/tests/Makefile b/tests/Makefile
+--- a/tests/Makefile	2026-11-13 15:31:05.907977807 +0100
++++ b/tests/Makefile	2026-11-13 15:31:05.911805657 +0100
+@@ -28,6 +28,7 @@
+ 			$(X87_DIR)/x87_ucode_rom.sv \
+ 			$(X87_DIR)/x87_sequencer.sv \
+ 			$(X87_DIR)/x87_executor.sv \
++			$(X87_DIR)/x87_p5_pipe.sv \
+ 			$(X87_DIR)/x87_transfer_fifo.sv \
+ 			$(X87_DIR)/x87_stack_mem.sv \
+ 			$(X87_DIR)/x87_command_rom.sv \
+diff -ruN a/tests/programs/x87_pod_loop_timing.asm b/tests/programs/x87_pod_loop_timing.asm
+--- a/tests/programs/x87_pod_loop_timing.asm	2026-11-13 15:31:05.909949265 +0100
++++ b/tests/programs/x87_pod_loop_timing.asm	2026-11-13 15:31:05.913957694 +0100
+@@ -1,4 +1,5 @@
+-; x87_pod_loop_timing.asm - clocks of POD's vertex loop (004E1771) and its float-to-int store, by RDTSC, in flat 32-bit protected mode
++; x87_pod_loop_timing.asm - clocks of POD's vertex loop (004E1771: three FILDs, a 4-value
++; matrix row underneath; the stack balanced) and its float-to-int store, by RDTSC, in flat 32-bit protected mode
+ ; (the direct paths and fast loads want it): each test twice, the second count
+ ; (a warm cache) to the data port. Not a pass or fail test.
+ BITS 16
+@@ -47,13 +48,13 @@
+     fld dword [v + BASE]
+     fld dword [v + BASE]
+     fld dword [v + BASE]
+-    fld dword [v + BASE]
+     ; POD 004E1771: 16 passes of the transform, ESI the vertices, EDI the out
+ %macro PODLOOP 0
+     mov esi, verts + BASE
+     mov edi, outv + BASE
+     mov ecx, 16
+-%%l: fild dword [esi+0x4]
++%%l: fild dword [esi]
++    fild dword [esi+0x4]
+     fild dword [esi+0x8]
+     fxch st2
+     fmul st0, st5
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 15:31:05.906113942 +0100
++++ b/x87/x87_control.sv	2026-11-13 15:31:05.911134238 +0100
+@@ -95,6 +95,9 @@
+ logic  [2:0] tag_b_index;
+ logic  [1:0] tag_b_value;
+ logic  [1:0] tag_pop_count;
++logic        tag_c_we;                 // the P5 unit's writeback
++logic  [2:0] tag_c_index;
++logic  [1:0] tag_c_value;
+ logic        command_pending;          // Command ROM and stack RAM return next cycle.
+ logic [10:0] command_fop;              // FOP retained through dispatch and status policy.
+ x87_command_decode_t command_decode;   // Synchronous generated command descriptor.
+@@ -600,6 +603,14 @@
+     end
+ endtask
+ 
++task automatic set_tag_c(input logic [2:0] index, input logic [1:0] value);
++    begin
++        tag_c_we = 1'b1;
++        tag_c_index = index;
++        tag_c_value = value;
++    end
++endtask
++
+ task automatic set_tag_b(input logic [2:0] index, input logic [1:0] value);
+     begin
+         // synthesis translate_off
+@@ -854,15 +865,81 @@
+ logic        fxch_q_valid;
+ logic [10:0] fxch_q_fop;
+ logic  [2:0] rmap [8];
+-wire cmd_is_fxch = FAST && (cmd_fop[10:3] == 8'h39);   // D9 C8+i
++
++// ---- The P5 x87 unit (FAST; docs/FPU-P5.md phase 1) ----
++// Register FADD/FSUB/FSUBR/FMUL (all forms), FLD ST(i), FXCH and the direct
++// loads (FLD m32/m64, FILD m16/m32) are taken into a four-entry queue (p5q)
++// with masked exceptions (queue_safe) and issued from its head, one a clock,
++// in order: arithmetic into x87_p5_pipe, the others into a delay line of the
++// same three clocks, so every result is written back in order three clocks
++// after its issue (the stack, its tag, C1 and PE). Stack effects (TOP, the
++// tags of pushes and pops, FXCH's map swap) happen at issue; a scoreboard
++// (p5_pend, per physical row) holds an instruction whose source is still in
++// flight, with a bypass from the writeback. An instruction the unit cannot
++// do (a stack fault, an operand that is not normal) is replayed into the
++// core as an ordinary command once the unit is empty; any other command
++// waits until the unit is empty. Control's top, tag_word, rmap and
++// status_flags are the only copy of the state.
++localparam logic [2:0] PK_NONE = 3'd0, PK_ARITH = 3'd1, PK_FLDST = 3'd2, PK_FXCH = 3'd3,
++                       PK_LDM32 = 3'd4, PK_LDM64 = 3'd5, PK_LDI16 = 3'd6, PK_LDI32 = 3'd7;
++function automatic logic [2:0] p5_kind_reg(input logic [10:0] fop);
++    if (fop[7:6] != 2'b11)
++        return PK_NONE;
++    if (((fop[10:8] == 3'b000) || (fop[10:8] == 3'b100) || (fop[10:8] == 3'b110)) &&
++        ((fop[5:3] == 3'd0) || (fop[5:3] == 3'd1) || (fop[5:3] == 3'd4) || (fop[5:3] == 3'd5)))
++        return PK_ARITH;
++    if (fop[10:3] == 8'h38)
++        return PK_FLDST;
++    if (fop[10:3] == 8'h39)
++        return PK_FXCH;
++    return PK_NONE;
++endfunction
++function automatic logic [2:0] p5_kind_mem(input logic [10:0] fop);
++    if ((fop[7:6] == 2'b11) || (fop[5:3] != 3'd0))
++        return PK_NONE;
++    case (fop[10:8])
++        3'b001: return PK_LDM32;
++        3'b101: return PK_LDM64;
++        3'b011: return PK_LDI32;
++        3'b111: return PK_LDI16;
++        default: return PK_NONE;
++    endcase
++endfunction
++logic [10:0] p5q_fop  [4];
++logic [31:0] p5q_lo   [4];
++logic [31:0] p5q_hi   [4];
++logic  [2:0] p5q_kind [4];
++logic  [1:0] p5q_head;
++logic  [2:0] p5q_count;
++logic  [7:0] p5_pend;                   // a result in flight for this physical row
++// the delay line: [1] issued a clock ago ... [3] the writeback
++logic        p5_dl_valid [4];
++logic        p5_dl_write [4];
++logic        p5_dl_arith [4];
++logic  [2:0] p5_dl_phys  [4];
++logic [79:0] p5_dl_raw   [4];
++logic        p5_replay_valid;           // the head is replayed as a command
++logic        p5_dreplay;                // ...a load, through the direct registers
++logic [79:0] p5_prf_c, p5_prf_d;
++wire  [2:0]  p5_kind_cmd = FAST ? p5_kind_reg(cmd_fop) : PK_NONE;
++wire  [2:0]  p5_kind_direct = FAST ? p5_kind_mem(direct_m32_fop) : PK_NONE;
++wire         p5_cmd_elig = (p5_kind_cmd != PK_NONE) && queue_safe;
++wire         p5_inflight = p5_dl_valid[1] || p5_dl_valid[2] || p5_dl_valid[3];
++wire         p5_empty = (p5q_count == 3'd0) && !p5_inflight;
++// the core may take a command: the unit empty, or the command is the
++// unit's own replay (older than what is left in the queue)
++wire         p5_ctl_ok = !FAST || (!p5_inflight && ((p5q_count == 3'd0) || p5_replay_valid || p5_dreplay));
++wire cmd_is_fxch = 1'b0;   // (the P5 unit takes FXCH; was D9 C8+i for the hold)
+ wire [2:0] fxch_q_row = top + fxch_q_fop[2:0];
+ wire fxch_q_fault = (tag_word[top*2 +: 2] == 2'b11) || (tag_word[fxch_q_row*2 +: 2] == 2'b11);
+ wire core_cmd_direct = direct_m32_pending;
+ // (an FXCH bound for the hold never takes the ordinary path as well)
+-wire cmd_fxch_held = cmd_is_fxch && queue_safe;
+-wire core_cmd_valid = core_cmd_direct ||
+-                      (fxch_q_valid ? fxch_q_fault : (cmd_valid && !cmd_fxch_held));
++// (the P5 unit takes FXCH now: the hold is no longer used)
++wire cmd_fxch_held = 1'b0;
++wire core_cmd_valid = core_cmd_direct || p5_replay_valid ||
++                      (fxch_q_valid ? fxch_q_fault : (cmd_valid && !cmd_fxch_held && !p5_cmd_elig));
+ wire [10:0] core_cmd_fop = core_cmd_direct ? direct_m32_fop_r :
++                           p5_replay_valid ? p5q_fop[p5q_head] :
+                            fxch_q_valid ? fxch_q_fop : cmd_fop;
+ // The rows a new command reads (port A ST0, port B its ST(i) or ST1)
+ wire [2:0] cmd_row_b = ((fop_decode_key(core_cmd_fop) == 11'h530) ||
+@@ -889,6 +966,7 @@
+                    (transfer_count == 2'd0) &&
+                    !tx_done_pending &&
+                    !command_pending && (!stack_write_a || stack_write_fwd_ok) && !stack_write_b &&
++                   p5_ctl_ok &&
+                    !push_pending &&
+                    (!memory_math_pending || restartable_rx_command) &&
+                    !store_pending && !bcd_convert_pending && !bcd_load_pending &&
+@@ -904,7 +982,9 @@
+ // Direct memory commands remain ordered ahead of later bridge commands. Only
+ // masked-exception mode permits capture while a predecessor is still active.
+ assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
+-                          !fxch_q_valid;
++                          !fxch_q_valid &&
++                          ((p5_kind_direct != PK_NONE) ? (p5q_count != 3'd4) : p5_empty);
++wire p5_take_direct = direct_m32_valid && direct_m32_ready && (p5_kind_direct != PK_NONE);
+ wire fxch_q_take = cmd_valid && cmd_is_fxch && !fxch_q_valid && !direct_m32_pending &&
+                    !direct_hi_pending && queue_safe;
+ // The core idle but for a stack write still in flight (core_cmd_ready
+@@ -919,8 +999,142 @@
+                   (fscale_phase == FSCALE_IDLE) && (logexp_phase == LOGEXP_IDLE) &&
+                   !poly_active && !read_resp_valid && !direct_m32_pending && !direct_hi_pending;
+ wire fxch_q_apply = fxch_q_valid && !fxch_q_fault && core_quiet;
++
++// ---- The P5 unit: the head of the queue, and the writeback ----
++wire [10:0] p5h_fop    = p5q_fop[p5q_head];
++wire  [2:0] p5h_kind   = p5q_kind[p5q_head];
++wire [31:0] p5h_lo     = p5q_lo[p5q_head];
++wire [31:0] p5h_hi     = p5q_hi[p5q_head];
++wire  [2:0] p5h_row0   = top;
++wire  [2:0] p5h_rowi   = top + p5h_fop[2:0];
++wire  [2:0] p5h_newtop = top - 3'd1;
++wire  [2:0] p5h_phys0  = rmap[p5h_row0];
++wire  [2:0] p5h_physi  = rmap[p5h_rowi];
++// the writeback this clock: the instruction issued three clocks ago
++wire        p5_wb       = p5_dl_valid[3];
++wire        p5_wb_write = p5_dl_valid[3] && p5_dl_write[3];
++wire  [2:0] p5_wb_phys  = p5_dl_phys[3];
++x87_reg_t   p5_pipe_result;
++logic       p5_pipe_valid, p5_pipe_inexact, p5_pipe_rup;
++wire [79:0] p5_wb_raw = p5_dl_arith[3] ? x87_to_m80(p5_pipe_result) : p5_dl_raw[3];
++logic [2:0] p5_wb_row;                  // the row now holding that physical row
++always_comb begin
++    p5_wb_row = 3'd0;
++    for (int r = 0; r < 8; r++)
++        if (rmap[r] == p5_wb_phys)
++            p5_wb_row = 3'(r);
++end
++// the head's operands, with the bypass from the writeback
++wire        p5_byp0  = p5_wb_write && (p5_wb_phys == p5h_phys0);
++wire        p5_bypi  = p5_wb_write && (p5_wb_phys == p5h_physi);
++wire [79:0] p5h_raw0 = p5_byp0 ? p5_wb_raw : p5_prf_c;
++wire [79:0] p5h_rawi = p5_bypi ? p5_wb_raw : p5_prf_d;
++wire        p5h_ready0 = !p5_pend[p5h_phys0] || p5_byp0;
++wire        p5h_readyi = !p5_pend[p5h_physi] || p5_bypi;
++x87_reg_t   p5h_op0, p5h_opi;
++assign p5h_op0 = x87_from_m80(p5h_raw0);
++assign p5h_opi = x87_from_m80(p5h_rawi);
++wire        p5h_empty0 = tag_word[p5h_row0*2 +: 2] == 2'b11;
++wire        p5h_emptyi = tag_word[p5h_rowi*2 +: 2] == 2'b11;
++wire        p5h_full   = tag_word[p5h_newtop*2 +: 2] != 2'b11;
++// register arithmetic (as x87_command_decode has it; checked in simulation)
++wire        p5h_dest_sti = p5h_fop[10];                    // DC, DE: ST(i) <- ...
++wire        p5h_pop      = p5h_fop[10:8] == 3'b110;        // DE: and pop
++wire        p5h_rev      = p5h_fop[5:3] == 3'd5;           // ST(i) op ST(0)
++wire  [1:0] p5h_op       = (p5h_fop[5:3] == 3'd0) ? 2'd0 : (p5h_fop[5:3] == 3'd1) ? 2'd2 : 2'd1;
++wire  [2:0] p5h_dest_row = p5h_dest_sti ? p5h_rowi : p5h_row0;
++// a load's value (the core's one-step conversions)
++logic [79:0] p5h_ld_raw;
++logic        p5h_ld_ok;
++always_comb begin
++    p5h_ld_raw = 80'h0;
++    p5h_ld_ok = 1'b1;
++    case (p5h_kind)
++        PK_LDM32: begin
++            p5h_ld_ok = m32_is_normal(p5h_lo);
++            p5h_ld_raw = normal_m32_to_m80(p5h_lo);
++        end
++        PK_LDM64: begin
++            p5h_ld_ok = m64_is_normal({p5h_hi, p5h_lo});
++            p5h_ld_raw = normal_m64_to_m80({p5h_hi, p5h_lo});
++        end
++        PK_LDI16: p5h_ld_raw = int32_to_m80({{16{p5h_lo[15]}}, p5h_lo[15:0]});
++        PK_LDI32: p5h_ld_raw = int32_to_m80(p5h_lo);
++        default: ;
++    endcase
++end
++// wait (a source in flight, or a tag write to FXCH's rows), and whether the
++// unit can do it at all (else it is replayed)
++logic p5h_wait, p5h_can;
++always_comb begin
++    p5h_wait = 1'b0;
++    p5h_can = 1'b0;
++    case (p5h_kind)
++        PK_ARITH: begin
++            p5h_wait = !p5h_ready0 || !p5h_readyi;
++            p5h_can = !p5h_empty0 && !p5h_emptyi &&
++                      (p5h_op0.class_id == X87_NORMAL) && (p5h_opi.class_id == X87_NORMAL);
++        end
++        PK_FLDST: begin
++            p5h_wait = !p5h_readyi;
++            p5h_can = !p5h_emptyi && !p5h_full;
++        end
++        PK_FXCH: begin
++            p5h_wait = p5_wb_write && ((p5_wb_row == p5h_row0) || (p5_wb_row == p5h_rowi));
++            p5h_can = !p5h_empty0 && !p5h_emptyi;
++        end
++        default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
++    endcase
++end
++wire p5_head   = FAST && (p5q_count != 3'd0) && !p5_replay_valid && !p5_dreplay &&
++                 core_quiet && !stack_write_a && !stack_write_b && !fxch_q_valid;
++wire p5_issue  = p5_head && !p5h_wait && p5h_can;
++wire p5_replay = p5_head && !p5h_wait && !p5h_can && !p5_inflight;
++
++// synthesis translate_off
++// The unit's decode of the arithmetic forms must be x87_command_decode's.
++`include "x87_command_decode.svh"
++always @(posedge clk) if (!reset && FAST && p5_issue && (p5h_kind == PK_ARITH)) begin
++    x87_command_decode_t d;
++    d = x87_command_decode_t'(x87_command_decode_word(fop_decode_key(p5h_fop)));
++    if ((d.dest_sti != p5h_dest_sti) || ((d.pop_count != 0) != p5h_pop) ||
++        (d.reverse_operands != p5h_rev) || d.compare || !d.write_result || !d.needs_sti ||
++        (d.exec_op != ((p5h_op == 2'd0) ? X87_ARITH_ADD : (p5h_op == 2'd1) ? X87_ARITH_SUB : X87_ARITH_MUL)))
++        $error("P5 unit: decode of %h differs from x87_command_decode", p5h_fop);
++end
++always @(posedge clk) if (!reset && FAST && $test$plusargs("trace_p5")) begin
++    if (p5_take_cmd || p5_take_direct)
++        $display("P5 %0t take %h n=%0d", $time, p5_take_cmd ? cmd_fop : direct_m32_fop, p5q_count);
++    if (p5_issue) $display("P5 %0t issue %h", $time, p5h_fop);
++    if (p5_replay) $display("P5 %0t replay %h can=%0d k=%0d e0=%0d ei=%0d c0=%0d ci=%0d top=%0d tags=%h r0=%h ri=%h",
++        $time, p5h_fop, p5h_can, p5h_kind, p5h_empty0, p5h_emptyi, p5h_op0.class_id, p5h_opi.class_id,
++        top, tag_word, p5h_raw0, p5h_rawi);
++    if (p5_wb) $display("P5 %0t wb phys %0d", $time, p5_wb_phys);
++    if (cmd_valid && cmd_ready && !p5_take_cmd) $display("P5 %0t core cmd %h", $time, cmd_fop);
++end
++// synthesis translate_on
++x87_p5_pipe #(.TW(1)) p5_pipe (
++    .clk(clk),
++    .reset(reset),
++    .go(p5_issue && (p5h_kind == PK_ARITH)),
++    .op(p5h_op),
++    .a(p5h_rev ? p5h_opi : p5h_op0),
++    .b(p5h_rev ? p5h_op0 : p5h_opi),
++    .precision_control(control_word[9:8]),
++    .rounding_mode(control_word[11:10]),
++    .tag_in(1'b0),
++    .valid(p5_pipe_valid),
++    .tag_out(),
++    .result(p5_pipe_result),
++    .inexact(p5_pipe_inexact),
++    .rounded_up(p5_pipe_rup)
++);
++wire p5_take_cmd = cmd_valid && p5_cmd_elig && (p5q_count != 3'd4) &&
++                   !direct_m32_pending && !direct_hi_pending && !fxch_q_valid;
+ assign cmd_ready = !direct_m32_pending && !direct_hi_pending && !fxch_q_valid &&
+-                   (cmd_fxch_held ? fxch_q_take : core_cmd_ready);
++                   (p5_cmd_elig ? (p5q_count != 3'd4) :
++                    cmd_fxch_held ? fxch_q_take :
++                    (core_cmd_ready && (!FAST || (p5_empty && !p5_replay_valid))));
+ assign word_in_ready = (rx_kind != RX_NONE) && transfer_push_ready;
+ assign read_req_ready = !read_resp_valid &&
+                         (!read_req_data_port ||
+@@ -1145,14 +1359,18 @@
+ 
+ x87_stack_mem stack_mem (
+     .clk(clk),
+-    .addr_a(FAST ? rmap[stack_port_addr_a] : stack_port_addr_a),
+-    .write_a(stack_write_a),
+-    .write_data_a(stack_write_data_a),
++    .addr_a(p5_wb_write ? p5_wb_phys : FAST ? rmap[stack_port_addr_a] : stack_port_addr_a),
++    .write_a(stack_write_a || p5_wb_write),
++    .write_data_a(p5_wb_write ? p5_wb_raw : stack_write_data_a),
+     .read_data_a(stack_ram_q_a),
+     .addr_b(FAST ? rmap[stack_port_addr_b] : stack_port_addr_b),
+     .write_b(stack_write_b),
+     .write_data_b(stack_write_data_b),
+-    .read_data_b(stack_ram_q_b)
++    .read_data_b(stack_ram_q_b),
++    .addr_c(p5h_phys0),
++    .read_data_c(p5_prf_c),
++    .addr_d(p5h_physi),
++    .read_data_d(p5_prf_d)
+ );
+ 
+ x87_logexp_rom logexp_rom (
+@@ -1250,6 +1468,9 @@
+     tag_b_index = 3'd0;
+     tag_b_value = 2'b00;
+     tag_pop_count = 2'd0;
++    tag_c_we = 1'b0;
++    tag_c_index = 3'd0;
++    tag_c_value = 2'b00;
+     if (reset) begin
+         control_word <= 16'h037f;
+         status_flags <= 16'h0000;
+@@ -1264,6 +1485,13 @@
+         stack_fwd_b <= 1'b0;
+         for (int r = 0; r < 8; r++)
+             rmap[r] <= 3'(r);
++        p5q_head <= 2'd0;
++        p5q_count <= 3'd0;
++        p5_pend <= 8'h00;
++        for (int k = 1; k < 4; k++)
++            p5_dl_valid[k] <= 1'b0;
++        p5_replay_valid <= 1'b0;
++        p5_dreplay <= 1'b0;
+         direct_m32_fop_r <= 11'h000;
+         direct_m32_data_r <= 32'h0;
+         direct_m64_r <= 1'b0;
+@@ -1399,6 +1627,107 @@
+         stack_write_b <= 1'b0;
+         pereq_release_hold <= {1'b0, pereq_release_hold[1]};
+ 
++        // ---- The P5 unit ----
++        if (FAST) begin
++            logic [1:0] tail;
++            logic       pop_head;
++            pop_head = 1'b0;
++            // the delay line moves on
++            for (int k = 3; k > 1; k--) begin
++                p5_dl_valid[k] <= p5_dl_valid[k-1];
++                p5_dl_write[k] <= p5_dl_write[k-1];
++                p5_dl_arith[k] <= p5_dl_arith[k-1];
++                p5_dl_phys[k]  <= p5_dl_phys[k-1];
++                p5_dl_raw[k]   <= p5_dl_raw[k-1];
++            end
++            p5_dl_valid[1] <= 1'b0;
++            // the writeback (as the core's completion: the value and its
++            // tag, C1 from the rounding, PE)
++            if (p5_wb) begin
++                if (p5_dl_write[3]) begin
++                    p5_pend[p5_wb_phys] <= 1'b0;
++                    set_tag_c(p5_wb_row, stack_tag_from_m80(p5_wb_raw));
++                end
++                status_flags[9] <= p5_dl_arith[3] && p5_pipe_rup;
++                if (p5_dl_arith[3] && p5_pipe_inexact)
++                    status_flags[5] <= 1'b1;
++            end
++            // into the queue
++            tail = p5q_head + p5q_count[1:0];
++            if (p5_take_cmd) begin
++                p5q_fop[tail] <= cmd_fop;
++                p5q_kind[tail] <= p5_kind_cmd;
++                p5q_lo[tail] <= 32'h0;
++                p5q_hi[tail] <= 32'h0;
++            end
++            if (p5_take_direct) begin
++                p5q_fop[tail] <= direct_m32_fop;
++                p5q_kind[tail] <= p5_kind_direct;
++                p5q_lo[tail] <= direct_m32_data;
++                p5q_hi[tail] <= direct_m64_hi;
++            end
++            // the head issues
++            if (p5_issue) begin
++                pop_head = 1'b1;
++                case (p5h_kind)
++                    PK_ARITH: begin
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b1;
++                        p5_dl_phys[1] <= rmap[p5h_dest_row];
++                        // (FADDP ST(0),ST(0) and its kin: the destination is popped)
++                        p5_dl_write[1] <= !(p5h_pop && (p5h_dest_row == top));
++                        if (!(p5h_pop && (p5h_dest_row == top)))
++                            p5_pend[rmap[p5h_dest_row]] <= 1'b1;
++                        if (p5h_pop) begin
++                            pop_tags(2'd1);
++                            top <= top + 3'd1;
++                        end
++                    end
++                    PK_FXCH: begin
++                        if (p5h_rowi != p5h_row0) begin
++                            rmap[p5h_row0] <= rmap[p5h_rowi];
++                            rmap[p5h_rowi] <= rmap[p5h_row0];
++                            set_tag_a(p5h_row0, tag_word[p5h_rowi*2 +: 2]);
++                            set_tag_b(p5h_rowi, tag_word[p5h_row0*2 +: 2]);
++                        end
++                    end
++                    default: begin                  // FLD ST(i) and the loads: a push
++                        top <= p5h_newtop;
++                        set_tag_a(p5h_newtop, 2'b00);   // (in use; exact at writeback)
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_write[1] <= 1'b1;
++                        p5_dl_phys[1] <= rmap[p5h_newtop];
++                        p5_dl_raw[1] <= (p5h_kind == PK_FLDST) ? p5h_rawi : p5h_ld_raw;
++                        p5_pend[rmap[p5h_newtop]] <= 1'b1;
++                    end
++                endcase
++            end
++            // the head is replayed into the core
++            if (p5_replay) begin
++                if (p5h_kind >= PK_LDM32) begin
++                    direct_m32_pending <= 1'b1;
++                    direct_m32_fop_r <= p5h_fop;
++                    direct_m32_data_r <= p5h_lo;
++                    direct_m64_r <= p5h_kind == PK_LDM64;
++                    direct_m64_hi_r <= p5h_hi;
++                    p5_dreplay <= 1'b1;
++                    pop_head = 1'b1;
++                end else begin
++                    p5_replay_valid <= 1'b1;
++                end
++            end
++            if (core_cmd_valid && core_cmd_ready && !core_cmd_direct && p5_replay_valid) begin
++                p5_replay_valid <= 1'b0;
++                pop_head = 1'b1;
++            end
++            if (core_cmd_valid && core_cmd_ready && core_cmd_direct && p5_dreplay)
++                p5_dreplay <= 1'b0;
++            if (pop_head)
++                p5q_head <= p5q_head + 2'd1;
++            p5q_count <= p5q_count + {2'b0, p5_take_cmd || p5_take_direct} - {2'b0, pop_head};
++        end
++
+         if (fxch_q_take) begin
+             fxch_q_valid <= 1'b1;
+             fxch_q_fop <= cmd_fop;
+@@ -1413,7 +1742,7 @@
+             end
+         end
+ 
+-        if (direct_m32_valid && direct_m32_ready) begin
++        if (direct_m32_valid && direct_m32_ready && !p5_take_direct) begin
+             direct_m32_pending <= 1'b1;
+             direct_m32_fop_r <= direct_m32_fop;
+             direct_m32_data_r <= direct_m32_data;
+@@ -3035,6 +3364,9 @@
+         logic [2:0] pop_second_row;
+         pop_second_row = top + 3'd1;
+         tag_next = tag_full_we ? tag_full_value : tag_word;
++        // (the P5 unit's writeback is older than its issue of this clock)
++        if (tag_c_we)
++            tag_next[tag_c_index*2 +: 2] = tag_c_value;
+         if (tag_a_we)
+             tag_next[tag_a_index*2 +: 2] = tag_a_value;
+         if (tag_b_we)
+diff -ruN a/x87/x87_stack_mem.sv b/x87/x87_stack_mem.sv
+--- a/x87/x87_stack_mem.sv	2026-11-13 15:31:05.907202183 +0100
++++ b/x87/x87_stack_mem.sv	2026-11-13 15:31:05.911187047 +0100
+@@ -14,7 +14,13 @@
+     input  logic [2:0]  addr_b,        // Concurrent ST(i) or state-stream row.
+     input  logic        write_b,       // Secondary FXCH/FRSTOR write port.
+     input  logic [79:0] write_data_b,
+-    output logic [79:0] read_data_b
++    output logic [79:0] read_data_b,
++
++    // The P5 unit's operand reads (combinational, physical rows)
++    input  logic  [2:0] addr_c,
++    output logic [79:0] read_data_c,
++    input  logic  [2:0] addr_d,
++    output logic [79:0] read_data_d
+ );
+ 
+ `ifdef Z486_USE_ALTERA_MEMORY
+@@ -75,10 +81,16 @@
+     .rden_b(1'b1)
+ );
+ 
++assign read_data_c = 80'h0;
++assign read_data_d = 80'h0;
++
+ `else
+ 
+ logic [79:0] mem [0:7];
+ 
++assign read_data_c = mem[addr_c];
++assign read_data_d = mem[addr_d];
++
+ always_ff @(posedge clk) begin
+     if (write_a) begin
+         mem[addr_a] <= write_data_a;
