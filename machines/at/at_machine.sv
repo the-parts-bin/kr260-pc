@@ -103,6 +103,12 @@ module at_machine #(
     parameter int LB_FIRST = 3,
     parameter int LB_NEXT = 2,
     parameter int LB_WRITE = 2,         // a write: zero wait states (posted)
+    // The PCI cards' cycles on the local bus keep the PCI bus's own clock
+    // and timing when the memory's differ (the PCI board's 66 MHz memory)
+    parameter real CARD_MHZ = LB_MHZ,
+    parameter int CARD_FIRST = LB_FIRST,
+    parameter int CARD_NEXT = LB_NEXT,
+    parameter int CARD_WRITE = LB_WRITE,
     // ISA Plug and Play (rtl/io/isapnp.sv) for the SB16 and the NE2000: their
     // descriptions from the host (load port 4000h), their activate bits
     // gating their decode
@@ -734,6 +740,14 @@ module at_machine #(
     logic        lb_tick;
     always_ff @(posedge clk)
         {lb_tick, lb_phase} <= {1'b0, lb_phase} + {1'b0, LB_INC};
+    // ... and the PCI cards' (CARD_MHZ)
+    localparam logic [31:0] CARD_INC = 32'(longint'(CARD_MHZ * 1e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] card_phase;
+    logic        card_tick;
+    always_ff @(posedge clk)
+        {card_tick, card_phase} <= {1'b0, card_phase} + {1'b0, CARD_INC};
+    logic        lb_card;               // the cycle is a card's: its clock
+    wire         lb_clk = lb_card ? card_tick : lb_tick;
 
     // The current sub-cycle: port, byte lane, strobes
     wire        sub_hi  = two ? second : address[0];
@@ -788,7 +802,7 @@ module at_machine #(
         dbg_cyc <= 0;
         wr_now <= 0;
         ram_ev <= 0;
-        if (lb_tick && lb_left != 0)
+        if (lb_clk && lb_left != 0)
             lb_left <= lb_left - 1'b1;
         if (cpu_rst) begin
             bs <= B_IDLE;
@@ -817,7 +831,9 @@ module at_machine #(
                         // The 386's or 486's own memory: the doubleword
                         // whole, in the local bus's time
                         wide <= 1;
-                        lb_left <= 4'(bus_write ? LB_WRITE : bus_next ? LB_NEXT : LB_FIRST);
+                        lb_card <= sel_card;
+                        lb_left <= sel_card ? 4'(bus_write ? CARD_WRITE : bus_next ? CARD_NEXT : CARD_FIRST) :
+                                              4'(bus_write ? LB_WRITE : bus_next ? LB_NEXT : LB_FIRST);
                         w_cnt <= 0;
                         if (sel_ram) begin
                             bs <= B_W;
@@ -876,7 +892,7 @@ module at_machine #(
                 end
             end
             B_WT:
-                if (lb_left == 0 || (lb_left == 1 && lb_tick)) begin
+                if (lb_left == 0 || (lb_left == 1 && lb_clk)) begin
                     bs <= B_DONE;
                     ready <= 1;
                     wide_ack <= 1;

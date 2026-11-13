@@ -116,7 +116,11 @@ module tb_at #(
 
     at_machine #(.OSC_DIV(OSC_DIV), .CPU(CPU), .CPU_MHZ(CPU_MHZ), .RAM_BYTES(RAM_BYTES), .EXT_KB(EXT_KB),
                  .DDR_KB(DDR_KB), .ET4000(ET4000), .S3(S3), .S3_MB(S3_MB), .LOCAL_BUS(LOCAL_BUS),
-                 .L2_SETS(L2_SETS), .PCI(PCI)) m (
+                 .L2_SETS(L2_SETS), .PCI(PCI),
+                 // the PCI board's memory bus as on the board (core/rtl/pc_core.v)
+                 .LB_MHZ(PCI ? 66.6667 : 33.0), .LB_FIRST(3), .LB_NEXT(PCI ? 1 : 2),
+                 .LB_WRITE(PCI ? 1 : 2), .CARD_MHZ(33.0), .CARD_FIRST(3), .CARD_NEXT(2),
+                 .CARD_WRITE(2)) m (
         .clk(clk), .rst(rst_q),
         .ld_we(ld_we), .ld_font(ld_font), .ld_addr({4'h0, ld_addr}), .ld_data(ld_data),
         .peek_addr(16'd0), .peek_data(),

@@ -468,19 +468,23 @@ module pc_core (
 `else
 `define PC_CPU_P5 1
 `endif
+    // The PCI board's memory bus: a Pentium board's (a 430HX with pipeline
+    // burst L2), 66 MHz, 3-1-1-1; the PCI cards at 33 MHz as before
+`define PC_PCI_BUS .LB_MHZ(66.6667), .LB_FIRST(3), .LB_NEXT(1), .LB_WRITE(1), \
+                   .CARD_MHZ(33.0), .CARD_FIRST(3), .CARD_NEXT(2), .CARD_WRITE(2)
     // The PCI board (docs/M7.md): 64 MB, all above 1 MB in DDR (and the
     // shadow RAM after it), the S3 Trio64V+ on its PCI bus (PC_PCI_ET: the
     // ET4000 on its ISA bus instead)
 `ifdef PC_PCI_ET
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .ET4000(1),
-                 .PCI(1), .P5(`PC_CPU_P5)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5), `PC_PCI_BUS) machine (
 `elsif PC_VOODOO
     // (PC_VOODOO: the Voodoo Graphics by the S3)
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
-                 .PCI(1), .P5(`PC_CPU_P5), .VOODOO(1)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5), `PC_PCI_BUS, .VOODOO(1)) machine (
 `else
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(64512), .S3(1), .S3_MB(`PC_S3_MB),
-                 .PCI(1), .P5(`PC_CPU_P5)) machine (
+                 .PCI(1), .P5(`PC_CPU_P5), `PC_PCI_BUS) machine (
 `endif
 `elsif PC_486
     // All its extended memory in DDR, the UltraRAM going to the ET4000's
