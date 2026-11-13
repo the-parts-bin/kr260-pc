@@ -1,0 +1,192 @@
+p5 x87 unit: FST/FSTP ST(i), FCHS, FABS, FLD1 and FLDZ
+
+The unit (patch 0035) also takes FST ST(i) and FSTP ST(i) (ST(0)'s raw
+value to ST(i), and the pop; FSTP ST(0) only pops), FCHS and FABS (ST(0)'s
+sign flipped or cleared in the raw value) and FLD1 and FLDZ (a push of the
+constant), as the core does them: none of the first four touches C1, so the
+delay line carries a "writes C1" bit; the pushes clear it. A destination
+whose previous result is still in flight is waited for, so a physical row
+never has two results pending; FST/FSTP ST(i) mark the destination in use
+at issue (the exact tag at writeback), as the pushes do. Stack faults are
+replayed into the core as before.
+
+FLD ST(0); FSTP ST(0): 0xE1 to 0x9C clocks for 32 (x87_timing); FLD m32;
+FSTP ST(0): 0xE2 to 0xC4. Both suites 159/159; 600 random chains (now with
+FST ST(i), FLD1 and FLDZ) agree with the 486 build.
+
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 16:19:13.718751814 +0100
++++ b/x87/x87_control.sv	2026-11-13 16:19:13.719408867 +0100
+@@ -880,11 +880,27 @@
+ // core as an ordinary command once the unit is empty; any other command
+ // waits until the unit is empty. Control's top, tag_word, rmap and
+ // status_flags are the only copy of the state.
+-localparam logic [2:0] PK_NONE = 3'd0, PK_ARITH = 3'd1, PK_FLDST = 3'd2, PK_FXCH = 3'd3,
+-                       PK_LDM32 = 3'd4, PK_LDM64 = 3'd5, PK_LDI16 = 3'd6, PK_LDI32 = 3'd7;
+-function automatic logic [2:0] p5_kind_reg(input logic [10:0] fop);
++localparam logic [3:0] PK_NONE = 4'd0, PK_ARITH = 4'd1, PK_FLDST = 4'd2, PK_FXCH = 4'd3,
++                       PK_LDM32 = 4'd4, PK_LDM64 = 4'd5, PK_LDI16 = 4'd6, PK_LDI32 = 4'd7,
++                       PK_FSTST = 4'd8, PK_FSTPST = 4'd9, PK_FCHS = 4'd10, PK_FABS = 4'd11,
++                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13;
++function automatic logic p5_kind_is_load(input logic [3:0] k);
++    return (k >= PK_LDM32) && (k <= PK_LDI32);
++endfunction
++function automatic logic [3:0] p5_kind_reg(input logic [10:0] fop);
+     if (fop[7:6] != 2'b11)
+         return PK_NONE;
++    if (fop[10:3] == 8'hBA)
++        return PK_FSTST;
++    if (fop[10:3] == 8'hBB)
++        return PK_FSTPST;
++    case (fop)
++        11'h1E0: return PK_FCHS;
++        11'h1E1: return PK_FABS;
++        11'h1E8: return PK_FLD1;
++        11'h1EE: return PK_FLDZ;
++        default: ;
++    endcase
+     if (((fop[10:8] == 3'b000) || (fop[10:8] == 3'b100) || (fop[10:8] == 3'b110)) &&
+         ((fop[5:3] == 3'd0) || (fop[5:3] == 3'd1) || (fop[5:3] == 3'd4) || (fop[5:3] == 3'd5)))
+         return PK_ARITH;
+@@ -894,7 +910,7 @@
+         return PK_FXCH;
+     return PK_NONE;
+ endfunction
+-function automatic logic [2:0] p5_kind_mem(input logic [10:0] fop);
++function automatic logic [3:0] p5_kind_mem(input logic [10:0] fop);
+     if ((fop[7:6] == 2'b11) || (fop[5:3] != 3'd0))
+         return PK_NONE;
+     case (fop[10:8])
+@@ -908,7 +924,7 @@
+ logic [10:0] p5q_fop  [4];
+ logic [31:0] p5q_lo   [4];
+ logic [31:0] p5q_hi   [4];
+-logic  [2:0] p5q_kind [4];
++logic  [3:0] p5q_kind [4];
+ logic  [1:0] p5q_head;
+ logic  [2:0] p5q_count;
+ logic  [7:0] p5_pend;                   // a result in flight for this physical row
+@@ -916,13 +932,14 @@
+ logic        p5_dl_valid [4];
+ logic        p5_dl_write [4];
+ logic        p5_dl_arith [4];
++logic        p5_dl_c1w   [4];           // ...writes C1 (rounding or push), not FST/FCHS/FABS
+ logic  [2:0] p5_dl_phys  [4];
+ logic [79:0] p5_dl_raw   [4];
+ logic        p5_replay_valid;           // the head is replayed as a command
+ logic        p5_dreplay;                // ...a load, through the direct registers
+ logic [79:0] p5_prf_c, p5_prf_d;
+-wire  [2:0]  p5_kind_cmd = FAST ? p5_kind_reg(cmd_fop) : PK_NONE;
+-wire  [2:0]  p5_kind_direct = FAST ? p5_kind_mem(direct_m32_fop) : PK_NONE;
++wire  [3:0]  p5_kind_cmd = FAST ? p5_kind_reg(cmd_fop) : PK_NONE;
++wire  [3:0]  p5_kind_direct = FAST ? p5_kind_mem(direct_m32_fop) : PK_NONE;
+ wire         p5_cmd_elig = (p5_kind_cmd != PK_NONE) && queue_safe;
+ wire         p5_inflight = p5_dl_valid[1] || p5_dl_valid[2] || p5_dl_valid[3];
+ wire         p5_empty = (p5q_count == 3'd0) && !p5_inflight;
+@@ -1002,7 +1019,7 @@
+ 
+ // ---- The P5 unit: the head of the queue, and the writeback ----
+ wire [10:0] p5h_fop    = p5q_fop[p5q_head];
+-wire  [2:0] p5h_kind   = p5q_kind[p5q_head];
++wire  [3:0] p5h_kind   = p5q_kind[p5q_head];
+ wire [31:0] p5h_lo     = p5q_lo[p5q_head];
+ wire [31:0] p5h_hi     = p5q_hi[p5q_head];
+ wire  [2:0] p5h_row0   = top;
+@@ -1083,6 +1100,17 @@
+             p5h_wait = p5_wb_write && ((p5_wb_row == p5h_row0) || (p5_wb_row == p5h_rowi));
+             p5h_can = !p5h_empty0 && !p5h_emptyi;
+         end
++        // (a destination with a result still in flight waits for it, so a
++        // physical row never has two)
++        PK_FSTST, PK_FSTPST: begin
++            p5h_wait = !p5h_ready0 || p5_pend[p5h_physi];
++            p5h_can = !p5h_empty0;
++        end
++        PK_FCHS, PK_FABS: begin
++            p5h_wait = !p5h_ready0;
++            p5h_can = !p5h_empty0;
++        end
++        PK_FLD1, PK_FLDZ: p5h_can = !p5h_full;
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
+ end
+@@ -1637,6 +1665,7 @@
+                 p5_dl_valid[k] <= p5_dl_valid[k-1];
+                 p5_dl_write[k] <= p5_dl_write[k-1];
+                 p5_dl_arith[k] <= p5_dl_arith[k-1];
++                p5_dl_c1w[k]   <= p5_dl_c1w[k-1];
+                 p5_dl_phys[k]  <= p5_dl_phys[k-1];
+                 p5_dl_raw[k]   <= p5_dl_raw[k-1];
+             end
+@@ -1648,7 +1677,8 @@
+                     p5_pend[p5_wb_phys] <= 1'b0;
+                     set_tag_c(p5_wb_row, stack_tag_from_m80(p5_wb_raw));
+                 end
+-                status_flags[9] <= p5_dl_arith[3] && p5_pipe_rup;
++                if (p5_dl_c1w[3])
++                    status_flags[9] <= p5_dl_arith[3] && p5_pipe_rup;
+                 if (p5_dl_arith[3] && p5_pipe_inexact)
+                     status_flags[5] <= 1'b1;
+             end
+@@ -1673,6 +1703,7 @@
+                     PK_ARITH: begin
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b1;
++                        p5_dl_c1w[1] <= 1'b1;
+                         p5_dl_phys[1] <= rmap[p5h_dest_row];
+                         // (FADDP ST(0),ST(0) and its kin: the destination is popped)
+                         p5_dl_write[1] <= !(p5h_pop && (p5h_dest_row == top));
+@@ -1691,21 +1722,50 @@
+                             set_tag_b(p5h_rowi, tag_word[p5h_row0*2 +: 2]);
+                         end
+                     end
+-                    default: begin                  // FLD ST(i) and the loads: a push
++                    PK_FSTST, PK_FSTPST: begin      // ST(i) <- ST(0) (and pop)
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b0;
++                        p5_dl_phys[1] <= p5h_physi;
++                        p5_dl_raw[1] <= p5h_raw0;
++                        // (FSTP ST(0): the destination is the row popped)
++                        p5_dl_write[1] <= !((p5h_kind == PK_FSTPST) && (p5h_rowi == top));
++                        if (!((p5h_kind == PK_FSTPST) && (p5h_rowi == top))) begin
++                            p5_pend[p5h_physi] <= 1'b1;
++                            set_tag_a(p5h_rowi, 2'b00);   // (in use; exact at writeback)
++                        end
++                        if (p5h_kind == PK_FSTPST) begin
++                            pop_tags(2'd1);
++                            top <= top + 3'd1;
++                        end
++                    end
++                    PK_FCHS, PK_FABS: begin         // ST(0)'s sign, flipped or cleared
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b0;
++                        p5_dl_write[1] <= 1'b1;
++                        p5_dl_phys[1] <= p5h_phys0;
++                        p5_dl_raw[1] <= {(p5h_kind == PK_FCHS) && !p5h_raw0[79], p5h_raw0[78:0]};
++                        p5_pend[p5h_phys0] <= 1'b1;
++                    end
++                    default: begin                  // FLD ST(i), the loads, FLD1, FLDZ: a push
+                         top <= p5h_newtop;
+                         set_tag_a(p5h_newtop, 2'b00);   // (in use; exact at writeback)
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b1;           // (a push clears C1)
+                         p5_dl_write[1] <= 1'b1;
+                         p5_dl_phys[1] <= rmap[p5h_newtop];
+-                        p5_dl_raw[1] <= (p5h_kind == PK_FLDST) ? p5h_rawi : p5h_ld_raw;
++                        p5_dl_raw[1] <= (p5h_kind == PK_FLDST) ? p5h_rawi :
++                                        (p5h_kind == PK_FLD1) ? 80'h3fff_8000_0000_0000_0000 :
++                                        (p5h_kind == PK_FLDZ) ? 80'h0 : p5h_ld_raw;
+                         p5_pend[rmap[p5h_newtop]] <= 1'b1;
+                     end
+                 endcase
+             end
+             // the head is replayed into the core
+             if (p5_replay) begin
+-                if (p5h_kind >= PK_LDM32) begin
++                if (p5_kind_is_load(p5h_kind)) begin
+                     direct_m32_pending <= 1'b1;
+                     direct_m32_fop_r <= p5h_fop;
+                     direct_m32_data_r <= p5h_lo;

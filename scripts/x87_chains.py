@@ -130,6 +130,7 @@ def gen_chain(rnd, length, nblocks):
                 ops += ["fld qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
                         "fld dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fild dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8))]
+                ops += ["fld1", "fldz"]
                 if depth >= 1:
                     ops.append("fld st%d" % rnd.randrange(depth))
                 ops *= 2 if depth < 3 else 1
@@ -149,11 +150,12 @@ def gen_chain(rnd, length, nblocks):
                         "fst dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fistp dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fstp st%d" % rnd.randrange(max(1, depth)),
+                        "fst st%d" % rnd.randrange(max(1, depth)),
                         "fchs", "fabs", "fxch st0"]
             op = rnd.choice(ops)
             lines.append("    " + op)
             m = op.split()[0]
-            if m in ("fld", "fild"):
+            if m in ("fld", "fild", "fld1", "fldz"):
                 depth = min(8, depth + 1)
             elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp"):
                 depth = max(0, depth - 1)

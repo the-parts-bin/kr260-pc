@@ -37,7 +37,7 @@ SingleStepTests 80386 (MIT): real-mode captures from a 386EX, and nand2mario's p
 
 80486 core with x87 (successor of z386). Same licence split.
 
-- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (37 patches)
+- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (38 patches)
 
 zSST: the Voodoo Graphics (SST-1) in SystemVerilog (Apache-2.0), and the memory bridge of its first board, z486 XL (Apache-2.0)
 
