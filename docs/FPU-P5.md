@@ -392,6 +392,15 @@ Order rule for every phase: write the new tests first, run them on both builds
    one) can replace the S3.
 7. Phase 0 (the rename map in today's x87) goes ahead first.
 
+Phase 0 done (2026-11-13, z486 patch 0032): the stack renamed through rmap
+at the stack RAM's address ports, FXCH taken into a one-entry hold and
+applied as a map and tag swap in the first otherwise idle cycle (also the
+cycle a result is still being written); a faulting one replays as a command.
+An FXCH hold alone, without the map, gained nothing: the replayed FXCH still
+cost its three x87 clocks in the serial chain. POD's loop (x87_pod_loop_timing,
+mem_latency 5, warm): 95 to 72 clocks a pass. Random chains:
+scripts/x87_chains.py.
+
 Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in
 the pipe or replay, after a profile).
