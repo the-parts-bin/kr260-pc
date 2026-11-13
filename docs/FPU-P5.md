@@ -401,6 +401,31 @@ cost its three x87 clocks in the serial chain. POD's loop (x87_pod_loop_timing,
 mem_latency 5, warm): 95 to 72 clocks a pass. Random chains:
 scripts/x87_chains.py.
 
+Phase 0b (patch 0033): the next command takes the result being written,
+dependent FADD/FMUL 7 to 6 clocks.
+
+Phase 1, first part (2026-11-13, patches 0034 and 0035). The plan changed
+in one respect: the unit sits inside x87_control, behind the command
+interface it already has (register forms posted by the direct path, loads
+through direct_m32), instead of new recipes in z486's decoder. So nothing
+changed on the integer side, and the core's critical issue paths are not
+touched; the CPU side still costs the direct path's clocks per instruction,
+which new recipes can cut later. x87_p5_pipe (0034) is the pipelined
+add/multiply, bit-exact with the FAST path (make -C sim x87p5-pipe,
+200,000 cases). The unit (0035): a four-entry queue, issue in order one a
+clock, results written back in order three clocks later (the pipe, or a
+delay line for FLD ST(i) and the loads), stack effects at issue, a
+scoreboard with a bypass from the writeback; stack faults and non-normal
+operands replayed into the core as ordinary commands once the unit is
+empty; control's registers the only copy of the state. Register
+FADD/FSUB/FSUBR/FMUL, FLD ST(i), FXCH, FLD m32/m64 and FILD m16/m32 are
+in it. POD's loop (x87_pod_loop_timing, corrected: it had lost the first
+FILD): 94 to 64 clocks a pass.
+
+Next: stores (FSTP m64 ends every pass of the loop and still drains the
+unit and goes to the core), then FST/FSTP ST(i), FCHS/FABS/FLD1/FLDZ and
+the compares, memory-operand arithmetic, zeros in the pipe.
+
 Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in
 the pipe or replay, after a profile).
