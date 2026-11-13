@@ -1,0 +1,107 @@
+p5 x87: the next command takes the result being written
+
+FAST: a command may be accepted while port A of the stack RAM still writes
+the previous result, if that is the row it reads on port A (ST0). Port A
+keeps its write address and writes; the command takes the value written,
+on port B as well when it reads the same row (the RAM's other port would
+return the old value). Any other port conflict waits as before. The 486
+build is unchanged.
+
+Dependent FADD and FMUL 7 to 6 clocks (x87_timing); POD's vertex loop
+(x87_pod_loop_timing) 72 to 69 clocks a pass. Both suites 159/159; 600
+random chains agree with the 486 build.
+
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 14:47:05.216393956 +0100
++++ b/x87/x87_control.sv	2026-11-13 14:47:05.217632291 +0100
+@@ -115,8 +115,10 @@
+ logic       stack_write_b;
+ logic [79:0] stack_write_data_a;
+ logic [79:0] stack_write_data_b;
+-logic [79:0] stack_read_raw_a;
++logic [79:0] stack_read_raw_a;          // the stack RAM's outputs, or the forwarded write
+ logic [79:0] stack_read_raw_b;
++logic [79:0] stack_ram_q_a;
++logic [79:0] stack_ram_q_b;
+ x87_reg_t    stack_read_data_a;
+ x87_reg_t    stack_read_data_b;
+ 
+@@ -862,6 +864,22 @@
+                       (fxch_q_valid ? fxch_q_fault : (cmd_valid && !cmd_fxch_held));
+ wire [10:0] core_cmd_fop = core_cmd_direct ? direct_m32_fop_r :
+                            fxch_q_valid ? fxch_q_fop : cmd_fop;
++// The rows a new command reads (port A ST0, port B its ST(i) or ST1)
++wire [2:0] cmd_row_b = ((fop_decode_key(core_cmd_fop) == 11'h530) ||
++                        (core_cmd_fop == 11'h1f1) || (core_cmd_fop == 11'h1f3) ||
++                        (core_cmd_fop == 11'h1f5) || (core_cmd_fop == 11'h1f8) ||
++                        (core_cmd_fop == 11'h1f9) || (core_cmd_fop == 11'h1fd))
++                     ? top + 3'd1 : top + core_cmd_fop[2:0];
++// FAST: a command may be accepted while port A still writes the previous
++// result, if that is the row it reads on port A (ST0): port A keeps writing
++// and the command takes the value written, on port B too if it reads the
++// same row (the RAM's other port would return the old value). A cycle sooner
++// for every result followed by another command.
++wire stack_write_fwd_ok = FAST && (stack_addr_a == top) && !stack_write_b;
++logic        stack_fwd_a, stack_fwd_b;
++logic [79:0] stack_fwd_data;
++assign stack_read_raw_a = stack_fwd_a ? stack_fwd_data : stack_ram_q_a;
++assign stack_read_raw_b = stack_fwd_b ? stack_fwd_data : stack_ram_q_b;
+ wire restartable_rx_command = !core_cmd_direct && (rx_kind != RX_NONE) &&
+                               (tx_kind == TX_NONE) &&
+                               (transfer_count == 2'd0) &&
+@@ -870,7 +888,7 @@
+                    (tx_kind == TX_NONE) &&
+                    (transfer_count == 2'd0) &&
+                    !tx_done_pending &&
+-                   !command_pending && !stack_write_a && !stack_write_b &&
++                   !command_pending && (!stack_write_a || stack_write_fwd_ok) && !stack_write_b &&
+                    !push_pending &&
+                    (!memory_math_pending || restartable_rx_command) &&
+                    !store_pending && !bcd_convert_pending && !bcd_load_pending &&
+@@ -1112,7 +1130,8 @@
+     stack_port_addr_a = stack_addr_a;
+     stack_port_addr_b = stack_addr_b;
+     if (core_cmd_valid && core_cmd_ready) begin
+-        stack_port_addr_a = top;
++        if (!stack_write_a)
++            stack_port_addr_a = top;
+         stack_port_addr_b = ((fop_decode_key(core_cmd_fop) == 11'h530) ||
+                              (core_cmd_fop == 11'h1f1) ||   // FYL2X
+                              (core_cmd_fop == 11'h1f3) ||   // FPATAN
+@@ -1129,11 +1148,11 @@
+     .addr_a(FAST ? rmap[stack_port_addr_a] : stack_port_addr_a),
+     .write_a(stack_write_a),
+     .write_data_a(stack_write_data_a),
+-    .read_data_a(stack_read_raw_a),
++    .read_data_a(stack_ram_q_a),
+     .addr_b(FAST ? rmap[stack_port_addr_b] : stack_port_addr_b),
+     .write_b(stack_write_b),
+     .write_data_b(stack_write_data_b),
+-    .read_data_b(stack_read_raw_b)
++    .read_data_b(stack_ram_q_b)
+ );
+ 
+ x87_logexp_rom logexp_rom (
+@@ -1241,6 +1260,8 @@
+         direct_m32_pending <= 1'b0;
+         fxch_q_valid <= 1'b0;
+         fxch_q_fop <= 11'h000;
++        stack_fwd_a <= 1'b0;
++        stack_fwd_b <= 1'b0;
+         for (int r = 0; r < 8; r++)
+             rmap[r] <= 3'(r);
+         direct_m32_fop_r <= 11'h000;
+@@ -2089,6 +2110,13 @@
+             end
+         end
+ 
++        stack_fwd_a <= 1'b0;
++        stack_fwd_b <= 1'b0;
++        if (core_cmd_valid && core_cmd_ready && stack_write_a) begin
++            stack_fwd_a <= 1'b1;
++            stack_fwd_b <= cmd_row_b == stack_addr_a;
++            stack_fwd_data <= stack_write_data_a;
++        end
+         if (core_cmd_valid && core_cmd_ready) begin
+             if (!core_cmd_direct && fxch_q_valid)
+                 fxch_q_valid <= 1'b0;
