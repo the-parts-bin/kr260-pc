@@ -1,0 +1,59 @@
+p5 x87: the executor's fixed add and multiply pipelines off
+
+With the P5 unit (patch 0035) doing FADD/FSUB/FMUL of two normal operands
+whenever exceptions are masked, x87_executor's FAST add and multiply
+pipelines (fast_add_go, fast_mul_go) served only programs with unmasked
+exceptions, where the microprograms compute the same results. A new
+parameter FAST_PIPES (default FAST) turns them off, and x87_control sets it
+to 0. The one-step multiply round there was the build's worst path (DSP to
+result_r's exponent), and the LUTs are needed: the unit took pci-voodoo to
+89% and timing to -0.287 ns. FAST's other executor shortcuts stay.
+
+Both suites 159/159; 400 random chains agree with the 486 build; kr260-pc's
+x87p5-pipe still compares the unit's pipe with the FAST pipelines (the
+executor's defaults).
+
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 17:12:56.488451224 +0100
++++ b/x87/x87_control.sv	2026-11-13 17:12:56.489360122 +0100
+@@ -1513,7 +1513,8 @@
+     (fprem_phase == FPREM_ROUND) ? (fprem_nearest ? 2'b00 : 2'b11)
+                                  : control_word[11:10];
+ 
+-x87_executor #(.FAST(FAST)) executor (
++// (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
++x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+     .clk(clk),
+     .reset(reset),
+     .start(v2_exec_start),
+diff -ruN a/x87/x87_executor.sv b/x87/x87_executor.sv
+--- a/x87/x87_executor.sv	2026-11-13 17:12:56.487765515 +0100
++++ b/x87/x87_executor.sv	2026-11-13 17:12:56.489249845 +0100
+@@ -6,7 +6,11 @@
+ module x87_executor
+     import x87_pkg::*, x87_ucode_pkg::*;
+ #(
+-    parameter bit FAST = 0              // Add/subtract alignment and normalization in one step.
++    parameter bit FAST = 0,             // Add/subtract alignment and normalization in one step.
++    // FAST's fixed add and multiply pipelines for two normal operands (the
++    // P5 x87 unit, x87_p5_pipe, does those with masked exceptions; without
++    // them the microprograms compute the same results)
++    parameter bit FAST_PIPES = FAST
+ )(
+     input  logic                 clk,                // Core/system clock.
+     input  logic                 reset,              // Synchronous active-high reset.
+@@ -1715,12 +1719,12 @@
+ // synthesis translate_on
+ 
+ // ---- FAST add/subtract pipeline (see fast_add_go) ----
+-assign fast_add_go = FAST && start &&
++assign fast_add_go = FAST_PIPES && start &&
+                      ((exec_op == X87_ARITH_ADD) || (exec_op == X87_ARITH_SUB)) &&
+                      (operand.class_id == X87_NORMAL) &&
+                      (operand_b.class_id == X87_NORMAL);
+ 
+-assign fast_mul_go = FAST && start && (exec_op == X87_ARITH_MUL) &&
++assign fast_mul_go = FAST_PIPES && start && (exec_op == X87_ARITH_MUL) &&
+                      (operand.class_id == X87_NORMAL) &&
+                      (operand_b.class_id == X87_NORMAL);
+ 
