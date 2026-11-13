@@ -1,0 +1,220 @@
+CR0.ET reads 1: with it clear FRSTOR hung
+
+The 486 and the Pentium hardwire CR0.ET to 1. z486 stored whatever MOV CR0
+wrote, so software entering protected mode with bit 4 clear (mov eax,1;
+mov cr0,eax) left ET clear; the x87 then took its 287 paths, and FRSTOR
+hung on both CPUs. Writes now keep ET set.
+
+Tests: x87_frstor_et0 (FNSAVE and FRSTOR after such an entry; hung
+before), fpusave_timing (P5, not pass or fail: FNSAVE about 320 clocks,
+FRSTOR 270, FNSTENV 115, FLDENV 107). Both suites 158/158.
+
+diff -ruN a/tests/programs/fpusave_timing.asm b/tests/programs/fpusave_timing.asm
+--- a/tests/programs/fpusave_timing.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/fpusave_timing.asm	2026-11-13 12:36:23.578051334 +0100
+@@ -0,0 +1,78 @@
++; fpusave_timing.asm - clocks of FNSAVE, FRSTOR and friends by RDTSC, in flat 32-bit protected mode
++; (the direct paths and fast loads want it): each test twice, the second count
++; (a warm cache) to the data port. Not a pass or fail test.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld1
++    fld1
++    fld1
++    T 8, nop
++    T 8, fxch st1
++    T 8, fnstsw ax
++    T 8, fnstcw [w + BASE]
++    T 4, fnsave [buf + BASE]
++    %macro RS 0
++    frstor [buf + BASE]
++    %endmacro
++    T 4, RS
++    %macro SR 0
++    fnsave [buf + BASE]
++    frstor [buf + BASE]
++    %endmacro
++    T 4, SR
++    T 4, fnstenv [buf + BASE]
++    T 4, fldenv [buf + BASE]
++    T 4, fninit
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 8
++v: dd 1.2345
++w: dd 0
++align 16
++buf: times 128 db 0
+diff -ruN a/tests/programs/fpusave_timing.json b/tests/programs/fpusave_timing.json
+--- a/tests/programs/fpusave_timing.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/fpusave_timing.json	2026-11-13 12:36:23.578063536 +0100
+@@ -0,0 +1,20 @@
++{
++  "asm": "fpusave_timing.asm",
++  "requires_p5": true,
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 40,
++  "cycles": 400000
++}
+\ No newline at end of file
+diff -ruN a/tests/programs/x87_frstor_et0.asm b/tests/programs/x87_frstor_et0.asm
+--- a/tests/programs/x87_frstor_et0.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_frstor_et0.asm	2026-11-13 12:36:23.578020406 +0100
+@@ -0,0 +1,60 @@
++; x87_frstor_et0.asm - FNSAVE and FRSTOR after protected mode is entered with CR0.ET clear
++; (mov cr0 with bit 4 clear): ET is hardwired to 1 on the 486 and the Pentium; z486
++; kept it clear, took the 287 path, and FRSTOR hung
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld1
++    fld1
++    fld1
++    fnsave [buf + BASE]
++    frstor [buf + BASE]
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 16
++buf: times 128 db 0
+diff -ruN a/tests/programs/x87_frstor_et0.json b/tests/programs/x87_frstor_et0.json
+--- a/tests/programs/x87_frstor_et0.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_frstor_et0.json	2026-11-13 12:36:23.578038049 +0100
+@@ -0,0 +1,19 @@
++{
++  "asm": "x87_frstor_et0.asm",
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 200000
++}
+\ No newline at end of file
+diff -ruN a/z486.sv b/z486.sv
+--- a/z486.sv	2026-11-13 12:36:23.575555501 +0100
++++ b/z486.sv	2026-11-13 12:36:23.576916659 +0100
+@@ -2823,7 +2823,9 @@
+             DEST_MDTMP4: ;  // Private multiply/divide registers
+ 
+             DEST_CR0: begin
+-                CR0 <= external_dest_value;
++                // ET is hardwired to 1 on the 486 and the Pentium: with it
++                // clear the x87 took its 287 paths, and FRSTOR hung
++                CR0 <= external_dest_value | 32'h0000_0010;
+                 // Entering protected mode makes CPL 0 until a later control
+                 // transfer establishes a different visible CS RPL.
+                 if (external_dest_value[0] && !CR0[0])
