@@ -171,6 +171,8 @@ returned 0 after a control word, so its frame timer ran at 18.2 Hz. With pcxt
 patch 0003 (bitstream pci-voodoo-100-pit.bin, md5 572f8ca8, WNS +0.060) it
 loads 0D44h and 31C1h, two timer segments per frame: 140.4 interrupts a
 second, the frame timer at 70.2 Hz.
+The user watched it: right pace, looks perfect. Crystal Dream 2 (games disk,
+with sound) also ran end to end without a fault.
 
 After a monitor switch dpwatch rebinds the DisplayPort driver; the ALSA card
 then fails (no DMA channels) and the driver dropped its audio state, so the
