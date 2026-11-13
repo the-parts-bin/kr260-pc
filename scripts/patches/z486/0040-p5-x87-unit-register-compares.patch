@@ -1,0 +1,126 @@
+p5 x87 unit: register compares
+
+The unit also takes FCOM, FCOMP, FUCOM, FUCOMP, FCOMPP and FUCOMPP of
+registers. For two normal values (anything else is replayed into the core)
+a compare raises nothing; the relation (x87_executor's compare_relation:
+the signs, then the magnitudes with their guard, round and sticky bits) is
+computed at issue, the pops happen at issue, and C3 (equal), C2 (0), C0
+(less) and C1 (0) are written back in order, as the core's completion
+does.
+
+Both suites 159/159; 600 random chains (now with the six compares) agree
+with the 486 build; each chain's FNSAVE image holds the condition codes.
+
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 16:31:34.118952960 +0100
++++ b/x87/x87_control.sv	2026-11-13 16:31:34.119700219 +0100
+@@ -883,13 +883,17 @@
+ localparam logic [3:0] PK_NONE = 4'd0, PK_ARITH = 4'd1, PK_FLDST = 4'd2, PK_FXCH = 4'd3,
+                        PK_LDM32 = 4'd4, PK_LDM64 = 4'd5, PK_LDI16 = 4'd6, PK_LDI32 = 4'd7,
+                        PK_FSTST = 4'd8, PK_FSTPST = 4'd9, PK_FCHS = 4'd10, PK_FABS = 4'd11,
+-                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13, PK_MARITH = 4'd14;
++                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13, PK_MARITH = 4'd14, PK_CMP = 4'd15;
+ function automatic logic p5_kind_is_load(input logic [3:0] k);
+     return (k >= PK_LDM32) && (k <= PK_LDI32);
+ endfunction
+ function automatic logic [3:0] p5_kind_reg(input logic [10:0] fop);
+     if (fop[7:6] != 2'b11)
+         return PK_NONE;
++    // FCOM, FCOMP (D8 D0/D8), FUCOM, FUCOMP (DD E0/E8), FCOMPP (DE D9), FUCOMPP (DA E9)
++    if ((fop[10:3] == 8'h1A) || (fop[10:3] == 8'h1B) || (fop[10:3] == 8'hBC) ||
++        (fop[10:3] == 8'hBD) || (fop == 11'h6D9) || (fop == 11'h2E9))
++        return PK_CMP;
+     if (fop[10:3] == 8'hBA)
+         return PK_FSTST;
+     if (fop[10:3] == 8'hBB)
+@@ -939,6 +943,8 @@
+ logic        p5_dl_write [4];
+ logic        p5_dl_arith [4];
+ logic        p5_dl_c1w   [4];           // ...writes C1 (rounding or push), not FST/FCHS/FABS
++logic        p5_dl_cmp   [4];           // ...a compare: C3, C2, C0 from
++logic  [1:0] p5_dl_cc    [4];           //     {equal, less}
+ logic  [2:0] p5_dl_phys  [4];
+ logic [79:0] p5_dl_raw   [4];
+ logic        p5_replay_valid;           // the head is replayed as a command
+@@ -1066,6 +1072,24 @@
+ wire        p5h_rev      = p5h_fop[5:3] == 3'd5;           // ST(i) op ST(0)
+ wire  [1:0] p5h_op       = (p5h_fop[5:3] == 3'd0) ? 2'd0 : (p5h_fop[5:3] == 3'd1) ? 2'd2 : 2'd1;
+ wire  [2:0] p5h_dest_row = p5h_dest_sti ? p5h_rowi : p5h_row0;
++// a compare of two normal values (x87_executor's compare_relation): {equal, less}
++wire  [1:0] p5h_cmp_pops = ((p5h_fop == 11'h6D9) || (p5h_fop == 11'h2E9)) ? 2'd2 :
++                           ((p5h_fop[10:3] == 8'h1B) || (p5h_fop[10:3] == 8'hBD)) ? 2'd1 : 2'd0;
++logic [1:0] p5h_cc;
++always_comb begin
++    logic [55:0] xa, xb;
++    logic        mag_lt, mag_eq;
++    xa = {p5h_op0.sig, p5h_op0.guard_bit, p5h_op0.round_bit, p5h_op0.sticky_bit};
++    xb = {p5h_opi.sig, p5h_opi.guard_bit, p5h_opi.round_bit, p5h_opi.sticky_bit};
++    mag_eq = (p5h_op0.exp == p5h_opi.exp) && (xa == xb);
++    mag_lt = (p5h_op0.exp != p5h_opi.exp) ? (p5h_op0.exp < p5h_opi.exp) : (xa < xb);
++    if (p5h_op0.sign != p5h_opi.sign)
++        p5h_cc = {1'b0, p5h_op0.sign};
++    else if (mag_eq)
++        p5h_cc = 2'b10;
++    else
++        p5h_cc = {1'b0, p5h_op0.sign ? !mag_lt : mag_lt};
++end
+ // a load's value (the core's one-step conversions)
+ logic [79:0] p5h_ld_raw;
+ logic        p5h_ld_ok;
+@@ -1138,6 +1162,11 @@
+             p5h_can = !p5h_empty0;
+         end
+         PK_FLD1, PK_FLDZ: p5h_can = !p5h_full;
++        PK_CMP: begin
++            p5h_wait = !p5h_ready0 || !p5h_readyi;
++            p5h_can = !p5h_empty0 && !p5h_emptyi &&
++                      (p5h_op0.class_id == X87_NORMAL) && (p5h_opi.class_id == X87_NORMAL);
++        end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0 && p5h_ld_ok && (p5h_op0.class_id == X87_NORMAL);
+@@ -1697,10 +1726,13 @@
+                 p5_dl_write[k] <= p5_dl_write[k-1];
+                 p5_dl_arith[k] <= p5_dl_arith[k-1];
+                 p5_dl_c1w[k]   <= p5_dl_c1w[k-1];
++                p5_dl_cmp[k]   <= p5_dl_cmp[k-1];
++                p5_dl_cc[k]    <= p5_dl_cc[k-1];
+                 p5_dl_phys[k]  <= p5_dl_phys[k-1];
+                 p5_dl_raw[k]   <= p5_dl_raw[k-1];
+             end
+             p5_dl_valid[1] <= 1'b0;
++            p5_dl_cmp[1] <= 1'b0;
+             // the writeback (as the core's completion: the value and its
+             // tag, C1 from the rounding, PE)
+             if (p5_wb) begin
+@@ -1710,6 +1742,11 @@
+                 end
+                 if (p5_dl_c1w[3])
+                     status_flags[9] <= p5_dl_arith[3] && p5_pipe_rup;
++                if (p5_dl_cmp[3]) begin
++                    status_flags[14] <= p5_dl_cc[3][1];     // C3: equal
++                    status_flags[10] <= 1'b0;               // C2: ordered
++                    status_flags[8] <= p5_dl_cc[3][0];      // C0: less
++                end
+                 if (p5_dl_arith[3] && p5_pipe_inexact)
+                     status_flags[5] <= 1'b1;
+             end
+@@ -1753,6 +1790,18 @@
+                             set_tag_b(p5h_rowi, tag_word[p5h_row0*2 +: 2]);
+                         end
+                     end
++                    PK_CMP: begin                   // C3, C0 (C2, C1 cleared) and the pops
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b1;
++                        p5_dl_write[1] <= 1'b0;
++                        p5_dl_cmp[1] <= 1'b1;
++                        p5_dl_cc[1] <= p5h_cc;
++                        if (p5h_cmp_pops != 2'd0) begin
++                            pop_tags(p5h_cmp_pops);
++                            top <= top + {1'b0, p5h_cmp_pops};
++                        end
++                    end
+                     PK_MARITH: begin                // ST(0) <- ST(0) op m (or m op ST(0))
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b1;

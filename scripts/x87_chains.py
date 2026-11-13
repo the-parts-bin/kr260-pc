@@ -142,7 +142,10 @@ def gen_chain(rnd, length, nblocks):
                         "fadd st%d, st0" % i, "fmul st%d, st0" % i,
                         "fsub st%d, st0" % i,
                         "faddp st%d, st0" % i, "fmulp st%d, st0" % i,
-                        "fsubrp st%d, st0" % i]
+                        "fsubrp st%d, st0" % i,
+                        "fcom st%d" % i, "fcomp st%d" % i, "fucom st%d" % i, "fucomp st%d" % i]
+                if depth >= 2:
+                    ops += ["fcompp", "fucompp"]
             if depth >= 1 or rnd.random() < 0.02:
                 ops += ["fadd qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
                         "fmul dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
@@ -161,8 +164,10 @@ def gen_chain(rnd, length, nblocks):
             m = op.split()[0]
             if m in ("fld", "fild", "fld1", "fldz"):
                 depth = min(8, depth + 1)
-            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp"):
+            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp", "fcomp", "fucomp"):
                 depth = max(0, depth - 1)
+            elif m in ("fcompp", "fucompp"):
+                depth = max(0, depth - 2)
         lines.append(DUMP.format(n=b))
     return lines
 
