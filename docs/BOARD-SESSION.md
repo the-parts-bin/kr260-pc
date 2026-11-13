@@ -165,6 +165,18 @@ pci-voodoo-100-icache.bin (WNS +0.057, md5 03afa0a6), machine sr9100 (the
 games disk): the loader passes and the demo plays (no sound: the games disk
 has no EMS for the SB Pro option, and there is no GUS).
 
+Without sound the demo ran about four times too slowly: it times a frame at
+startup with a mode word (43h <- 36h) and two reads of port 40h, and KF8253
+returned 0 after a control word, so its frame timer ran at 18.2 Hz. With pcxt
+patch 0003 (bitstream pci-voodoo-100-pit.bin, md5 572f8ca8, WNS +0.060) it
+loads 0D44h and 31C1h, two timer segments per frame: 140.4 interrupts a
+second, the frame timer at 70.2 Hz.
+
+After a monitor switch dpwatch rebinds the DisplayPort driver; the ALSA card
+then fails (no DMA channels) and the driver dropped its audio state, so the
+PC's sound was gone until a reboot. Kernel patch 0003 keeps it: checked with
+the same rebind, live audio comes back. Scroll Lock opens the menu too.
+
 pc-disk's list took 4.9 s on the board (42 machines, 28 images) and longer
 with the PC running; the menu waits for it when it opens. Now 0.23 s, the same
 output (commit 426dfa2).
