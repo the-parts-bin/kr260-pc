@@ -47,7 +47,13 @@ project: build/core.xpr
 
 RTL := $(wildcard rtl/*.v rtl/*.sv) $(wildcard ../rtl/*/*.sv ../rtl/*/*/*.sv ../rtl/*/*/*.svh ../machines/*/*.sv) \
 	$(wildcard ../cache/z386/*.sv ../cache/z486/*.sv ../cache/z486/x87/*.sv ../cache/z486/*.hex) \
-	$(wildcard ../cache/zsst/*.sv ../cache/zsst/*/*.sv)
+	$(wildcard ../cache/zsst/*.sv ../cache/zsst/*/*.sv) \
+	$(wildcard ../cache/pcxt/rtl/KFPC-XT/HDL/*/HDL/*.sv ../cache/pcxt/rtl/KFPC-XT/HDL/*/HDL/*.svh \
+		../cache/pcxt/rtl/KFPC-XT/HDL/*.sv ../cache/pcxt/rtl/8088/*.sv ../cache/pcxt/rtl/8088/*.mem \
+		../cache/pcxt/rtl/8088/wrappers/*.sv ../cache/pcxt/rtl/common/*.v ../cache/pcxt/rtl/common/*.sv) \
+	$(wildcard ../cache/spk286/rtl/*.sv ../cache/spk286/rtl/*.svh ../cache/jtopl/hdl/*.v \
+		../cache/ao486/rtl/soc/sound/opl3/*.v ../cache/ao486/rtl/soc/sound/opl3/*.sv \
+		../cache/z486_xl/platform/kv260/rtl/zsst/*.sv ../cache/z486_xl/platform/kv260/rtl/zsst/*.v)
 
 out/core.bit: build/core.xpr $(RTL) constraints/kr260.xdc constraints/timing_impl.xdc scripts/build.tcl
 	$(VIVADO) -source scripts/build.tcl
