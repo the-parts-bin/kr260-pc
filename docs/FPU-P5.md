@@ -422,9 +422,23 @@ FADD/FSUB/FSUBR/FMUL, FLD ST(i), FXCH, FLD m32/m64 and FILD m16/m32 are
 in it. POD's loop (x87_pod_loop_timing, corrected: it had lost the first
 FILD): 94 to 64 clocks a pass.
 
-Next: stores (FSTP m64 ends every pass of the loop and still drains the
-unit and goes to the core), then FST/FSTP ST(i), FCHS/FABS/FLD1/FLDZ and
-the compares, memory-operand arithmetic, zeros in the pipe.
+Phase 1, second part (patches 0036-0040):
+- 0036: the CPU side. A register-form x87 instruction that went direct ends
+  at its overlay's first word (a synthetic RNI, as the folded Jcc's), so
+  they issue one a clock instead of every three: FXCH 1 clock, dependent
+  FADD/FMUL 3 clocks apart. POD's loop 64 to 53.
+- 0037: one-dword loads (m32, m16) end at their first word too (held until
+  the fault-checked operand has gone to the x87); FAST stores launch behind
+  a posted command instead of falling back (FLD ST(0); FSTP m32 32 to 14).
+- 0038: FST/FSTP ST(i), FCHS, FABS, FLD1, FLDZ in the unit.
+- 0039: arithmetic with an m32/i32/m64/i16 operand (FMUL m32 8 to 3 clocks).
+- 0040: register compares (FCOM, FCOMP, FUCOM, FUCOMP, FCOMPP, FUCOMPP).
+
+Left for later: stores in the unit (a store's pop and flags may commit only
+after the CPU's memory write succeeds: a commit-on-success handshake with
+the store word; until then they drain the unit and go to the core),
+FNSTSW AX without a full drain, zeros and other specials in the pipe, the
+m64 load's eight-word overlay, FDIV.
 
 Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in
