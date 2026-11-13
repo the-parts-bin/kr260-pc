@@ -96,8 +96,8 @@ docs/guide/build.md has every step. In short, on a Linux PC with Vivado
     make image                        # os/output/images/sdcard.img
     sudo dd if=os/output/images/sdcard.img of=/dev/sdX bs=4M conv=fsync
 
-The card boots the XT; the Menu key (next to the right Windows key) opens the
-on-screen menu, where the other machines are. `make disks` builds FreeDOS
+The card boots the XT; the Menu key (next to the right Windows key) or Scroll Lock
+opens the on-screen menu, where the other machines are. `make disks` builds FreeDOS
 disk images; `tools/dosimg` builds MS-DOS and Windows disks from your own
 media.
 

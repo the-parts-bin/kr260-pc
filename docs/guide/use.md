@@ -10,8 +10,9 @@ first time the XT, booting FreeDOS from `freedos.img`. After that the board
 starts whichever machine ran last.
 
 The keyboard and mouse belong to the PC. The Menu key (next to the right
-Windows key; DOS-era software never uses it) hands them to the on-screen
-menu; Menu or Esc gives them back.
+Windows key; DOS-era software never uses it) or Scroll Lock, for keyboards
+without a Menu key, hands them to the on-screen menu; either key or Esc
+gives them back. The PC never sees Scroll Lock.
 
 ## The menu
 

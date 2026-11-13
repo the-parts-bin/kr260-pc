@@ -548,7 +548,7 @@ struct PcMenu {
 		ImGui::TextDisabled("%s", os_version.empty() ? "(unknown)" : os_version.c_str());
 
 		ImGui::Separator();
-		if (ImGui::Button("Back to the PC (Menu key)"))
+		if (ImGui::Button("Back to the PC (Menu key, Scroll Lock)"))
 			link.set_menu(false);
 		ImGui::SameLine();
 		if (ImGui::Button("Reset..."))
@@ -644,7 +644,7 @@ int main(int, char **)
 			bool in_popup = ImGui::GetCurrentContext() &&
 					ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
 			if (key && pc_mode && pc.link.menu() &&
-			    (ev.key.keysym.sym == SDLK_APPLICATION ||
+			    (ev.key.keysym.sym == SDLK_APPLICATION || ev.key.keysym.sym == SDLK_SCROLLLOCK ||
 			     (ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)))
 				pc.link.set_menu(false);
 			else if (key && !pc_mode && ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)

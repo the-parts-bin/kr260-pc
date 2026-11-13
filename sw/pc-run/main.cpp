@@ -83,8 +83,8 @@
 //   picture SATURATION HUE
 //   display auto|vga
 //   drive fd0|fd1|hd0|hd1|cd empty | drive DEV ro|rw IMG
-//   menu 0|1                   1: the menu has the input (the Menu key asks for it
-//                              while a client is connected)
+//   menu 0|1                   1: the menu has the input (the Menu key or Scroll
+//                              Lock asks for it while a client is connected)
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -932,7 +932,9 @@ int main(int argc, char **argv)
 					if (ev.code == BTN_RIGHT) ms.right = ev.value;
 					if (ev.code == BTN_MIDDLE) ms.middle = ev.value;
 					mouse_moved = true;
-				} else if (ev.type == EV_KEY && ev.code == KEY_COMPOSE && control.has_clients()) {
+				} else if (ev.type == EV_KEY && (ev.code == KEY_COMPOSE || ev.code == KEY_SCROLLLOCK) &&
+					   control.has_clients()) {
+					// the Menu key, or Scroll Lock for keyboards without one
 					if (ev.value == 1)
 						set_menu(true);
 				} else if (ev.type == EV_KEY) {
