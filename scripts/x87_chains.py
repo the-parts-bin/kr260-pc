@@ -146,6 +146,10 @@ def gen_chain(rnd, length, nblocks):
             if depth >= 1 or rnd.random() < 0.02:
                 ops += ["fadd qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
                         "fmul dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fiadd dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fimul word [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fsubr dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fsub qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
                         "fstp qword [out_area + BASE + %d]" % (8 * rnd.randrange(4)),
                         "fst dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fistp dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),

@@ -1,0 +1,128 @@
+p5 x87 unit: arithmetic with a memory operand
+
+The unit also takes FADD/FMUL/FSUB/FSUBR with an m32 (D8), i32 (DA), m64
+(DC) or i16 (DE) operand, which come through the direct path with their
+data. The operand is converted as the core converts it into push_pending
+(normal_m32_to_m80, int32_to_m80, normal_m64_to_m80), then the pipe
+computes ST(0) op m, or m op ST(0) for /5, into ST(0), as the core's
+memory-math path does; C1 and PE at writeback. A zero integer or an operand
+that is not normal is replayed into the core through the direct registers,
+as a load is (the m64 flag set for DC).
+
+FMUL m32 and FADD m32 in a dependent chain: 8 to 3 clocks each
+(x87_timing). Both suites 159/159; 600 random chains (now with FIADD m32,
+FIMUL m16, FSUBR m32 and FSUB m64) agree with the 486 build.
+
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 16:25:48.933434508 +0100
++++ b/x87/x87_control.sv	2026-11-13 16:25:48.934589236 +0100
+@@ -883,7 +883,7 @@
+ localparam logic [3:0] PK_NONE = 4'd0, PK_ARITH = 4'd1, PK_FLDST = 4'd2, PK_FXCH = 4'd3,
+                        PK_LDM32 = 4'd4, PK_LDM64 = 4'd5, PK_LDI16 = 4'd6, PK_LDI32 = 4'd7,
+                        PK_FSTST = 4'd8, PK_FSTPST = 4'd9, PK_FCHS = 4'd10, PK_FABS = 4'd11,
+-                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13;
++                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13, PK_MARITH = 4'd14;
+ function automatic logic p5_kind_is_load(input logic [3:0] k);
+     return (k >= PK_LDM32) && (k <= PK_LDI32);
+ endfunction
+@@ -911,7 +911,13 @@
+     return PK_NONE;
+ endfunction
+ function automatic logic [3:0] p5_kind_mem(input logic [10:0] fop);
+-    if ((fop[7:6] == 2'b11) || (fop[5:3] != 3'd0))
++    if (fop[7:6] == 2'b11)
++        return PK_NONE;
++    // FADD/FMUL/FSUB/FSUBR with an m32 (D8), i32 (DA), m64 (DC) or i16 (DE)
++    if ((fop[8] == 1'b0) &&
++        ((fop[5:3] == 3'd0) || (fop[5:3] == 3'd1) || (fop[5:3] == 3'd4) || (fop[5:3] == 3'd5)))
++        return PK_MARITH;
++    if (fop[5:3] != 3'd0)
+         return PK_NONE;
+     case (fop[10:8])
+         3'b001: return PK_LDM32;
+@@ -1077,9 +1083,30 @@
+         end
+         PK_LDI16: p5h_ld_raw = int32_to_m80({{16{p5h_lo[15]}}, p5h_lo[15:0]});
+         PK_LDI32: p5h_ld_raw = int32_to_m80(p5h_lo);
++        PK_MARITH:                          // the operand, as the core converts it
++            case (p5h_fop[10:9])
++                2'b00: begin
++                    p5h_ld_ok = m32_is_normal(p5h_lo);
++                    p5h_ld_raw = normal_m32_to_m80(p5h_lo);
++                end
++                2'b01: begin
++                    p5h_ld_ok = p5h_lo != 32'h0;
++                    p5h_ld_raw = int32_to_m80(p5h_lo);
++                end
++                2'b10: begin
++                    p5h_ld_ok = m64_is_normal({p5h_hi, p5h_lo});
++                    p5h_ld_raw = normal_m64_to_m80({p5h_hi, p5h_lo});
++                end
++                default: begin
++                    p5h_ld_ok = p5h_lo[15:0] != 16'h0;
++                    p5h_ld_raw = int32_to_m80({{16{p5h_lo[15]}}, p5h_lo[15:0]});
++                end
++            endcase
+         default: ;
+     endcase
+ end
++x87_reg_t p5h_opm;                      // the memory operand
++assign p5h_opm = x87_from_m80(p5h_ld_raw);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+ logic p5h_wait, p5h_can;
+@@ -1111,6 +1138,10 @@
+             p5h_can = !p5h_empty0;
+         end
+         PK_FLD1, PK_FLDZ: p5h_can = !p5h_full;
++        PK_MARITH: begin
++            p5h_wait = !p5h_ready0;
++            p5h_can = !p5h_empty0 && p5h_ld_ok && (p5h_op0.class_id == X87_NORMAL);
++        end
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
+ end
+@@ -1144,10 +1175,10 @@
+ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .clk(clk),
+     .reset(reset),
+-    .go(p5_issue && (p5h_kind == PK_ARITH)),
++    .go(p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH))),
+     .op(p5h_op),
+-    .a(p5h_rev ? p5h_opi : p5h_op0),
+-    .b(p5h_rev ? p5h_op0 : p5h_opi),
++    .a((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
++    .b((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
+     .precision_control(control_word[9:8]),
+     .rounding_mode(control_word[11:10]),
+     .tag_in(1'b0),
+@@ -1722,6 +1753,14 @@
+                             set_tag_b(p5h_rowi, tag_word[p5h_row0*2 +: 2]);
+                         end
+                     end
++                    PK_MARITH: begin                // ST(0) <- ST(0) op m (or m op ST(0))
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b1;
++                        p5_dl_c1w[1] <= 1'b1;
++                        p5_dl_write[1] <= 1'b1;
++                        p5_dl_phys[1] <= p5h_phys0;
++                        p5_pend[p5h_phys0] <= 1'b1;
++                    end
+                     PK_FSTST, PK_FSTPST: begin      // ST(i) <- ST(0) (and pop)
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b0;
+@@ -1765,11 +1804,12 @@
+             end
+             // the head is replayed into the core
+             if (p5_replay) begin
+-                if (p5_kind_is_load(p5h_kind)) begin
++                if (p5_kind_is_load(p5h_kind) || (p5h_kind == PK_MARITH)) begin
+                     direct_m32_pending <= 1'b1;
+                     direct_m32_fop_r <= p5h_fop;
+                     direct_m32_data_r <= p5h_lo;
+-                    direct_m64_r <= p5h_kind == PK_LDM64;
++                    direct_m64_r <= (p5h_kind == PK_LDM64) ||
++                                    ((p5h_kind == PK_MARITH) && (p5h_fop[10:9] == 2'b10));
+                     direct_m64_hi_r <= p5h_hi;
+                     p5_dreplay <= 1'b1;
+                     pop_head = 1'b1;
