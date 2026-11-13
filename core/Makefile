@@ -38,7 +38,8 @@ $(UCODE_FILES):
 	$(MAKE) -C ../sim ucode
 endif
 
-build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES)
+# (the project lists the sources: made again when a fetched file list changes)
+build/core.xpr: scripts/create_project.tcl $(CFG) $(UCODE_FILES) $(wildcard ../cache/z486/boards/common/rtl_sources.f)
 	mkdir -p build
 	PC_AT=$(if $(filter at 386 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_386=$(if $(filter 386,$(MACHINE)),1,0) PC_486=$(if $(filter 486 pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_PCI=$(if $(filter pci pci-et pci-voodoo,$(MACHINE)),1,0) PC_NO_P5=$(if $(filter 0,$(P5)),1,0) PC_PCI_ET=$(if $(filter pci-et,$(MACHINE)),1,0) PC_VOODOO=$(if $(filter pci-voodoo,$(MACHINE)),1,0) PC_S3_BIG=$(if $(and $(filter pci pci-voodoo,$(MACHINE)),$(filter 4,$(S3_MB))),1,0) PC_EXACT_CPU=$(EXACT) PC_EGA=$(EGA) PC_VGA=$(VGA) PC_OSC_DIV=$(OSC_DIV) \
 		$(VIVADO) -source $<
