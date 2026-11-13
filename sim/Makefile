@@ -62,6 +62,8 @@
 #                    our z386 L1 caches (rtl/cpu/z386, RAM arrays Vivado
 #                    infers) against upstream's on the same random traffic,
 #                    every output compared on every clock (z386/tb_l1_diff.sv)
+#   make pit-cwread  KF8253 (the AT-class PIT): a read after a control word
+#                    keeps the count; new counts still load (pit/)
 #   make z386-netlist
 #                    z386's microcode ROM and decoder as Vivado synthesises
 #                    them for the K26 against their RTL (needs Vivado): every
@@ -127,7 +129,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff pit-cwread z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -618,6 +620,17 @@ obj/l1diff/Vtb_l1_diff: z386/tb_l1_diff.sv $(ROOT)/rtl/cpu/z386/l1_cache.sv \
 
 z386-l1diff: obj/l1diff/Vtb_l1_diff
 	obj/l1diff/Vtb_l1_diff +cycles=$(L1DIFF_CYCLES)
+
+# KF8253 (the AT-class machines' PIT): a read right after a control word
+# returns the count, not 0 (Second Reality's frame timer); the count loads
+# after it
+obj/pit/Vtb_kf8253_cw_read: pit/tb_kf8253_cw_read.sv $(filter-out %_inst.sv,$(wildcard $(KF)/KF8253/HDL/*.sv)) | $(VERILATOR_NEW)
+	mkdir -p obj/pit
+	$(VERILATOR_NEW) --binary --timing -j 0 -Wno-fatal -Wno-lint -Wno-style --top-module tb_kf8253_cw_read \
+		-Mdir obj/pit -I$(KF)/KF8253/HDL $^ -o Vtb_kf8253_cw_read
+
+pit-cwread: obj/pit/Vtb_kf8253_cw_read
+	obj/pit/Vtb_kf8253_cw_read
 
 # z386's microcode ROM and decoder synthesised out of context (as in the
 # whole core, the ROM is block RAM, the decoder's PLA logic), each against

@@ -46,7 +46,7 @@ zSST: the Voodoo Graphics (SST-1) in SystemVerilog (Apache-2.0), and the memory 
 
 PCXT_MiSTer (GPL-3.0; the parts used here are MIT): the MCL86 8088/8086 core (Ted Fried, refactored by Marcus Andrade) and the KFPC-XT chipset chips (kitune-san), the ao486 floppy controller (BSD, Aleksander Osman) and its FIFO. Bring-up parts for the XT (docs/PLAN.md, M1).
 
-- **pcxt**: <https://github.com/MiSTer-devel/PCXT_MiSTer.git>, commit `efce7775a2ed`, only rtl/8088, rtl/KFPC-XT/HDL, rtl/common; our changes: `scripts/patches/pcxt/` (2 patches)
+- **pcxt**: <https://github.com/MiSTer-devel/PCXT_MiSTer.git>, commit `efce7775a2ed`, only rtl/8088, rtl/KFPC-XT/HDL, rtl/common; our changes: `scripts/patches/pcxt/` (3 patches)
 
 reenigne (Unlicense; the microcode it contains is Intel's): XTCE, the cycle-exact 8088 emulator that runs the 8086 microcode, and the microcode disassembler - the design reference for the cycle-exact core (M2)
 
