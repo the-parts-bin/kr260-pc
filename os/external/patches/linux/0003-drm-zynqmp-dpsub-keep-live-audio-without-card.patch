@@ -1,0 +1,33 @@
+From: ThePartsBin
+Subject: [PATCH] drm: xlnx: zynqmp_dpsub: keep live audio when the sound card fails
+
+When the ALSA card cannot be registered (no DMA channels: they are not
+available again after the driver is unbound and bound, which dpwatch does
+to recover the DisplayPort link after a monitor switch), the driver freed
+its audio state, and the PL's live audio (patch 0002), which needs no DMA,
+returned ENODEV until a reboot. Keep the state; only memory playback is
+unavailable. The CPU DAI registered before the card also points into it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff -ru a/drivers/gpu/drm/xlnx/zynqmp_dp_audio.c b/drivers/gpu/drm/xlnx/zynqmp_dp_audio.c
+--- a/drivers/gpu/drm/xlnx/zynqmp_dp_audio.c	2026-11-13 09:13:31.641854430 +0100
++++ b/drivers/gpu/drm/xlnx/zynqmp_dp_audio.c	2026-11-13 09:13:31.651402527 +0100
+@@ -485,9 +485,14 @@
+ 		 */
+ 		dev_err(dev, "Failed to register sound card, disabling audio support\n");
+ 
+-		devm_kfree(dev, audio);
+-		dpsub->audio = NULL;
+-
++		/*
++		 * Keep the audio state (registers, lock) for the PL's live
++		 * audio, which needs no DMA: rebinding the driver (dpwatch,
++		 * after a monitor switch) fails here as the DMA channels are
++		 * not available again, and live audio was then lost until a
++		 * reboot. The CPU DAI registered above also points into it.
++		 * Without a card none of the DAI's callbacks run.
++		 */
+ 		return 0;
+ 	}
+ 
