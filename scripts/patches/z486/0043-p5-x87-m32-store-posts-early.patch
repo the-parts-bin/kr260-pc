@@ -1,0 +1,142 @@
+p5: every direct x87 store posts its command at once
+
+With FAST the m64 store and FNSTSW AX already posted their command from
+the cycle after issue, the m32 store (FST/FSTP/FIST/FISTP m32) only after
+its overlay's write check. The x87 commits a store's pop only when the
+next instruction issues, and any fault (tx_abort is every #GP and #PF, the
+write check's included) drops the transfer and restores the status word,
+so the m32 store can post early too: its command and result read now
+overlap the write check. FLD ST(0); FSTP m32: 14 to 13 clocks
+(x87_timing). The 486 build is unchanged.
+
+New x87_fnstsw_timing (P5, not pass or fail): FNSTSW AX alone 6 clocks,
+FCOM; FNSTSW AX; SAHF 15.
+
+Both suites 159/159 (the store fault tests x87_pf_st_m32, _m64, _m64_hi,
+_m64_pe, x87_pf_after, x87_pf_fst_m64 among them); 400 random chains agree
+with the 486 build.
+
+diff -ruN a/tests/programs/x87_fnstsw_timing.asm b/tests/programs/x87_fnstsw_timing.asm
+--- a/tests/programs/x87_fnstsw_timing.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_fnstsw_timing.asm	2026-11-13 17:44:35.510050162 +0100
+@@ -0,0 +1,74 @@
++; x87_fnstsw_timing.asm - clocks of compare + FNSTSW AX + SAHF and of FNSTSW AX alone, by RDTSC, in flat 32-bit protected mode
++; (the direct paths and fast loads want it): each test twice, the second count
++; (a warm cache) to the data port. Not a pass or fail test.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld1
++    fld1
++    fld1
++    T 16, nop
++    T 16, fnstsw ax
++    %macro CS 0
++    fcom st1
++    fnstsw ax
++    sahf
++    %endmacro
++    T 16, CS
++    %macro MCS 0
++    fmul st0, st1
++    fcom st2
++    fnstsw ax
++    sahf
++    %endmacro
++    T 16, MCS
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF
++    dq 0x00CF93000000FFFF
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 8
++v: dd 1.2345
++w: dd 0
+diff -ruN a/tests/programs/x87_fnstsw_timing.json b/tests/programs/x87_fnstsw_timing.json
+--- a/tests/programs/x87_fnstsw_timing.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_fnstsw_timing.json	2026-11-13 17:44:35.510070109 +0100
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_fnstsw_timing.asm",
++  "requires_p5": true,
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 200000
++}
+\ No newline at end of file
+diff -ruN a/x87/x87_unit.sv b/x87/x87_unit.sv
+--- a/x87/x87_unit.sv	2026-11-13 17:44:35.508493738 +0100
++++ b/x87/x87_unit.sv	2026-11-13 17:44:35.509357575 +0100
+@@ -107,9 +107,14 @@
+ logic        st_word2_r;           // The m64 store's next store word reads the second word.
+ logic        st_cmd_done_r;        // The store's command is posted.
+ logic        st_word_seen_r;       // ...and its store word has come (FAST: may follow the result).
+-// With FAST an m64 store and FNSTSW AX (no write check before the command)
+-// post their command from the cycle after issue, ahead of the store word.
+-wire         st_early = FAST && (st64_r || st_status_r);
++// With FAST every direct store (m32, m64, FNSTSW AX) posts its command
++// from the cycle after issue, ahead of the store word: the x87 commits a
++// store's pop only when the next instruction issues, and any fault (the m32
++// overlay's write check included: tx_abort is every #GP and #PF) drops the
++// transfer and restores the status word, so a restarted store finds the
++// x87 as it was. The m32 command and result read then overlap the write
++// check instead of following it.
++wire         st_early = FAST;
+ wire         st_cmd = direct_st_r && (store_go || st_early) && !cancel && !st_word2_r &&
+                       !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         st_read_req = (st_state == ST_READ);
