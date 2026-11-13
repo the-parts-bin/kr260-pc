@@ -381,7 +381,22 @@ issues one instruction a clock and FXCH costs a slot unless phase 5 is done.
 Order rule for every phase: write the new tests first, run them on both builds
 (the 486 must pass them unchanged), then implement.
 
-## 7. Open questions
+## 7. Decisions (2026-11-13)
+
+1. Precision: the 53-bit internal significand stays (numeric software is not
+   a target); the 486 build stays the bit-exact reference.
+4. m64 loads: widen the D-cache read to 64 bits (also useful for MMX later).
+5. Area: the FAST direct paths of patches 0015-0029 go once the new unit
+   replaces them. If the S3 and the Voodoo then do not fit together, a
+   simpler 2D card (a Cirrus Logic with only a blitter, of which the user has
+   one) can replace the S3.
+7. Phase 0 (the rename map in today's x87) goes ahead first.
+
+Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
+after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in
+the pipe or replay, after a profile).
+
+## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486
    build, which stays the golden model; cheaper multiplier), or move to true
