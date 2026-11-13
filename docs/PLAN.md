@@ -563,8 +563,7 @@ docs/BOARD-SESSION.md):
   4 MB (its BIOS, VESA modes, the hardware cursor, its graphics engine), the
   Voodoo Graphics (zSST, `pci-voodoo`). Windows 98 SE runs on it with the S3
   and SB16 drivers; POD runs on the Voodoo with sound. Open: the ViRGE (not
-  started), MMX, CMPXCHG8B, bus-master IDE, the Second Reality hang at
-  100.2 MHz, a Doom hang and Unreal stopping (may be fixed by z486 0008).
+  started), MMX, CMPXCHG8B, bus-master IDE, a Doom hang and Unreal stopping (may be fixed by z486 0008).
 
 **M0 (platform shell)**, built and simulated, not yet run on the board:
 

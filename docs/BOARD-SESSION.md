@@ -155,6 +155,20 @@ exclude ports when triggering on the x87 bits.
   instruction cache kept a stale dword after the stores. The sim test
   smc_decrypt_next_line fails the same way on both CPUs at mem_latency 50 and 60.
 
+## 2026-11-13: Second Reality runs at 100.2 MHz
+
+The cause was a fill, not a hit: the prefetcher fills the line after the loop
+while the loop still stores into it, and the fill's patch queue (three dwords)
+loses the oldest store before its beat arrives. z486 patch 0030 (and z386 0002,
+rtl/cpu/z386) deliver such a fill without installing it. Bitstream
+pci-voodoo-100-icache.bin (WNS +0.057, md5 03afa0a6), machine sr9100 (the
+games disk): the loader passes and the demo plays (no sound: the games disk
+has no EMS for the SB Pro option, and there is no GUS).
+
+pc-disk's list took 4.9 s on the board (42 machines, 28 images) and longer
+with the PC running; the menu waits for it when it opens. Now 0.23 s, the same
+output (commit 426dfa2).
+
 # The next board session
 
 Board time is the scarce thing, so everything here is ready before the board is,
