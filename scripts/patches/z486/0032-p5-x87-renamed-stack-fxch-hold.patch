@@ -1,0 +1,432 @@
+p5 x87: a renamed register stack, FXCH held and applied for free
+
+The Pentium-like CPU's x87 (FAST) gets a rename map: rmap gives each
+architectural row (top + i) its physical row in the stack RAM, so FXCH swaps
+two map entries and two tags instead of moving data through both stack
+ports. An FXCH is taken at once into a one-entry hold (with masked
+exceptions only, queue_safe, as the direct path) and applied in the first
+cycle the core is otherwise idle. That may be the cycle in which the
+previous result is still being written to the stack: the swap needs no
+stack port and no tag write then, so behind an FADD or FMUL the FXCH costs
+the chain nothing (before: accept, decode and two stack writes, about
+three clocks). Nothing overtakes a held FXCH; its ST(i) is resolved when it
+is applied, after the commands before it, pops and pushes included. One
+that would fault on an empty register is replayed as an ordinary command,
+for the 486's exact behaviour. The 486 build is unchanged (its map is the
+identity and FXCH takes the old path).
+
+POD's vertex loop (004E1771, x87_pod_loop_timing): 95 to 72 clocks a pass.
+docs/FPU-P5.md phase 0.
+
+Tests: x87_fxch_hold (FXCH behind FMUL, FADDP, FILD, FXCH ST0 and a masked
+stack fault; the FNSAVE image checked against the 486 build's),
+x87_pod_loop_timing (P5, not pass or fail). Both suites 158/158; 600
+random chains (scripts/x87_chains.py) agree with the 486 build.
+
+diff -ruN a/tests/programs/x87_fxch_hold.asm b/tests/programs/x87_fxch_hold.asm
+--- a/tests/programs/x87_fxch_hold.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_fxch_hold.asm	2026-11-13 13:55:20.547004855 +0100
+@@ -0,0 +1,125 @@
++; x87_fxch_hold.asm - FXCH taken while the x87 is busy (the Pentium-like CPU holds it and
++; renames the stack): behind FMUL, FADDP (a pop), FILD (a push), FXCH ST0, and one that
++; faults on an empty register (masked). The FNSAVE image must equal the 486's (expected).
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 0x11
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld1
++    fld1
++    fld1
++    fninit
++    fld qword [a + BASE]
++    fld qword [b + BASE]
++    fld qword [c + BASE]
++    fmul st0, st1
++    fxch st2
++    fadd st0, st1
++    fxch st1
++    fmul st0, st2
++    fxch st1
++    faddp st2, st0
++    fxch st1
++    fild dword [n + BASE]
++    fxch st2
++    fxch st0
++    fmul st0, st0
++    fxch st6
++    fadd st0, st1
++    fxch st1
++    fnsave [buf + BASE]
++    mov esi, buf + BASE
++    mov edi, expect + BASE
++    mov ecx, 27
++    cld
++    repe cmpsd
++    jne bad
++    mov al, 1
++    jmp done
++bad:
++    mov eax, ecx
++    mov dx, DATA_PORT
++    out dx, eax
++    mov al, 0xFF
++done:
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 8
++a: dq 1.5
++b: dq -2.25
++c: dq 3.125
++n: dd 7
++align 16
++buf: times 128 db 0
++expect:
++; the 486 build's FNSAVE image
++    dd 0x0000037f
++    dd 0x00002841
++    dd 0x000023bf
++    dd 0x00010064
++    dd 0x00000008
++    dd 0x000100d0
++    dd 0x00000000
++    dd 0x00000000
++    dd 0xf9000000
++    dd 0x0000c001
++    dd 0x00000000
++    dd 0xffffc000
++    dd 0x00000000
++    dd 0xe0000000
++    dd 0x00004001
++    dd 0x00000000
++    dd 0xffffc000
++    dd 0x00000000
++    dd 0xc0000000
++    dd 0x0000ffff
++    dd 0x00000000
++    dd 0xffffc000
++    dd 0x00000000
++    dd 0xc0000000
++    dd 0x0000ffff
++    dd 0x00000000
++    dd 0xffffc000
+diff -ruN a/tests/programs/x87_fxch_hold.json b/tests/programs/x87_fxch_hold.json
+--- a/tests/programs/x87_fxch_hold.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_fxch_hold.json	2026-11-13 13:55:20.547024221 +0100
+@@ -0,0 +1,19 @@
++{
++  "asm": "x87_fxch_hold.asm",
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 200000
++}
+\ No newline at end of file
+diff -ruN a/tests/programs/x87_pod_loop_timing.asm b/tests/programs/x87_pod_loop_timing.asm
+--- a/tests/programs/x87_pod_loop_timing.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_pod_loop_timing.asm	2026-11-13 13:55:20.548004596 +0100
+@@ -0,0 +1,107 @@
++; x87_pod_loop_timing.asm - clocks of POD's vertex loop (004E1771) and its float-to-int store, by RDTSC, in flat 32-bit protected mode
++; (the direct paths and fast loads want it): each test twice, the second count
++; (a warm cache) to the data port. Not a pass or fail test.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2+
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld1
++    fld1
++    fld1
++    mov esi, 2
++    fninit
++    fld dword [v + BASE]
++    fld dword [v + BASE]
++    fld dword [v + BASE]
++    fld dword [v + BASE]
++    fld dword [v + BASE]
++    ; POD 004E1771: 16 passes of the transform, ESI the vertices, EDI the out
++%macro PODLOOP 0
++    mov esi, verts + BASE
++    mov edi, outv + BASE
++    mov ecx, 16
++%%l: fild dword [esi+0x4]
++    fild dword [esi+0x8]
++    fxch st2
++    fmul st0, st5
++    fxch st1
++    fmul st0, st4
++    fxch st1
++    fadd st0, st6
++    fxch st2
++    fmul st0, st3
++    fxch st1
++    faddp st2, st0
++    add edi, 4
++    faddp st1, st0
++    add esi, 12
++    dec ecx
++    fstp qword [edi-4]
++    jnz %%l
++%endmacro
++    mov ebp, 2
++podt:
++    rdtsc
++    mov ebx, eax
++    PODLOOP
++    rdtsc
++    sub eax, ebx
++    mov dx, DATA_PORT
++    out dx, eax
++    dec ebp
++    jnz podt
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF
++    dq 0x00CF93000000FFFF
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 8
++v: dd 1.2345
++verts:
++%assign k 0
++%rep 48
++    dd k*7+3
++%assign k k+1
++%endrep
++outv: times 80 db 0
+diff -ruN a/tests/programs/x87_pod_loop_timing.json b/tests/programs/x87_pod_loop_timing.json
+--- a/tests/programs/x87_pod_loop_timing.json	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/programs/x87_pod_loop_timing.json	2026-11-13 13:55:20.548027339 +0100
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_pod_loop_timing.asm",
++  "requires_p5": true,
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 400000
++}
+\ No newline at end of file
+diff -ruN a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv	2026-11-13 13:55:20.544884755 +0100
++++ b/x87/x87_control.sv	2026-11-13 13:55:20.546013368 +0100
+@@ -838,9 +838,30 @@
+ // RPTI may replay a memory command after the x87 has accepted it but before
+ // the CPU transfers the first operand word. Re-arming that exact empty receive
+ // transaction is idempotent; unrelated commands remain blocked.
++// FAST: the register stack is renamed. rmap gives each architectural row
++// (top + i) its physical row in stack_mem, so FXCH swaps two map entries and
++// two tags instead of moving data. An FXCH is taken at once into a one-entry
++// hold (fxch_q), with masked exceptions only (queue_safe, as the direct
++// path), and applied in the first cycle the core is otherwise idle: that may
++// be the cycle in which the previous result is still written to the stack
++// (the swap uses no stack port and no tag write then), so it costs the chain
++// nothing. Nothing overtakes it: later commands and direct operands wait
++// while it is held. Its ST(i) is resolved when it is applied, after the
++// commands before it. One that would fault (an empty register) is replayed
++// as an ordinary command instead, for the 486's exact behaviour.
++logic        fxch_q_valid;
++logic [10:0] fxch_q_fop;
++logic  [2:0] rmap [8];
++wire cmd_is_fxch = FAST && (cmd_fop[10:3] == 8'h39);   // D9 C8+i
++wire [2:0] fxch_q_row = top + fxch_q_fop[2:0];
++wire fxch_q_fault = (tag_word[top*2 +: 2] == 2'b11) || (tag_word[fxch_q_row*2 +: 2] == 2'b11);
+ wire core_cmd_direct = direct_m32_pending;
+-wire core_cmd_valid = core_cmd_direct || cmd_valid;
+-wire [10:0] core_cmd_fop = core_cmd_direct ? direct_m32_fop_r : cmd_fop;
++// (an FXCH bound for the hold never takes the ordinary path as well)
++wire cmd_fxch_held = cmd_is_fxch && queue_safe;
++wire core_cmd_valid = core_cmd_direct ||
++                      (fxch_q_valid ? fxch_q_fault : (cmd_valid && !cmd_fxch_held));
++wire [10:0] core_cmd_fop = core_cmd_direct ? direct_m32_fop_r :
++                           fxch_q_valid ? fxch_q_fop : cmd_fop;
+ wire restartable_rx_command = !core_cmd_direct && (rx_kind != RX_NONE) &&
+                               (tx_kind == TX_NONE) &&
+                               (transfer_count == 2'd0) &&
+@@ -864,8 +885,24 @@
+                    !read_resp_valid;
+ // Direct memory commands remain ordered ahead of later bridge commands. Only
+ // masked-exception mode permits capture while a predecessor is still active.
+-assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe;
+-assign cmd_ready = !direct_m32_pending && !direct_hi_pending && core_cmd_ready;
++assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++                          !fxch_q_valid;
++wire fxch_q_take = cmd_valid && cmd_is_fxch && !fxch_q_valid && !direct_m32_pending &&
++                   !direct_hi_pending && queue_safe;
++// The core idle but for a stack write still in flight (core_cmd_ready
++// without its stack-write terms)
++wire core_quiet = (rx_kind == RX_NONE) && (tx_kind == TX_NONE) &&
++                  (transfer_count == 2'd0) && !tx_done_pending &&
++                  !command_pending && !push_pending && !memory_math_pending &&
++                  !store_pending && !bcd_convert_pending && !bcd_load_pending &&
++                  !pop_pending && !result_write_pending &&
++                  !v2_exec_pending && !v2_exec_busy && !v2_exec_done &&
++                  !fptan_trans_pending && !fptan_div_pending && !fptan_push_after_result &&
++                  (fscale_phase == FSCALE_IDLE) && (logexp_phase == LOGEXP_IDLE) &&
++                  !poly_active && !read_resp_valid && !direct_m32_pending && !direct_hi_pending;
++wire fxch_q_apply = fxch_q_valid && !fxch_q_fault && core_quiet;
++assign cmd_ready = !direct_m32_pending && !direct_hi_pending && !fxch_q_valid &&
++                   (cmd_fxch_held ? fxch_q_take : core_cmd_ready);
+ assign word_in_ready = (rx_kind != RX_NONE) && transfer_push_ready;
+ assign read_req_ready = !read_resp_valid &&
+                         (!read_req_data_port ||
+@@ -1089,11 +1126,11 @@
+ 
+ x87_stack_mem stack_mem (
+     .clk(clk),
+-    .addr_a(stack_port_addr_a),
++    .addr_a(FAST ? rmap[stack_port_addr_a] : stack_port_addr_a),
+     .write_a(stack_write_a),
+     .write_data_a(stack_write_data_a),
+     .read_data_a(stack_read_raw_a),
+-    .addr_b(stack_port_addr_b),
++    .addr_b(FAST ? rmap[stack_port_addr_b] : stack_port_addr_b),
+     .write_b(stack_write_b),
+     .write_data_b(stack_write_data_b),
+     .read_data_b(stack_read_raw_b)
+@@ -1202,6 +1239,10 @@
+         command_pending <= 1'b0;
+         command_fop <= 11'h000;
+         direct_m32_pending <= 1'b0;
++        fxch_q_valid <= 1'b0;
++        fxch_q_fop <= 11'h000;
++        for (int r = 0; r < 8; r++)
++            rmap[r] <= 3'(r);
+         direct_m32_fop_r <= 11'h000;
+         direct_m32_data_r <= 32'h0;
+         direct_m64_r <= 1'b0;
+@@ -1337,6 +1378,20 @@
+         stack_write_b <= 1'b0;
+         pereq_release_hold <= {1'b0, pereq_release_hold[1]};
+ 
++        if (fxch_q_take) begin
++            fxch_q_valid <= 1'b1;
++            fxch_q_fop <= cmd_fop;
++        end
++        if (fxch_q_apply) begin
++            fxch_q_valid <= 1'b0;
++            if (fxch_q_row != top) begin
++                rmap[top] <= rmap[fxch_q_row];
++                rmap[fxch_q_row] <= rmap[top];
++                set_tag_a(top, tag_word[fxch_q_row*2 +: 2]);
++                set_tag_b(fxch_q_row, tag_word[top*2 +: 2]);
++            end
++        end
++
+         if (direct_m32_valid && direct_m32_ready) begin
+             direct_m32_pending <= 1'b1;
+             direct_m32_fop_r <= direct_m32_fop;
+@@ -2035,6 +2090,8 @@
+         end
+ 
+         if (core_cmd_valid && core_cmd_ready) begin
++            if (!core_cmd_direct && fxch_q_valid)
++                fxch_q_valid <= 1'b0;
+             last_fop <= core_cmd_fop;
+             command_fop <= core_cmd_fop;
+             command_pending <= 1'b1;
