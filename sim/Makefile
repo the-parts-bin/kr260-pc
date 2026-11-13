@@ -129,7 +129,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff pit-cwread z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff pit-cwread x87p5-pipe z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -631,6 +631,20 @@ obj/pit/Vtb_kf8253_cw_read: pit/tb_kf8253_cw_read.sv $(filter-out %_inst.sv,$(wi
 
 pit-cwread: obj/pit/Vtb_kf8253_cw_read
 	obj/pit/Vtb_kf8253_cw_read
+
+# The P5 x87's arithmetic pipe (z486 x87/x87_p5_pipe.sv, docs/FPU-P5.md)
+# against x87_executor's FAST path, bit for bit
+X87P5_SRC := $(CACHE)/z486/x87/x87_pkg.sv $(CACHE)/z486/x87/x87_ucode_pkg.sv $(CACHE)/z486/x87/x87_ucode_rom.sv \
+	$(CACHE)/z486/x87/x87_sequencer.sv $(CACHE)/z486/x87/x87_executor.sv $(CACHE)/z486/x87/x87_p5_pipe.sv
+obj/x87p5/Vtb_x87_p5_pipe: x87p5/tb_x87_p5_pipe.sv $(X87P5_SRC) | $(VERILATOR_NEW)
+	mkdir -p obj/x87p5
+	cp $(CACHE)/z486/x87/*.mem obj/x87p5/ 2>/dev/null || cp $(CACHE)/z486/*.mem obj/x87p5/ 2>/dev/null || true
+	$(VERILATOR_NEW) --binary --timing -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style \
+		--top-module tb_x87_p5_pipe -Mdir obj/x87p5 -I$(CACHE)/z486 -I$(CACHE)/z486/x87 \
+		$(X87P5_SRC) x87p5/tb_x87_p5_pipe.sv -o Vtb_x87_p5_pipe
+
+x87p5-pipe: obj/x87p5/Vtb_x87_p5_pipe
+	cd obj/x87p5 && ./Vtb_x87_p5_pipe
 
 # z386's microcode ROM and decoder synthesised out of context (as in the
 # whole core, the ROM is block RAM, the decoder's PLA logic), each against
