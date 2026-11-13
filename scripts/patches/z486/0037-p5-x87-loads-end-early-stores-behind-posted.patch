@@ -1,0 +1,52 @@
+p5: one-dword x87 loads end at their first word; stores launch behind a posted command
+
+The synthetic RNI of patch 0036 also ends the m32 and m16 memory-operand
+overlays (9C5, A2A) at their first word when they went direct: that word
+is held (direct_stall) until the fault-checked operand has gone to the
+x87, so the instruction ends exactly then, and a fault stays precise.
+
+Patch 0036 let a register form end in a clock, so the store after it often
+issued while that form's command was still posted in the bridge, and the
+FAST direct store refused a posted command and fell back to the slow
+routine (FLD ST(0); FSTP m32: 15 to 32 clocks). With FAST it now launches
+behind it, as a register form does: its own command waits for the bridge
+in ST_CMD. 14 clocks now.
+
+Both suites 159/159; 600 random chains agree with the 486 build.
+
+diff -ruN a/x87/x87_unit.sv b/x87/x87_unit.sv
+--- a/x87/x87_unit.sv	2026-11-13 16:12:38.380036622 +0100
++++ b/x87/x87_unit.sv	2026-11-13 16:12:38.381477207 +0100
+@@ -352,7 +352,12 @@
+             direct_st_r         <= ENABLE_X87 && direct_candidate && direct_store &&
+                                  (direct_data32 || direct_status) &&
+                                  direct_allowed && error_n && (busy_n || queue_safe) &&
+-                                 !posted_pending && !dcmd_pending_r && (st_state == ST_IDLE);
++                                 // (FAST: behind a posted command the store's own
++                                 // command waits for the bridge in ST_CMD, as a
++                                 // register form's does; a register form now ends
++                                 // in a clock, so its command is often still posted)
++                                 (FAST || !posted_pending) && !dcmd_pending_r &&
++                                 (st_state == ST_IDLE);
+             direct_reg_r        <= ENABLE_X87 && direct_candidate && direct_reg &&
+                                  direct_allowed && error_n && (busy_n || queue_safe) &&
+                                  (FAST || !posted_pending) && !dcmd_pending_r;
+diff -ruN a/z486.sv b/z486.sv
+--- a/z486.sv	2026-11-13 16:12:38.378949221 +0100
++++ b/z486.sv	2026-11-13 16:12:38.380798252 +0100
+@@ -2634,8 +2634,13 @@
+     // did not go direct falls back from that word as before
+     // (no uc_exec here, as in the ROM word's own RNI: i_rni's users qualify
+     // it, and the stall stays out of this cone)
+-    .x87_reg_rni((P5 != 0) && i_first && x87_direct_reg_taken &&
+-                 (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
++    // A one-dword memory operand (the m32 and m16 overlays, 9C5 and A2A)
++    // likewise: its first word is held until the fault-checked operand has
++    // gone to the x87, then ends it.
++    .x87_reg_rni((P5 != 0) && i_first && (i.ucode_action == RECIPE_ACTION_X87_OVERLAY) &&
++                 (x87_direct_reg_taken ||
++                  (x87_direct_load_taken &&
++                   ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A))))),
+     .i_rni(i_rni_raw),
+     .i_rni_delay(i_rni_delay),
+     .i_rni_delay_ea(i_rni_delay_ea),
