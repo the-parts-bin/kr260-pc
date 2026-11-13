@@ -79,6 +79,8 @@ module tb_x87_p5_pipe
             cases[i].rc = 2'($urandom % 4);
             cases[i].a = rnd_normal(base);
             cases[i].b = rnd_normal(base);
+            if ($urandom % 10 == 0) cases[i].a = x87_zero($urandom & 1);   // zeros
+            if ($urandom % 10 == 0) cases[i].b = x87_zero($urandom & 1);
             if ($urandom % 8 == 0) begin       // equal exponents, near cancellation
                 cases[i].b.exp = cases[i].a.exp;
                 cases[i].b.sig = cases[i].a.sig ^ 53'(1 << ($urandom % 8));

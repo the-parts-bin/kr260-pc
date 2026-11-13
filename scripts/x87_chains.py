@@ -110,8 +110,13 @@ def gen_values(rnd):
         else:
             x = float(rnd.randint(-1000, 1000))
         v64.append(x)
+    v64[rnd.randrange(16)] = 0.0                  # zeros, both signs
+    v64[rnd.randrange(16)] = -0.0
     v32 = [rnd.uniform(-1000, 1000) for _ in range(8)]
+    v32[rnd.randrange(8)] = 0.0
+    v32[rnd.randrange(8)] = -0.0
     i32 = [rnd.randint(-100000, 100000) for _ in range(8)]
+    i32[rnd.randrange(8)] = 0
     return v64, v32, i32
 
 
