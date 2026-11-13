@@ -54,7 +54,7 @@ reenigne (Unlicense; the microcode it contains is Intel's): XTCE, the cycle-exac
 
 XTCE-Blue (MIT, dbalsom; the microcode transcriptions it carries are of Intel's ROMs): cycle-exact, microcode-based 8088 and XT devices (from XTCE and MartyPC) - the golden model for the cycle-exact XT (M2), with the die transcriptions of the microcode, translation and group decode ROMs
 
-- **xtceblue**: <https://github.com/dbalsom/XTCE-Blue.git>, commit `0532ded7783f`, only microcode, src; our changes: `scripts/patches/xtceblue/` (1 patch)
+- **xtceblue**: <https://github.com/dbalsom/XTCE-Blue.git>, commit `0532ded7783f`, only microcode, src; our changes: `scripts/patches/xtceblue/` (2 patches)
 
 MartyPC (MIT, Daniel Balsom): the golden model for EGA and VGA (M3): character-clocked models of the IBM EGA's four chips and the VGA, their monitors; it carries the Bochs VGABIOS (LGPL-2.1), which runs on an 8088
 

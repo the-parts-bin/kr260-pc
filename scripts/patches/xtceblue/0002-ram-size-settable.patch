@@ -1,0 +1,19 @@
+Bus: the RAM size settable at build time (CONVENTIONAL_RAM_SIZE)
+
+kr260-pc runs its lockstep with a 640K XT as well as the default 736K
+(RAM up to the CGA at B8000).
+
+diff -ruN a/src/core/Bus.h b/src/core/Bus.h
+--- a/src/core/Bus.h	2026-11-13 17:21:19.077206655 +0100
++++ b/src/core/Bus.h	2026-11-13 17:21:19.088239400 +0100
+@@ -17,7 +17,10 @@
+ #include "bios.h"
+ 
+ #define ROM_BASE_ADDRESS 0xFE000
++// (kr260-pc's lockstep sets it: 0xA0000 for a 640K XT)
++#ifndef CONVENTIONAL_RAM_SIZE
+ #define CONVENTIONAL_RAM_SIZE 0xB8000
++#endif
+ #define CGA_ADDRESS 0xB8000
+ // The 32 KiB CPU aperture mirrors CGA's 16 KiB VRAM (address bit 14 is ignored).
+ #define CGA_APERTURE_SIZE 0x8000

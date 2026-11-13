@@ -807,12 +807,16 @@ xt-vga: obj/xtv/Vtb_xt $(BIOS) $(FONT) $(XUB) $(VGABIOS) $(ROOT)/tools/dosimg/ou
 
 # Machine lockstep: the cycle-exact CPU's machine (with XTCE-Blue's RAM size)
 # against XTCE-Blue's XT, compared every CPU clock (tb_xt.cpp, docs/M2.md):
-#   make xt-lockstep [LOCK_MS=3000] [LOCK_FD0=floppy.img] [LOCK_CKPT=2000]
+#   make xt-lockstep [LOCK_MS=3000] [LOCK_FD0=floppy.img] [LOCK_CKPT=2000] [LOCK_RAM=655360]
 # LOCK_CKPT: ms of machine time between snapshots for the replay of the
 # clocks before a difference (0: none)
 LOCK_MS ?= 3000
 LOCK_CKPT ?= 2000
-LOCK_OBJ ?= obj/xtl
+# LOCK_RAM: both machines' RAM in bytes (XTCE-Blue's default 753664: RAM up
+# to the CGA at B8000; 655360 for a real XT's 640K)
+LOCK_RAM ?= 753664
+LOCK_OBJ ?= obj/xtl$(if $(filter-out 753664,$(LOCK_RAM)),-$(LOCK_RAM))
+LOCK_OUT ?= out/xtl$(if $(filter-out 753664,$(LOCK_RAM)),-$(LOCK_RAM))
 XTCE_BIOS := out/xtce_glabios.rom
 
 $(XTCE_BIOS): $(XTCEB)/core/bios.h
@@ -825,16 +829,17 @@ $(LOCK_OBJ)/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(
 	mkdir -p $(LOCK_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
-		-GRAM_BYTES=753664 -GHAS_MDA=0 -CFLAGS "-std=c++23 -DXTCE_LOCKSTEP $(I8088_INC)" \
+		-GRAM_BYTES=$(LOCK_RAM) -GHAS_MDA=0 \
+		-CFLAGS "-std=c++23 -DXTCE_LOCKSTEP -DCONVENTIONAL_RAM_SIZE=$(LOCK_RAM) $(I8088_INC)" \
 		--top-module tb_xt -Mdir $(LOCK_OBJ) $(filter-out %.svh,$(XT_RTL)) \
 		$(CPU8088_SRC) xt/tb_xt.cpp \
 		$(XTCEB)/core/Logger.cpp $(XTCEB)/core/CycleLogMicrocode.cpp $(XTCEB)/core/Cga.cpp \
 		$(XTCEB)/core/Crtc.cpp $(XTCEB)/core/generated_808X/microcode_tables.cpp -o Vtb_xt
 
 xt-lockstep: $(LOCK_OBJ)/Vtb_xt $(XTCE_BIOS) $(FONT)
-	mkdir -p out/xtl
+	mkdir -p $(LOCK_OUT)
 	cd $(LOCK_OBJ) && ./Vtb_xt --rom $(abspath $(XTCE_BIOS))@fe000 --font $(FONT) --sw1 6d --ms $(LOCK_MS) \
-		--checkpoint $(LOCK_CKPT) --frames $(abspath out/xtl) --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0))) $(LOCK_FLAGS)
+		--checkpoint $(LOCK_CKPT) --frames $(abspath $(LOCK_OUT)) --every 50 $(if $(LOCK_FD0),--fd0 $(abspath $(LOCK_FD0))) $(LOCK_FLAGS)
 
 # The same machine with the cycle-exact CPU (EXACT_CPU)
 obj/xtx/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(UCODE)
