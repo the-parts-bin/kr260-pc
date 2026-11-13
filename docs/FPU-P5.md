@@ -425,8 +425,9 @@ FILD): 94 to 64 clocks a pass.
 Phase 1, second part (patches 0036-0040):
 - 0036: the CPU side. A register-form x87 instruction that went direct ends
   at its overlay's first word (a synthetic RNI, as the folded Jcc's), so
-  they issue one a clock instead of every three: FXCH 1 clock, dependent
-  FADD/FMUL 3 clocks apart. POD's loop 64 to 53.
+  they issue every two clocks instead of every three (the first word, then
+  the RNI delay slot where the next one issues; first written down here as
+  one a clock, a misreading of the RDTSC overhead). POD's loop 64 to 53.
 - 0037: one-dword loads (m32, m16) end at their first word too (held until
   the fault-checked operand has gone to the x87); FAST stores launch behind
   a posted command instead of falling back (FLD ST(0); FSTP m32 32 to 14).
@@ -434,11 +435,62 @@ Phase 1, second part (patches 0036-0040):
 - 0039: arithmetic with an m32/i32/m64/i16 operand (FMUL m32 8 to 3 clocks).
 - 0040: register compares (FCOM, FCOMP, FUCOM, FUCOMP, FCOMPP, FUCOMPP).
 
-Left for later: stores in the unit (a store's pop and flags may commit only
-after the CPU's memory write succeeds: a commit-on-success handshake with
-the store word; until then they drain the unit and go to the core),
-FNSTSW AX without a full drain, zeros and other specials in the pipe, the
-m64 load's eight-word overlay, FDIV.
+Phase 1, third part (patches 0041-0044):
+- 0041: the executor's own FAST add/multiply pipelines off (the unit has
+  its pipe; they were the build's worst path and cost LUTs).
+- 0042: zeros in the unit's pipe and loads.
+- 0043: every FAST direct store posts its command at once.
+- 0044: test x87_pf_reg_after (an x87 register form behind a store that
+  faults) and a simulation-only trace of the store path (+trace_p5).
+
+On the board (2026-11-13, POD race, frames a second from the
+grBufferSwap stub; the same track varies about 10%):
+
+| Build | Sound on | Sound off |
+|---|---|---|
+| old x87, 66 MHz memory bus | 4.7 | 9.0 (10.0 in an earlier run) |
+| unit, patches to 0041 | 5.2 | 9.2 |
+| unit, patches to 0043 | 5.8 | 10.1 |
+
+The loop went from 94 to 53 clocks a pass but POD gained 10-20%: the loop
+is no longer what limits it. Sound costs about 43% of the frame rate, as
+periodic stalls (frames between 70 and 325 ms with sound on).
+
+Where POD's loop spends its 53 clocks now (x87_pod_loop_timing, warm, the
+P5 testbench with +trace_p5):
+
+| Part | Clocks a pass | What sets it |
+|---|---|---|
+| 10 register forms (FXCH, FMUL, FADD, FADDP) | 20 | two clocks each: the overlay's first word, then the RNI delay slot |
+| 3 FILD m32 | 12 | four each: the direct load's demand read through paging |
+| FSTP m64 | ~9 | ~3 of it the old engine (command decode, store start, convert); the rest the overlay's two store words |
+| ADD, ADD, DEC, JNZ (taken) | ~6 | the integer side |
+| waiting on the last FADDP's result for the store | ~3 | the pipe's latency |
+
+Both big items are on the CPU side, in the core's issue logic:
+- One a clock for register forms needs (a) the dead-slot issue (B1,
+  hardwired_control) extended to them: an x87 register form that went
+  direct as predecessor (its first word is dead once direct_reg_r is set,
+  as a direct load's is), and as successor (no GPR, flag or EA reads; the
+  forms the unit takes, from opcode and ModR/M); (b) their commands past the
+  bridge, which takes one every two clocks (accept, then dispatch); (c) the
+  next launch allowed while the previous command is taken. Care: a
+  command must not reach the x87 for an instruction a fault then squashes
+  (x87_pf_reg_after covers the case reachable today).
+- FILD at about one a clock needs the VIPT load token with an x87
+  destination (section 3.2, item 3).
+Both touch the core's critical issue paths, with the P5 bitstream at 0.000 ns
+of slack (88.7% of LUTs). Estimated gain: about 16 of the 53 clocks; on the
+evidence above, a few percent of POD's frame rate.
+
+Area (P5 bitstream with 0043): the x87 is 17,900 of 103,900 LUTs: executor
+7,300 (its sequencer 3,900), the unit's pipe 2,600, the transfer FIFO 2,200,
+the command ROM 2,100, the register stack 2,000.
+
+Left for later: stores in the unit (2-3 clocks a store: skip the old
+engine's decode and start stages, take ST(0) at its writeback); FNSTSW AX
+without a full drain (6 clocks now); the CPU-side items above; the m64
+load's eight-word overlay; specials in the pipe; FDIV.
 
 Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in

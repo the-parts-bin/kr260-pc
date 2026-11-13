@@ -1,0 +1,258 @@
+tests: an x87 register form behind a faulting store; P5 store trace
+
+New x87_pf_reg_after (both CPUs): an integer store that faults on its page
+walk, the next instruction an x87 register form (FXCH, FLD1, FADDP, FMUL,
+FXCH), each run again after the #PF handler maps the page; the results and
+the status word must equal the same sequence with the page mapped. A command
+that reached the x87 before the squash would run twice. (Here the store
+waits for its walk before the next instruction issues; the test keeps any
+later change to the command path honest.)
+
++trace_p5 also shows the direct store's progress (launch, command, result
+reads, store words) and the old engine's side (store start, transfer FIFO,
+commit, pop, the unit idle): simulation only.
+
+diff --git a/tests/programs/x87_pf_reg_after.asm b/tests/programs/x87_pf_reg_after.asm
+new file mode 100644
+index 0000000..fc9c731
+--- /dev/null
++++ b/tests/programs/x87_pf_reg_after.asm
+@@ -0,0 +1,131 @@
++; x87_pf_reg_after.asm - an integer store that faults (its page walk finds the
++; page not present), the next instruction an x87 register form: that one is
++; squashed and runs again after the #PF handler, exactly once. Four forms
++; (FXCH, FLD1, FADDP, FMUL), each right behind a faulting MOV, against the same
++; sequence with the page mapped. A command that went to the x87 before the
++; squash would run twice.
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    cmp eax, PAGE
++    jne fail_handler
++    cmp dword [esp + 4], 2
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    mov edx, PAGE
++    ; with faults
++    fninit
++    fldpi
++    fld1
++    call unmap
++    mov [edx], eax
++    fxch st1
++    call unmap
++    mov [edx], eax
++    fld1
++    call unmap
++    mov [edx], eax
++    faddp st1, st0
++    call unmap
++    mov [edx], eax
++    fmul st0, st0
++    call unmap
++    mov [edx], eax
++    fxch st1
++    fstp qword [REF]
++    fstp qword [REF + 0x8]
++    fnstsw ax
++    mov [REF + 0x10], eax
++    ; the same, mapped
++    fninit
++    fldpi
++    fld1
++    mov [edx], eax
++    fxch st1
++    mov [edx], eax
++    fld1
++    mov [edx], eax
++    faddp st1, st0
++    mov [edx], eax
++    fmul st0, st0
++    mov [edx], eax
++    fxch st1
++    fstp qword [REF + 0x20]
++    fstp qword [REF + 0x28]
++    fnstsw ax
++    mov [REF + 0x30], eax
++    cmp dword [REF + 0x200], 5
++    jne fail
++    mov ecx, 5
++    mov esi, REF
++    mov edi, REF + 0x20
++    cld
++    repe cmpsd
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_pf_reg_after.json b/tests/programs/x87_pf_reg_after.json
+new file mode 100644
+index 0000000..306ab54
+--- /dev/null
++++ b/tests/programs/x87_pf_reg_after.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_reg_after.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 80adaff..288eb97 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1191,6 +1191,8 @@ always @(posedge clk) if (!reset && FAST && p5_issue && (p5h_kind == PK_ARITH))
+         (d.exec_op != ((p5h_op == 2'd0) ? X87_ARITH_ADD : (p5h_op == 2'd1) ? X87_ARITH_SUB : X87_ARITH_MUL)))
+         $error("P5 unit: decode of %h differs from x87_command_decode", p5h_fop);
+ end
++logic p5_ctl_ok_d;
++always @(posedge clk) p5_ctl_ok_d <= p5_ctl_ok;
+ always @(posedge clk) if (!reset && FAST && $test$plusargs("trace_p5")) begin
+     if (p5_take_cmd || p5_take_direct)
+         $display("P5 %0t take %h n=%0d", $time, p5_take_cmd ? cmd_fop : direct_m32_fop, p5q_count);
+@@ -1200,6 +1202,11 @@ always @(posedge clk) if (!reset && FAST && $test$plusargs("trace_p5")) begin
+         top, tag_word, p5h_raw0, p5h_rawi);
+     if (p5_wb) $display("P5 %0t wb phys %0d", $time, p5_wb_phys);
+     if (cmd_valid && cmd_ready && !p5_take_cmd) $display("P5 %0t core cmd %h", $time, cmd_fop);
++    if (store_pending) $display("C %0t store_pending", $time);
++    if (tx_produce_fire) $display("C %0t tx produce", $time);
++    if (tx_done_pending && (tx_commit || core_cmd_valid)) $display("C %0t tx commit", $time);
++    if (pop_pending) $display("C %0t pop", $time);
++    if (p5_ctl_ok && !p5_ctl_ok_d) $display("C %0t ctl ok", $time);
+ end
+ // synthesis translate_on
+ x87_p5_pipe #(.TW(1)) p5_pipe (
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index fae4492..f086c10 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -430,4 +430,13 @@ function int cosim_x87_idle();
+ endfunction
+ `endif
+ 
++// synthesis translate_off
++always @(posedge clk) if (reset_n && FAST && $test$plusargs("trace_p5")) begin
++    if (direct_launch && direct_candidate) $display("U %0t launch store=%0d reg=%0d", $time, direct_store, direct_reg);
++    if (st_cmd && br_accepted) $display("U %0t st cmd accepted", $time);
++    if (own_read && br_accepted) $display("U %0t st read accepted", $time);
++    if (br_read_complete) $display("U %0t read complete", $time);
++    if (direct_st_r && store_word) $display("U %0t store word hold=%0d", $time, store_hold);
++end
++// synthesis translate_on
+ endmodule
