@@ -5,6 +5,7 @@
 #   make mph         out/8088mph.img: 360K FreeDOS floppy that starts 8088 MPH
 #                    (the kernel runs it as its shell: no COMMAND.COM needed)
 #   make a5150       out/area5150.img: 720K FreeDOS floppy that starts Area 5150
+#   make a5150dos    out/area5150-dos.img: the same on MS-DOS 6.22 (WINCD), more free memory
 #                    (its files do not fit on 360K)
 #   make vgatest     out/vgatest/*.COM: VGA test programs (vgatest/*.asm, nasm),
 #                    and out/vt-NAME.img: a 360K FreeDOS floppy that runs one
@@ -18,7 +19,7 @@ CACHE ?= $(or $(PC_CACHE),$(abspath $(ROOT)/cache))
 FD    := $(CACHE)/freedos
 OUT   := out
 
-.PHONY: freedos freedos-floppy xtdev mph a5150 vgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk win98disk gamesdisk clean
+.PHONY: freedos freedos-floppy xtdev mph a5150 a5150dosvgatest mousetest sbtest v86test fputest cdtest nettest membench pnptest windisk win95disk win98disk gamesdisk clean
 
 freedos: $(OUT)/freedos.img
 
@@ -334,6 +335,19 @@ $(OUT)/area5150.img: mkdosimg.py $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS $(CACHE)/
 	printf 'SHELL=\\AREA5150.COM\r\n' > $(OUT)/a5150/CONFIG.SYS
 	python3 -I mkdosimg.py $@ --floppy 720 --boot $(OUT)/fat12.bin $(OUT)/fd/KERNEL.SYS \
 		$(OUT)/a5150/CONFIG.SYS $$(ls $(OUT)/a5150/* | grep -v CONFIG.SYS)
+
+# Area 5150 on MS-DOS 6.22 (your MSDN disc, WINCD, as windisk): it needs
+# nearly all of 640K, and FreeDOS's kernel leaves too little on an 8088 (a
+# memory allocation error after the temple scene)
+a5150dos: $(OUT)/area5150-dos.img
+
+$(OUT)/area5150-dos.img: mkdosimg.py $(OUT)/dos622/IO.SYS $(CACHE)/sources/area5150.zip
+	rm -rf $(OUT)/a5150dos && mkdir -p $(OUT)/a5150dos
+	unzip -qjo $(CACHE)/sources/area5150.zip -x '*.nfo' -d $(OUT)/a5150dos
+	printf 'FILES=8\r\nBUFFERS=4\r\nLASTDRIVE=B\r\nSHELL=A:\\AREA5150.COM\r\n' > $(OUT)/a5150dos/CONFIG.SYS
+	python3 -I mkdosimg.py $@ --floppy 720 --boot $(OUT)/dos622/boot.bin \
+		$(OUT)/dos622/IO.SYS $(OUT)/dos622/MSDOS.SYS $(OUT)/a5150dos/CONFIG.SYS \
+		$$(ls $(OUT)/a5150dos/* | grep -v CONFIG.SYS)
 
 clean:
 	rm -rf $(OUT)
