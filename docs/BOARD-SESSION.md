@@ -174,6 +174,14 @@ second, the frame timer at 70.2 Hz.
 The user watched it: right pace, looks perfect. Crystal Dream 2 (games disk,
 with sound) also ran end to end without a fault.
 
+The PCI board's memory bus as a Pentium board's, 66 MHz 3-1-1-1 (it had the
+486 boards' 33 MHz 3-2-2-2: POD's race spent half its time in memory waits),
+bitstream pci-voodoo-100-bus66.bin (md5 5271777f, WNS +0.008), machine
+bus66. MEMBENCH (counts in 220 ms) before and after: MOVS 156 -> 205 (+31%),
+READ 126 -> 131, ALU 1994 -> 1994, XMOVE 153 -> 186 (+22%). pci-voodoo now
+uses 60 of 64 UltraRAMs and 137.5 of 144 block RAM tiles, 86% of the LUTs: a
+larger L2 needs memory freed first.
+
 After a monitor switch dpwatch rebinds the DisplayPort driver; the ALSA card
 then fails (no DMA channels) and the driver dropped its audio state, so the
 PC's sound was gone until a reboot. Kernel patch 0003 keeps it: checked with
