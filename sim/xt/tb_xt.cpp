@@ -825,8 +825,17 @@ int main(int argc, char **argv)
 		const bool iotracing = iotrace > 0 && (iotrace_at == 0 || m.cycles / CLK_HZ * 1000 >= iotrace_at);
 		if (t.dbg_cyc && (tracing || (iotracing && io))) {
 			static const char *types[] = { "INTA", "IOR ", "IOW ", "HALT", "CODE", "MEMR", "MEMW", "PASV" };
-			printf("%10.3f us  %s %05x %02x\n", m.cycles / CLK_HZ * 1e6, types[t.dbg_type],
+			printf("%10.3f us  %s %05x %02x", m.cycles / CLK_HZ * 1e6, types[t.dbg_type],
 			       t.dbg_addr, t.dbg_data);
+			// (the CGA's ports: the 6845's state too, from cgax's debug port)
+			if (io && (t.dbg_addr & 0xffff0) == 0x3d0 && t.dbg_cga) {
+				uint64_t v = t.dbg_cga, w = t.dbg_cga2;
+				printf("  hs %d vs %d hde %d vde %d hcc %3d vlc %2d vcc %3d vtac %2d in_vta %d last_row %d last_line %d",
+				       int(v >> 52 & 1), int(v >> 51 & 1), int(v >> 50 & 1), int(v >> 49 & 1),
+				       int(v >> 32 & 255), int(v >> 24 & 255), int(v >> 16 & 255),
+				       int(w >> 56 & 63), int(w >> 55 & 1), int(w >> 53 & 1), int(w >> 54 & 1));
+			}
+			printf("\n");
 			if (tracing)
 				trace--;
 			else
