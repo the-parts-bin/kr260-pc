@@ -8,7 +8,8 @@ builds were affected (the P5 unit replays into the same microprograms).
 
 The exponents are now kept unbounded (17 bits, signed). A tiny result is
 denormalized before its one rounding (the rounding micro-op shifts the
-56-bit window right by 1 - e, the lost bits into the sticky bit), so it
+56-bit window right by 1 - e, the lost bits into the sticky bit; one
+shifter serves both micro-ops), so it
 rounds where the denormal's last bit is; it packs as a denormal, the
 smallest normal if the rounding carried, or a zero, with UE when inexact
 (the masked response; an unmasked UE still raises from the flag, as divide
@@ -168,8 +169,8 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
 +                    logic [55:0] w56;
  
 +                    // (a tiny sum is denormalized first: one rounding)
-+                    w56 = (add_exp_r <= 17'sd0) ? denormalize56(work_r[55:0], add_exp_r) : work_r[55:0];
-+                    tiny_r <= add_exp_r <= 17'sd0;
++                    w56 = dn_tiny ? dn_shifted : work_r[55:0];
++                    tiny_r <= dn_tiny;
                      if (precision_control == 2'b00) begin
 -                        prepared_work = {44'h0, work_r[55:32]};
 -                        prepared_guard = work_r[31];
@@ -188,29 +189,19 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
                      end
                      prepared_increment =
                          (rounding_mode == 2'b00)
-@@ -968,6 +1066,7 @@
-                     logic prepared_sticky;
-                     logic prepared_increment;
- 
-+                    logic signed [16:0] product_exp;
-                     if (mul_product[111]) begin
-                         normalized_sig = mul_product[111:59];
-                         normalized_guard = mul_product[58];
-@@ -979,6 +1078,13 @@
+@@ -979,6 +1077,11 @@
                          normalized_round = mul_product[56];
                          normalized_sticky = |mul_product[55:0];
                      end
 +                    // (a tiny product is denormalized first: one rounding)
-+                    product_exp = mul_exp_r + (mul_product[111] ? 17'sd1 : 17'sd0);
-+                    tiny_r <= product_exp <= 17'sd0;
-+                    if (product_exp <= 17'sd0)
++                    tiny_r <= dn_tiny;
++                    if (dn_tiny)
 +                        {normalized_sig, normalized_guard, normalized_round, normalized_sticky} =
-+                            denormalize56({normalized_sig, normalized_guard, normalized_round,
-+                                           normalized_sticky}, product_exp);
++                            dn_shifted;
  
                      round_r <= 1'b0;
                      if (precision_control == 2'b00) begin
-@@ -1214,39 +1320,25 @@
+@@ -1214,39 +1317,25 @@
                  end
  
                  X87_PACK_PACK_ADDSUB: begin
@@ -266,7 +257,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
                  end
  
                  X87_PACK_PACK_DIVSQRT: begin
-@@ -1531,7 +1623,7 @@
+@@ -1531,7 +1620,7 @@
  always_ff @(posedge clk) begin
      if (reset) begin
          add_small_r <= 56'h0;
@@ -275,7 +266,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
          add_result_sign_r <= 1'b0;
          add_small_sign_r <= 1'b0;
      end else if (seq_exec_valid) begin
-@@ -1549,10 +1641,10 @@
+@@ -1549,10 +1638,10 @@
  
          if (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) begin
              if ((work_r[56:0] != 57'h0) && work_r[56])
@@ -289,7 +280,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
          end
  
          if (divsqrt_iterate)
-@@ -1573,13 +1665,13 @@
+@@ -1573,13 +1662,13 @@
                  add_small_r <= b_extended;
                  add_result_sign_r <= operand.sign;
                  add_small_sign_r <= effective_b_sign;
@@ -305,7 +296,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
                  exponent_delta = operand_b.exp - operand.exp;
              end
              if (exponent_delta >= 15'd56)
-@@ -1673,14 +1765,14 @@
+@@ -1673,14 +1762,14 @@
          mul_p11_r <= 58'd0;
          mul_limb1_r <= 29'h0;
          mul_limb2_r <= 31'h0;
@@ -322,7 +313,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
            mul_limb1_r <= mul_limb1_sum;
        end
        if (fm1_valid)
-@@ -1699,11 +1791,11 @@
+@@ -1699,11 +1788,11 @@
          endcase
  
          if ((uop.alu_route == X87_ALU_PREP_ROUND_MUL) && mul_product[111])
@@ -336,9 +327,29 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
              mul_limb1_r <= mul_limb1_sum;
          end
        end
-@@ -1719,14 +1811,18 @@
+@@ -1718,15 +1807,38 @@
+     end
  // synthesis translate_on
  
++// One denormalizer for the add and multiply rounding micro-ops (never in
++// the same micro-op): the 56-bit window and the unbounded exponent of the
++// one now, its tiny flag and the window shifted for a tiny result.
++logic [55:0]        dn_window, dn_shifted;
++logic signed [16:0] dn_exp;
++logic               dn_tiny;
++always_comb begin
++    if (uop.alu_route == X87_ALU_PREP_ROUND_MUL) begin
++        dn_window = mul_product[111] ? {mul_product[111:58], mul_product[57], |mul_product[56:0]}
++                                     : {mul_product[110:57], mul_product[56], |mul_product[55:0]};
++        dn_exp = mul_exp_r + (mul_product[111] ? 17'sd1 : 17'sd0);
++    end else begin
++        dn_window = work_r[55:0];
++        dn_exp = add_exp_r;
++    end
++    dn_tiny = dn_exp <= 17'sd0;
++    dn_shifted = denormalize56(dn_window, dn_exp);
++end
++
  // ---- FAST add/subtract pipeline (see fast_add_go) ----
 +// (only where the result cannot leave the exponent range: these do not
 +// check it; the microprograms do)
@@ -357,7 +368,7 @@ diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
  
  // PREP_ROUND_MUL and PACK_MUL in one step.
  x87_reg_t    fm_result_c;
-@@ -1739,11 +1835,11 @@
+@@ -1739,11 +1851,11 @@
      if (mul_product[111]) begin
          nsig = mul_product[111:59]; ng = mul_product[58]; nr = mul_product[57];
          ns = |mul_product[56:0];
