@@ -23,6 +23,8 @@
 // the board. The AT's IDE drives are pc-run's (sw/pc-run/ide.cpp, built in):
 // --hd the primary master, --cd a CD-ROM at the secondary master, --ide any
 // position (not in snapshots: the drives start afresh after --restore).
+// --disk-delay MAX[:SEED] holds each disk request a random 0..MAX
+// microseconds before serving it, as pc-run's polling does on the board.
 // --net loopback gives the AT's NE2000 a wire that sends its frames back
 // (sw/pc-run/net.cpp); --pnp describes the 486's cards to its Plug and Play
 // logic as pc-run does (sw/pc-run/isapnp.cpp).
@@ -51,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <random>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -189,6 +192,10 @@ int main(int argc, char **argv)
 	double ckpt_ms = 0;
 	size_t replay_history = 2000;
 	uint64_t stop_at = ~0ull;
+	unsigned disk_delay_us = 0;         // --disk-delay MAX[:SEED]
+	std::mt19937 disk_rng(1);
+	bool mb_delaying = false;
+	uint64_t mb_serve_at = 0;
 
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
@@ -255,6 +262,12 @@ int main(int argc, char **argv)
 			ckpt_ms = atof(argv[++i]);
 		} else if (a == "--replay-history" && more) {
 			replay_history = atol(argv[++i]);
+		} else if (a == "--disk-delay" && more) {
+			std::string v = argv[++i];
+			size_t c = v.find(':');
+			disk_delay_us = atol(v.c_str());
+			if (c != std::string::npos)
+				disk_rng.seed(strtoul(v.c_str() + c + 1, nullptr, 0));
 		} else if (a == "--stop-at" && more) {
 			stop_at = strtoull(argv[++i], nullptr, 0);
 		} else if (a[0] != '+') {
@@ -688,6 +701,17 @@ int main(int argc, char **argv)
 				break;
 			}
 #endif
+			// --disk-delay: each request waits a random 0..MAX us first,
+			// as pc-run's polling on the board makes it wait
+			if (t.blk_pending && disk_delay_us > 0) {
+				if (!mb_delaying) {
+					mb_delaying = true;
+					mb_serve_at = m.cycles + uint64_t(double(disk_rng() % (disk_delay_us + 1)) * CLK_HZ / 1e6);
+				}
+				if (m.cycles < mb_serve_at)
+					break;
+				mb_delaying = false;
+			}
 			if (t.blk_pending) {
 				mb_n = t.blk_count * 128;
 				mb_lba = t.blk_lba;

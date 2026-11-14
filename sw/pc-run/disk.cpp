@@ -7,7 +7,10 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 namespace pc {
 
@@ -165,7 +168,31 @@ bool DiskService::poll(Regs &regs)
 	regs.write(reg::BLK_DONE, ok ? 0 : 1);
 	requests_++;
 	errors_ += !ok;
+	log_request(dev, write, lba, count, ok, data);
 	return true;
+}
+
+// PC_DISK_LOG=FILE: a line per mailbox sector request (debugging the
+// machines' disk timing): monotonic microseconds, device, r/w, LBA, count,
+// ok, and an FNV-1a hash of the data
+void DiskService::log_request(unsigned dev, bool write, uint64_t lba, unsigned count, bool ok,
+			      const uint8_t *data)
+{
+	static FILE *f = [] {
+		const char *p = getenv("PC_DISK_LOG");
+		return p && *p ? fopen(p, "a") : nullptr;
+	}();
+	if (!f)
+		return;
+	uint32_t h = 2166136261u;
+	for (unsigned i = 0; ok && count <= 8 && i < count * SECTOR; i++)
+		h = (h ^ data[i]) * 16777619u;
+	timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	fprintf(f, "%lld %u %c %llu %u %d %08x\n",
+		(long long)t.tv_sec * 1000000 + t.tv_nsec / 1000, dev, write ? 'w' : 'r',
+		(unsigned long long)lba, count, ok, h);
+	fflush(f);
 }
 
 }  // namespace pc

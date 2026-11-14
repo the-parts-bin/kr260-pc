@@ -64,6 +64,8 @@ private:
 	NetService *net_ = nullptr;
 	bool poll_ide(Regs &regs);
 	bool poll_net(Regs &regs);
+	void log_request(unsigned dev, bool write, uint64_t lba, unsigned count, bool ok,
+			 const uint8_t *data);
 	uint64_t requests_ = 0, errors_ = 0;
 };
 
