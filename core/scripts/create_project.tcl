@@ -170,7 +170,8 @@ if {[info exists ::env(PC_486)] && $::env(PC_486) == 1} {
         if {$f ne "" && ![string match boards/* $f]} { lappend srcs $z486/$f }
     }
     add_files -norecurse [concat $srcs [list $top/machines/at/z386_atbus.sv $z486/ucode.hex \
-        $z486/pla_entry_rom.hex $z486/pla_group_entry.hex $z486/x87/x87_ucode.mem] \
+        $z486/pla_entry_rom.hex $z486/pla_group_entry.hex $z486/x87/x87_ucode.mem \
+        $z486/x87/x87_command_decode.mem] \
         [glob $z486/*.svh $z486/x87/*.svh] [list $z486/x87/x87_logexp_rom.sv]]
     # (included by x87_control.sv, not compiled alone)
     set_property file_type {Verilog Header} [get_files $z486/x87/x87_logexp_rom.sv]
