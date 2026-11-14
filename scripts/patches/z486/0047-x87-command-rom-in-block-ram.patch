@@ -1,12 +1,15 @@
 x87: the command ROM in block RAM on Xilinx
 
-Vivado implemented x87_command_rom's case function (2048 x 23 bits) as
-some 2000 LUTs, as it did the microcode ROM before that got its
-Z486_XILINX block RAM branch. The command ROM gets the same: an array
-read from x87_command_decode.mem, which build_x87_command_decode.py now
-writes beside the .mif and .svh (the same words; regenerating reproduces
-all three). Checked: the image equals the case function at all 2048
+As the microcode ROM's Z486_XILINX branch: x87_command_rom reads an array
+from x87_command_decode.mem, which build_x87_command_decode.py now writes
+beside the .mif and .svh (the same words; regenerating reproduces all
+three). Checked: the image equals the case function at all 2048
 addresses. The simulation builds keep the function (no Z486_XILINX).
+
+On the P5 bitstream the ROM goes to two block RAMs, but the LUT count
+hardly moves: the ~2000 LUTs a hierarchical utilization report gave
+command_rom were mostly x87_control's logic, which Vivado's rebuilt
+hierarchy files under that instance.
 
 diff --git a/x87/x87_command_rom.sv b/x87/x87_command_rom.sv
 --- a/x87/x87_command_rom.sv
