@@ -10,9 +10,9 @@ CXXFLAGS += -std=c++17 -Wall -Wextra
 
 all: pc-run
 
-pc-run: main.cpp shell.cpp disk.cpp ide.cpp net.cpp isapnp.cpp input.cpp control.cpp picture.cpp \
+pc-run: main.cpp shell.cpp disk.cpp ide.cpp cdimage.cpp net.cpp isapnp.cpp input.cpp control.cpp picture.cpp \
 		cmos.cpp la.cpp shell.h disk.h ide.h net.h isapnp.h input.h control.h picture.h cmos.h la.h
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.cpp shell.cpp disk.cpp ide.cpp net.cpp isapnp.cpp \
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.cpp shell.cpp disk.cpp ide.cpp cdimage.cpp net.cpp isapnp.cpp \
 		input.cpp control.cpp picture.cpp cmos.cpp la.cpp
 
 install: pc-run
@@ -33,11 +33,11 @@ test_cmos: test_cmos.cpp cmos.cpp cmos.h shell.h
 test_input: test_input.cpp input.cpp input.h
 	$(CXX) $(CXXFLAGS) -o $@ test_input.cpp input.cpp
 
-test_disk: test_disk.cpp disk.cpp ide.cpp net.cpp disk.h ide.h net.h shell.h
-	$(CXX) $(CXXFLAGS) -o $@ test_disk.cpp disk.cpp ide.cpp net.cpp
+test_disk: test_disk.cpp disk.cpp ide.cpp cdimage.cpp net.cpp disk.h ide.h cdimage.h net.h shell.h
+	$(CXX) $(CXXFLAGS) -o $@ test_disk.cpp disk.cpp ide.cpp cdimage.cpp net.cpp
 
-test_ide: test_ide.cpp disk.cpp ide.cpp net.cpp disk.h ide.h net.h shell.h
-	$(CXX) $(CXXFLAGS) -o $@ test_ide.cpp disk.cpp ide.cpp net.cpp
+test_ide: test_ide.cpp disk.cpp ide.cpp cdimage.cpp net.cpp disk.h ide.h cdimage.h net.h shell.h
+	$(CXX) $(CXXFLAGS) -o $@ test_ide.cpp disk.cpp ide.cpp cdimage.cpp net.cpp
 
 test_net: test_net.cpp net.cpp net.h
 	$(CXX) $(CXXFLAGS) -o $@ test_net.cpp net.cpp

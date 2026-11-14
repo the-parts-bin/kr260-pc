@@ -88,6 +88,13 @@ module pc_shell (
     input  wire  [15:0] m_out_data,
     output wire   [1:0] m_out_ready,
 
+    // CD audio samples (CD_PCM) for the machine's sound card, m_clk domain:
+    // {left, right} while m_cd_valid, m_cd_take takes one (m_cd_data follows
+    // a clock later: a block RAM's read)
+    output wire         m_cd_valid,
+    output wire  [31:0] m_cd_data,
+    input  wire         m_cd_take,
+
     // Disk mailbox, machine side (m_clk domain), see blk_mailbox
     input  wire         m_blk_req,
     input  wire         m_blk_write,
@@ -231,6 +238,10 @@ module pc_shell (
     wire  [1:0] chan_in_push, chan_out_pop, chan_out_valid;
     wire  [7:0] chan_in_data;
     wire [15:0] chan_in_free, chan_out_data;
+    wire        cd_push;
+    wire [31:0] cd_sample;
+    wire [10:0] cd_count;
+    wire [11:0] cd_room = 12'd1024 - {1'b0, cd_count};
 
     wire        mach_run, ld_push, ld_full;
     wire [31:0] mach_cfg0, mach_cfg1, mach_cfg2, mach_cfg3, mach_cfg4;
@@ -281,6 +292,7 @@ module pc_shell (
         .out_frames(out_frames), .out_underruns(out_underruns),
         .chan_in_push(chan_in_push), .chan_in_data(chan_in_data), .chan_in_free(chan_in_free),
         .chan_out_pop(chan_out_pop), .chan_out_valid(chan_out_valid), .chan_out_data(chan_out_data),
+        .cd_push(cd_push), .cd_sample(cd_sample), .cd_room(cd_room),
         .blk_pending(blk_pending), .blk_write(blk_write), .blk_dev(blk_dev),
         .blk_count(blk_count), .blk_lba(blk_lba), .blk_kind(blk_kind), .blk_ext(blk_ext),
         .blk_resp(blk_resp), .blk_ack(blk_ack), .blk_err(blk_err),
@@ -362,6 +374,16 @@ module pc_shell (
     // Byte channels; the machine side is held in reset with the shell
     wire m_rst;
     cdc_sync #(.W(1), .INIT(1'b1)) m_rst_sync (.clk(m_clk), .d(rst), .q(m_rst));
+
+    // CD audio: 1024 samples (23 ms at 44.1 kHz) in one block RAM; pc-run
+    // keeps it filled, the machine takes a sample every 1/44100 s
+    wire cd_empty;
+    async_fifo #(.W(32), .DEPTH_LOG2(10), .SYNC_READ(1)) cd_fifo (
+        .wr_clk(clk), .wr_rst(rst), .wr_en(cd_push), .wr_data(cd_sample),
+        .wr_full(), .wr_count(cd_count),
+        .rd_clk(m_clk), .rd_rst(m_rst), .rd_en(m_cd_take), .rd_data(m_cd_data), .rd_empty(cd_empty)
+    );
+    assign m_cd_valid = !cd_empty;
 
     blk_mailbox blk (
         .clk(clk), .rst(rst),

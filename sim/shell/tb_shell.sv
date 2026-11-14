@@ -50,6 +50,8 @@ module tb_shell (
 
     output wire         blk_pass,
     output wire         blk_fail,
+    output logic [15:0] cd_got,         // CD samples the machine side took
+    output logic [15:0] cd_bad,         // ...not {n, ~n}
     output wire         irq,
 
     output wire         vid_clk,
@@ -98,6 +100,30 @@ module tb_shell (
         .pass(blk_pass), .fail(blk_fail)
     );
 
+    // CD audio: a sample taken every 8 clocks while there is one, checked
+    // against {n, ~n} a clock later (the FIFO's block RAM read)
+    wire        cd_valid;
+    wire [31:0] cd_data;
+    logic       cd_take, cd_took;
+    logic [2:0] cd_div;
+    always_ff @(posedge m_clk) begin
+        cd_div <= cd_div + 1'b1;
+        cd_take <= cd_div == 0 && cd_valid && !cd_take;
+        cd_took <= cd_take;
+        if (cd_took) begin
+            cd_got <= cd_got + 1'b1;
+            if (cd_data != {cd_got, ~cd_got})
+                cd_bad <= cd_bad + 1'b1;
+        end
+        if (!resetn) begin
+            cd_div <= 0;
+            cd_take <= 0;
+            cd_took <= 0;
+            cd_got <= 0;
+            cd_bad <= 0;
+        end
+    end
+
     pc_shell shell (
         .clk(clk), .resetn(resetn),
         .s_axi_awaddr(s_axi_awaddr), .s_axi_awprot(3'd0), .s_axi_awvalid(s_axi_awvalid),
@@ -123,6 +149,7 @@ module tb_shell (
         .m_clk(m_clk), .m_in_valid(m_in_valid), .m_in_data(m_in_data), .m_in_ready(loop),
         .m_out_valid(loop), .m_out_data({~m_in_data[15:8], m_in_data[7:0] + 8'd1}),
         .m_out_ready(m_out_ready),
+        .m_cd_valid(cd_valid), .m_cd_data(cd_data), .m_cd_take(cd_take),
         .m_blk_req(b_req), .m_blk_write(b_write), .m_blk_dev(2'd1), .m_blk_count(b_count),
         .m_blk_lba(b_lba), .m_blk_kind(1'b0), .m_blk_ext(64'd0), .m_blk_resp(),
         .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),

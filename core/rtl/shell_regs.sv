@@ -19,6 +19,7 @@
 //   0x030 CAP_FRAME     clocks per frame
 //   0x034 CAP_FRAMES    frames captured
 //   0x038 CAP_OVERRUNS  lines dropped
+//   (0x110 CD_PCM, 0x114 CD_STATUS: below)
 //   0x040 OUT_H         [11:0] x0  [27:16] width        (scanout window)
 //   0x044 OUT_V         [10:0] y0  [26:16] height
 //   0x048 OUT_FRAMES    output frames
@@ -147,6 +148,12 @@ module shell_regs #(
     output logic  [1:0] chan_in_push,
     output logic  [7:0] chan_in_data,
     input  wire  [15:0] chan_in_free,           // {channel 1, channel 0}
+
+    // CD audio into the machine: 0x110 CD_PCM (write: a sample, left in
+    // 31:16, right in 15:0), 0x114 CD_STATUS ([11:0] room, in samples)
+    output logic        cd_push,
+    output logic [31:0] cd_sample,
+    input  wire  [11:0] cd_room,
     output logic  [1:0] chan_out_pop,
     input  wire   [1:0] chan_out_valid,
     input  wire  [15:0] chan_out_data,
@@ -212,6 +219,7 @@ module shell_regs #(
         chan_in_push <= 0;
         blk_ack <= 0;
         ld_push <= 0;
+        cd_push <= 0;
         if (s_axi_bvalid && s_axi_bready)
             s_axi_bvalid <= 0;
         if (wr) begin
@@ -228,6 +236,10 @@ module shell_regs #(
             10'h035: mach_cfg3 <= s_axi_wdata;
             10'h03a: mach_cfg4 <= s_axi_wdata;
             10'h041: irq_en <= s_axi_wdata[1:0];
+            10'h044: begin
+                cd_push <= 1;
+                cd_sample <= s_axi_wdata;
+            end
             10'h03e: blk_resp[31:0] <= s_axi_wdata;
             10'h03f: blk_resp[63:32] <= s_axi_wdata;
             10'h040: blk_resp[95:64] <= s_axi_wdata;
@@ -267,6 +279,7 @@ module shell_regs #(
         if (rst) begin
             s_axi_bvalid <= 0;
             chan_in_push <= 0;
+            cd_push <= 0;
             blk_ack <= 0;
             blk_err <= 0;
             blk_resp <= 0;
@@ -380,6 +393,7 @@ module shell_regs #(
             10'h041: s_axi_rdata <= {30'd0, irq_en};
             10'h042: s_axi_rdata <= {30'd0, irq_src};
             10'h043: s_axi_rdata <= {22'd0, vid_axi};
+            10'h045: s_axi_rdata <= {20'd0, cd_room};
             10'h036: s_axi_rdata <= mem_base[31:0];
             10'h037: s_axi_rdata <= {24'd0, mem_base[39:32]};
             10'h038: s_axi_rdata <= {16'd0, mach_peek_addr};

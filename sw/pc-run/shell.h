@@ -21,6 +21,7 @@ enum : uint32_t {
 	BLK_EXT0 = 0x0f0, BLK_EXT1 = 0x0f4,		// an IDE event
 	BLK_RESP0 = 0x0f8, BLK_RESP1 = 0x0fc, BLK_RESP2 = 0x100,	// its response
 	IRQ_ENABLE = 0x104, IRQ_STATUS = 0x108,	// the interrupt's sources
+	CD_PCM = 0x110, CD_STATUS = 0x114,	// CD audio: a sample in; [11:0] room (samples)
 	LD_ADDR = 0x0c0, LD_DATA = 0x0c4, LD_STATUS = 0x0c8,
 	BLK_BUF = 0x1000,   // 4 KiB sector buffer
 };

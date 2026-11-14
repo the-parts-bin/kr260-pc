@@ -372,6 +372,19 @@ int main(int argc, char **argv)
 	wr(0x5, 0x0e);
 	ticks(10);
 	check(L() == 0, "FM volume: left off");
+	t->fm_l = t->fm_r = 0;
+
+	// The CD-ROM drive's audio: 28h's volume (reset: off)
+	t->cd_l = 8000;
+	t->cd_r = -8000;
+	ticks(10);
+	check(L() == 0 && R() == 0, "CD: off after reset");
+	wr(0x4, 0x28);
+	wr(0x5, 0xee);
+	ticks(10);
+	snprintf(what, sizeof what, "CD: %d, %d", L(), R());
+	check(L() > 3000 && R() == -L(), what);
+	t->cd_l = t->cd_r = 0;
 #endif
 
 	printf("%d failures\n", failures);
@@ -529,5 +542,23 @@ static void sb16_tests()
 	ticks(10);
 	snprintf(what, sizeof what, "output gain x2: %d", L());
 	check(L() > R() / 4 && L() < R() / 2, what);
+	mixer(0x41, 0x00);
+
+	// The CD's volume (36h/37h, off after reset) and its output switches
+	// (3Ch bits 2, 1); with the DAC's sample the sum saturates, not wraps
+	t->cd_l = 30000;
+	t->cd_r = 30000;
+	ticks(10);
+	int dac = L();
+	mixer(0x36, 0xf8);
+	mixer(0x37, 0xf8);
+	ticks(10);
+	snprintf(what, sizeof what, "CD on top of the DAC: %d (DAC %d)", L(), dac);
+	check(L() > dac + 10000, what);
+	mixer(0x3c, 0x1f & ~0x04);      // CD left off
+	ticks(10);
+	check(L() == dac && R() > dac + 10000, "3Ch: CD left switched off");
+	mixer(0x3c, 0x1f);
+	t->cd_l = t->cd_r = 0;
 }
 #endif

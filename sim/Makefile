@@ -533,7 +533,7 @@ $(OPL3_DIR)/opl3_pkg.sv:
 	$(ROOT)/scripts/fetch.sh ao486
 
 # The AT harness's IDE drives: pc-run's (sw/pc-run/ide.h)
-TB_AT_CPP := $(abspath $(ROOT)/sw/pc-run/ide.cpp $(ROOT)/sw/pc-run/disk.cpp $(ROOT)/sw/pc-run/net.cpp $(ROOT)/sw/pc-run/isapnp.cpp)
+TB_AT_CPP := $(abspath $(ROOT)/sw/pc-run/ide.cpp $(ROOT)/sw/pc-run/cdimage.cpp $(ROOT)/sw/pc-run/disk.cpp $(ROOT)/sw/pc-run/net.cpp $(ROOT)/sw/pc-run/isapnp.cpp)
 
 AT_RTL = $(SPK286_RTL) $(ROOT)/rtl/chipset/at/rtc146818.sv $(ROOT)/rtl/chipset/at/kbc8042.sv \
 	$(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_pro.sv $(ROOT)/rtl/common/word_ram.sv \

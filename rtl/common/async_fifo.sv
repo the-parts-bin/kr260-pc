@@ -1,12 +1,14 @@
 // Asynchronous FIFO with Gray-coded pointers. First-word fall-through on the
 // read side: rd_data is valid whenever !rd_empty, rd_en takes it. wr_count
 // is the fill level seen from the write side (it may lag reads by a few
-// cycles, so it never under-reports).
+// cycles, so it never under-reports). SYNC_READ = 1 registers rd_data (a
+// block RAM's read): it follows a take a clock later, for slow readers.
 `default_nettype none
 
 module async_fifo #(
     parameter int W = 8,
-    parameter int DEPTH_LOG2 = 4
+    parameter int DEPTH_LOG2 = 4,
+    parameter bit SYNC_READ = 0
 ) (
     input  wire          wr_clk,
     input  wire          wr_rst,
@@ -64,7 +66,14 @@ module async_fifo #(
 
     wire [N:0] rptr_next = rptr + 1'b1;
     assign rd_empty = rgray == wgray_r;
-    assign rd_data = mem[rptr[N-1:0]];
+    generate
+        if (SYNC_READ) begin : g_sync
+            always_ff @(posedge rd_clk)
+                rd_data <= mem[rptr[N-1:0]];
+        end else begin : g_async
+            assign rd_data = mem[rptr[N-1:0]];
+        end
+    endgenerate
 
     always_ff @(posedge rd_clk) begin
         if (rd_en && !rd_empty) begin

@@ -151,6 +151,8 @@ public:
 	int out_frames() const { return out_frames_; }
 	bool blk_pass() const { return top_.blk_pass; }
 	bool blk_fail() const { return top_.blk_fail; }
+	unsigned cd_got() const { return top_.cd_got; }
+	unsigned cd_bad() const { return top_.cd_bad; }
 	bool irq() const { return top_.irq; }
 	uint64_t now_ps() const { return now_; }
 
@@ -392,6 +394,22 @@ int test_channels(Harness &h)
 	return fail;
 }
 
+// CD audio (CD_PCM, CD_STATUS): more samples than the FIFO holds, written
+// while there is room, all taken in order on the machine side (tb_shell.sv)
+int test_cd_audio(Harness &h)
+{
+	int fail = check("CD_STATUS", h.read(0x114), 1024);
+	const unsigned n = 3000;
+	unsigned sent = 0;
+	for (int i = 0; i < 400000 && h.cd_got() < n; i++) {
+		unsigned room = h.read(0x114) & 0xfff;
+		for (unsigned k = 0; k < room && sent < n; k++, sent++)
+			h.write(0x110, (sent & 0xffff) << 16 | (~sent & 0xffff));
+	}
+	printf("CD audio: sent %u, taken %u, %u wrong\n", sent, h.cd_got(), h.cd_bad());
+	return fail + (h.cd_got() != n || h.cd_bad() != 0);
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -410,6 +428,7 @@ int main(int argc, char **argv)
 	h.write(REG_FB_LO, FB_BASE & 0xffffffff);
 	h.write(REG_FB_HI, FB_BASE >> 32);
 	fail += test_channels(h);
+	fail += test_cd_audio(h);
 	fail += test_disk(h);
 	h.write(REG_CTRL, ext ? 3 : 7);  // capture, scanout (, test card)
 

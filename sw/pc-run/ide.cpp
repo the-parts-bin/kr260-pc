@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "cdimage.h"
+
 namespace pc {
 
 namespace {
@@ -108,16 +110,36 @@ struct IdeService::Drive {
 	bool lba_mode = false;
 	uint8_t drvhead = 0;
 
-	// ATAPI CD-ROM
+	// ATAPI CD-ROM: the disc (from img's path: an ISO or a CUE sheet)
+	std::unique_ptr<CdImage> cd;
 	bool attention = true;
 	uint8_t sense_key = 0, asc = 0, ascq = 0;
 	uint8_t pkt[12] = {};
 	unsigned limit = 2048;      // the host's byte count per DRQ
 	bool reading = false;       // READ(10/12) under way
 	uint32_t rd_lba = 0, rd_left = 0;
+	// Audio play: frames [play_lba, play_end), the frame being played out
+	enum Audio : uint8_t { A_NONE = 0x15, A_PLAYING = 0x11, A_PAUSED = 0x12, A_DONE = 0x13,
+			       A_ERROR = 0x14 } audio = A_NONE;
+	uint32_t play_lba = 0, play_end = 0;
+	uint8_t frame[CD_RAW] = {};
+	unsigned frame_pos = CD_FRAME_SAMPLES;  // samples of frame played (all: read the next)
+	uint8_t vol[2] = { 0xff, 0xff };        // audio control page: ports 0 and 1
+	uint8_t chsel[2] = { 0x01, 0x02 };      // ...their channels (left, right)
 
 	uint64_t sectors() const { return img ? img->sectors() : 0; }
-	uint32_t cd_sectors() const { return uint32_t(sectors() / (CD_SECTOR / SECTOR)); }
+	uint32_t cd_sectors() const { return cd ? cd->leadout() : 0; }
+	void load_disc()
+	{
+		cd.reset();
+		audio = A_NONE;
+		if (!img)
+			return;
+		auto c = std::make_unique<CdImage>();
+		std::string err;
+		if (c->open(img->path(), err))
+			cd = std::move(c);
+	}
 };
 
 IdeService::IdeService() = default;
@@ -132,6 +154,8 @@ void IdeService::attach(unsigned slot, IdeKind kind, std::unique_ptr<DiskImage> 
 	d->img = std::move(image);
 	if (kind == IdeKind::Disk)
 		d->cyls = unsigned(std::min<uint64_t>(d->sectors() / (HEADS * SPT), 16383));
+	if (kind == IdeKind::Cdrom)
+		d->load_disc();
 	drives_[slot] = std::move(d);
 }
 
@@ -146,6 +170,7 @@ void IdeService::change_disc(unsigned slot, std::unique_ptr<DiskImage> image)
 	if (slot >= IDE_SLOTS || !drives_[slot] || drives_[slot]->kind != IdeKind::Cdrom)
 		return;
 	drives_[slot]->img = std::move(image);
+	drives_[slot]->load_disc();
 	drives_[slot]->attention = true;
 }
 
@@ -438,18 +463,23 @@ IdeResponse cd_data(Drive &d, const IdeEvent &ev, unsigned n)
 IdeResponse cd_read_chunk(Drive &d, const IdeEvent &ev, uint8_t *buf)
 {
 	unsigned n = std::min(d.rd_left, IDE_BUF / CD_SECTOR);
-	if (!d.img || !d.img->read(uint64_t(d.rd_lba) * 4, n * 4, buf))
+	if (!d.cd || !d.cd->read_data(d.rd_lba, n, buf)) {
+		const CdTrack *t = d.cd ? d.cd->track_at(d.rd_lba) : nullptr;
+		if (t && t->audio)
+			return cd_status(d, ev, SK_ILLEGAL, 0x64);  // ILLEGAL MODE FOR THIS TRACK
 		return cd_status(d, ev, SK_MEDIUM, 0x11);       // unrecovered read error
+	}
 	d.rd_lba += n;
 	d.rd_left -= n;
 	return cd_data(d, ev, n * CD_SECTOR);
 }
 
 // MODE SENSE pages: capabilities (2Ah), audio control (0Eh)
-unsigned mode_page(uint8_t code, uint8_t *p)
+unsigned mode_page(const Drive &d, uint8_t code, uint8_t *p)
 {
 	if (code == 0x0e) {
-		uint8_t pg[16] = { 0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff };
+		uint8_t pg[16] = { 0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0,
+				   d.chsel[0], d.vol[0], d.chsel[1], d.vol[1] };
 		memcpy(p, pg, sizeof pg);
 		return sizeof pg;
 	}
@@ -457,6 +487,37 @@ unsigned mode_page(uint8_t code, uint8_t *p)
 			   0x02, 0xc2, 0x01, 0x00, 0x00, 0x40, 0x02, 0xc2 };
 	memcpy(p, pg, sizeof pg);
 	return sizeof pg;
+}
+
+// An address field: LBA, or MSF (with the 150 frames of lead-in)
+void put_addr(uint8_t *p, uint32_t lba, bool msf)
+{
+	if (msf)
+		put_msf(p, lba);
+	else
+		put_be32(p, lba);
+}
+
+// PLAY AUDIO from START (~0u: where play is or stopped) for N frames: the
+// frames must be on audio tracks (else ILLEGAL MODE FOR THIS TRACK)
+IdeResponse cd_play(Drive &d, const IdeEvent &ev, uint32_t start, uint32_t n)
+{
+	if (!d.cd)
+		return cd_status(d, ev, SK_NOT_READY, 0x3a);
+	if (start == ~0u)
+		start = d.play_lba;
+	if (n == 0)
+		return cd_status(d, ev, SK_NONE);
+	if (start >= d.cd->leadout() || n > d.cd->leadout() - start)
+		return cd_status(d, ev, SK_ILLEGAL, 0x21);      // LBA OUT OF RANGE
+	const CdTrack *t = d.cd->track_at(start);
+	if (!t || !t->audio)
+		return cd_status(d, ev, SK_ILLEGAL, 0x64);
+	d.play_lba = start;
+	d.play_end = start + n;
+	d.frame_pos = CD_FRAME_SAMPLES;
+	d.audio = Drive::A_PLAYING;
+	return cd_status(d, ev, SK_NONE);
 }
 
 IdeResponse cd_packet(Drive &d, const IdeEvent &ev, uint8_t *buf)
@@ -469,14 +530,45 @@ IdeResponse cd_packet(Drive &d, const IdeEvent &ev, uint8_t *buf)
 		d.attention = false;
 		return cd_status(d, ev, SK_ATTENTION, 0x28);    // MEDIUM CHANGED
 	}
-	uint8_t r[64] = {};
+	uint8_t r[4 + 8 * 101] = {};             // (a TOC of 99 tracks and the lead-out)
 	unsigned len = 0, alloc = 0;
 	switch (op) {
 	case 0x00:                                  // TEST UNIT READY
-	case 0x2b:                                  // SEEK
 		return disc ? cd_status(d, ev, SK_NONE) : cd_status(d, ev, SK_NOT_READY, 0x3a);
+	case 0x2b:                                  // SEEK: ends audio play
+		if (!disc)
+			return cd_status(d, ev, SK_NOT_READY, 0x3a);
+		if (d.audio == Drive::A_PLAYING || d.audio == Drive::A_PAUSED)
+			d.audio = Drive::A_NONE;
+		d.play_lba = be32(p + 2);
+		return cd_status(d, ev, SK_NONE);
 	case 0x1b:                                  // START STOP UNIT
+		if (!(p[4] & 1) && (d.audio == Drive::A_PLAYING || d.audio == Drive::A_PAUSED))
+			d.audio = Drive::A_NONE;
+		return cd_status(d, ev, SK_NONE);
 	case 0x1e:                                  // PREVENT ALLOW MEDIUM REMOVAL
+		return cd_status(d, ev, SK_NONE);
+	case 0x45:                                  // PLAY AUDIO(10)
+		return cd_play(d, ev, be32(p + 2), uint32_t(p[7] << 8 | p[8]));
+	case 0xa5:                                  // PLAY AUDIO(12)
+		return cd_play(d, ev, be32(p + 2), be32(p + 6));
+	case 0x47: {                                // PLAY AUDIO MSF
+		uint32_t start = (p[3] == 0xff && p[4] == 0xff && p[5] == 0xff)
+			       ? ~0u : cd_msf_to_lba(p[3], p[4], p[5]);
+		uint32_t end = cd_msf_to_lba(p[6], p[7], p[8]);
+		uint32_t from = start == ~0u ? d.play_lba : start;
+		if (end < from)
+			return cd_status(d, ev, SK_ILLEGAL, 0x24);
+		return cd_play(d, ev, start, end - from);
+	}
+	case 0x4b:                                  // PAUSE/RESUME
+		if (d.audio != Drive::A_PLAYING && d.audio != Drive::A_PAUSED)
+			return cd_status(d, ev, SK_ILLEGAL, 0x2c);  // COMMAND SEQUENCE ERROR
+		d.audio = (p[8] & 1) ? Drive::A_PLAYING : Drive::A_PAUSED;
+		return cd_status(d, ev, SK_NONE);
+	case 0x4e:                                  // STOP PLAY/SCAN
+		if (d.audio == Drive::A_PLAYING || d.audio == Drive::A_PAUSED)
+			d.audio = Drive::A_NONE;
 		return cd_status(d, ev, SK_NONE);
 	case 0x03:                                  // REQUEST SENSE
 		r[0] = 0x70;
@@ -511,27 +603,30 @@ IdeResponse cd_packet(Drive &d, const IdeEvent &ev, uint8_t *buf)
 			return cd_status(d, ev, SK_NOT_READY, 0x3a);
 		bool msf = p[1] & 2;
 		unsigned fmt = p[2] & 15 ? p[2] & 15 : p[9] >> 6;
-		auto entry = [&](uint8_t *e, uint8_t track, uint32_t lba) {
-			e[1] = 0x14;                    // ADR 1, data track
+		const auto &ts = d.cd->tracks();
+		auto entry = [&](uint8_t *e, uint8_t track, bool audio, uint32_t lba) {
+			e[1] = audio ? 0x10 : 0x14;     // ADR 1, audio or data track
 			e[2] = track;
-			if (msf)
-				put_msf(e + 4, lba);
-			else
-				put_be32(e + 4, lba);
+			put_addr(e + 4, lba, msf);
 		};
-		r[2] = r[3] = 1;                        // first, last track
-		if (fmt == 1) {                         // session information
-			entry(r + 4, 1, 0);
+		r[2] = uint8_t(ts.front().number);
+		r[3] = uint8_t(ts.back().number);
+		if (fmt == 1) {                         // session information: one session
+			r[2] = r[3] = 1;
+			entry(r + 4, uint8_t(ts.front().number), ts.front().audio, ts.front().start);
 			len = 12;
-		} else if (p[6] > 1 && p[6] != 0xaa) {
-			return cd_status(d, ev, SK_ILLEGAL, 0x24);
 		} else {
+			unsigned first = p[6];
+			if (first > ts.back().number && first != 0xaa)
+				return cd_status(d, ev, SK_ILLEGAL, 0x24);
 			len = 4;
-			if (p[6] <= 1) {
-				entry(r + len, 1, 0);
+			for (const auto &t : ts) {
+				if (t.number < first || len + 16 > sizeof r)
+					continue;
+				entry(r + len, uint8_t(t.number), t.audio, t.start);
 				len += 8;
 			}
-			entry(r + len, 0xaa, d.cd_sectors());
+			entry(r + len, 0xaa, ts.back().audio, d.cd->leadout());
 			len += 8;
 		}
 		r[0] = uint8_t((len - 2) >> 8);
@@ -539,27 +634,49 @@ IdeResponse cd_packet(Drive &d, const IdeEvent &ev, uint8_t *buf)
 		alloc = p[7] << 8 | p[8];
 		break;
 	}
-	case 0x42:                                  // READ SUB-CHANNEL
-		r[1] = 0x15;                            // no audio status
-		if (p[2] & 0x40) {
+	case 0x42: {                                // READ SUB-CHANNEL
+		// The audio status: a finished play or an error is reported once
+		r[1] = d.audio;
+		if (d.audio == Drive::A_DONE || d.audio == Drive::A_ERROR)
+			d.audio = Drive::A_NONE;
+		len = 4;
+		if ((p[2] & 0x40) && p[3] == 1 && disc) {      // Q: the current position
+			bool msf = p[1] & 2;
+			uint32_t lba = d.play_lba;
+			const CdTrack *t = d.cd->track_at(lba);
+			if (!t)
+				t = &d.cd->tracks().back();
 			r[3] = 12;
 			r[4] = 1;
-			r[5] = 0x14;
-			r[6] = 1;
+			r[5] = t->audio ? 0x10 : 0x14;
+			r[6] = uint8_t(t->number);
 			r[7] = 1;
+			put_addr(r + 8, lba, msf);
+			uint32_t rel = lba >= t->start ? lba - t->start : 0;
+			if (msf) {
+				r[12] = 0;
+				r[13] = uint8_t(rel / (75 * 60));
+				r[14] = uint8_t(rel / 75 % 60);
+				r[15] = uint8_t(rel % 75);
+			} else {
+				put_be32(r + 12, rel);
+			}
 			len = 16;
-		} else {
-			len = 4;
+		} else if (p[2] & 0x40) {
+			r[3] = 12;
+			r[4] = p[3];
+			len = 16;
 		}
 		alloc = p[7] << 8 | p[8];
 		break;
+	}
 	case 0x5a:                                  // MODE SENSE(10)
 	case 0x1a: {                                // MODE SENSE(6)
 		uint8_t code = p[2] & 0x3f;
 		if (code != 0x0e && code != 0x2a && code != 0x3f)
 			return cd_status(d, ev, SK_ILLEGAL, 0x24);
 		unsigned hdr = op == 0x5a ? 8 : 4;
-		len = hdr + mode_page(code, r + hdr);
+		len = hdr + mode_page(d, code, r + hdr);
 		if (op == 0x5a) {
 			r[1] = uint8_t(len - 2);
 			r[2] = disc ? 0x01 : 0x70;
@@ -653,6 +770,43 @@ IdeResponse cd_event(Drive &d, const IdeEvent &ev, uint8_t *buf)
 }
 
 }  // namespace
+
+bool IdeService::audio_fill(int16_t *lr, unsigned n)
+{
+	Drive *d = nullptr;
+	for (auto &dr : drives_)
+		if (dr && dr->kind == IdeKind::Cdrom && dr->cd && dr->audio == Drive::A_PLAYING) {
+			d = dr.get();
+			break;
+		}
+	if (!d)
+		return false;
+	for (unsigned i = 0; i < n; i++) {
+		if (d->audio == Drive::A_PLAYING && d->frame_pos == CD_FRAME_SAMPLES) {
+			if (d->play_lba >= d->play_end) {
+				d->audio = Drive::A_DONE;
+			} else if (!d->cd->read_audio(d->play_lba, 1, d->frame)) {
+				d->audio = Drive::A_ERROR;
+			} else {
+				d->play_lba++;
+				d->frame_pos = 0;
+			}
+		}
+		if (d->audio != Drive::A_PLAYING) {
+			lr[2 * i] = lr[2 * i + 1] = 0;
+			continue;
+		}
+		const uint8_t *f = d->frame + 4 * d->frame_pos++;
+		int src[2] = { int16_t(f[0] | f[1] << 8), int16_t(f[2] | f[3] << 8) };
+		// The audio control page: each output port's channels and volume
+		for (unsigned port = 0; port < 2; port++) {
+			int v = ((d->chsel[port] & 1) ? src[0] : 0) + ((d->chsel[port] & 2) ? src[1] : 0);
+			v = v * d->vol[port] / 255;
+			lr[2 * i + port] = int16_t(std::clamp(v, -32768, 32767));
+		}
+	}
+	return true;
+}
 
 IdeResponse IdeService::handle(const IdeEvent &ev, uint8_t *buf)
 {

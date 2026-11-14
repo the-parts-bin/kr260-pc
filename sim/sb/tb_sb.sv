@@ -25,6 +25,8 @@ module tb_sb #(
     output wire  [15:0] dma16_wdata,
     input  wire  signed [15:0] fm_l,
     input  wire  signed [15:0] fm_r,
+    input  wire  signed [15:0] cd_l,
+    input  wire  signed [15:0] cd_r,
     output wire  signed [15:0] out_l,
     output wire  signed [15:0] out_r
 );

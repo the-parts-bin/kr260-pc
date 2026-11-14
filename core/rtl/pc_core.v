@@ -266,6 +266,8 @@ module pc_core (
     wire  [7:0] m_blk_wdata, m_blk_rdata;
     wire        m_aud_valid;
     wire [15:0] m_aud_l, m_aud_r;
+    wire        m_cd_valid, m_cd_take;      // CD audio from pc-run (the AT's sound card)
+    wire [31:0] m_cd_data;
     wire        m_ddr_req, m_ddr_we, m_ddr_done;
     wire [39:0] m_mem_base;
 
@@ -391,6 +393,7 @@ module pc_core (
         .m_clk(m_clk), .m_in_valid(m_in_valid), .m_in_data(m_in_data),
         .m_in_ready({mouse_ready, kbd_ready}), .m_out_valid({e9_valid, 1'b0}), .m_out_data({e9_data, 8'h00}),
         .m_out_ready(m_out_ready),
+        .m_cd_valid(m_cd_valid), .m_cd_data(m_cd_data), .m_cd_take(m_cd_take),
         .m_blk_req(m_blk_req), .m_blk_write(m_blk_write), .m_blk_dev(m_blk_dev),
         .m_blk_count(m_blk_count), .m_blk_lba(m_blk_lba), .m_blk_done(m_blk_done),
         .m_blk_kind(m_blk_kind), .m_blk_ext(m_blk_ext), .m_blk_resp(m_blk_resp),
@@ -536,11 +539,13 @@ module pc_core (
         .ddr_req(m_ddr_req), .ddr_we(m_ddr_we), .ddr_line(m_ddr_line), .ddr_wbe(m_ddr_wbe),
         .ddr_wdata(m_ddr_wdata), .ddr_done(m_ddr_done), .ddr_rdata(m_ddr_rdata),
         .speaker(), .aud_valid(m_aud_valid), .aud_l(m_aud_l), .aud_r(m_aud_r),
+        .cd_valid(m_cd_valid), .cd_data(m_cd_data), .cd_take(m_cd_take),
         .post_code(m_post), .halted(),
         .dbg_cyc(), .dbg_status(), .dbg_addr(), .dbg_data(), .dbg_bhe_n()
     );
 `else
-    // (no memory in DDR, nothing to peek, block requests only)
+    // (no memory in DDR, nothing to peek, block requests only; no CD audio)
+    assign m_cd_take = 0;
     assign m_peek_data = 32'hff;
     assign m_blk_kind = 0;
     assign m_blk_ext = 0;

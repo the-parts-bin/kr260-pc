@@ -5,7 +5,9 @@
 // and test commands (the copyright string, E3h, too), and the Pro's mixer (voice, FM and master volume,
 // stereo output). The FM chip is outside (the card's 2x0-2x3/2x8-2x9 decode
 // to it); its samples come in on fm_l/fm_r (an OPL2 gives both the same)
-// and leave mixed.
+// and leave mixed, with the CD-ROM drive's audio (cd_l/cd_r, the drive's
+// analog cable to the card) through the CD volume (Pro 28h, SB16 36h/37h
+// and the output switches' CD bits, 3Ch bits 2 and 1).
 //
 // With SB16 = 1 a Sound Blaster 16 (DSP 4.05, the CT1745 mixer): the
 // sample rate in Hz (41h/42h), the generic 8- and 16-bit transfers (Bxh,
@@ -22,8 +24,8 @@
 // Not modelled yet: ADPCM (the commands take their bytes at the rate and
 // raise their interrupts, the output stays silent), recording (the ADC
 // reads silence), MIDI and the SB16's MPU-401, the DSP's busy time after a
-// write (it is always ready), the SB16 mixer's inputs, tone and AGC (kept,
-// without effect).
+// write (it is always ready), the SB16 mixer's line and microphone inputs,
+// tone and AGC (kept, without effect).
 //
 // The DMA side is an 8-bit channel: drq rises when the DSP wants a byte
 // and falls when dack comes; dma_done ends the transfer (a read's byte is
@@ -63,7 +65,9 @@ module sb_pro #(
 
     input  wire  signed [15:0] fm_l,    // the FM chip's samples
     input  wire  signed [15:0] fm_r,
-    output logic signed [15:0] out_l,   // the card's output (DAC + FM)
+    input  wire  signed [15:0] cd_l,    // the CD-ROM drive's audio
+    input  wire  signed [15:0] cd_r,
+    output logic signed [15:0] out_l,   // the card's output (DAC + FM + CD)
     output logic signed [15:0] out_r
 );
     // =====================================================================
@@ -603,19 +607,33 @@ module sb_pro #(
         return 16'(w);
     endfunction
 
-    logic [8:0] g_vl, g_vr, g_fl, g_fr, g_ml, g_mr;
+    logic [8:0] g_vl, g_vr, g_fl, g_fr, g_cl, g_cr, g_ml, g_mr;
     always_comb
         if (SB16) begin
             g_vl = gain5(m16[2][7:3]); g_vr = gain5(m16[3][7:3]);
             g_fl = gain5(m16[4][7:3]); g_fr = gain5(m16[5][7:3]);
+            g_cl = m16[12][2] ? gain5(m16[6][7:3]) : 9'd0;
+            g_cr = m16[12][1] ? gain5(m16[7][7:3]) : 9'd0;
             g_ml = gain5(m16[0][7:3]); g_mr = gain5(m16[1][7:3]);
         end else begin
             g_vl = gain(mx_voice[7:5]); g_vr = gain(mx_voice[3:1]);
             g_fl = gain(mx_fm[7:5]); g_fr = gain(mx_fm[3:1]);
+            g_cl = gain(mx_cd[7:5]); g_cr = gain(mx_cd[3:1]);
             g_ml = gain(mx_master[7:5]); g_mr = gain(mx_master[3:1]);
         end
 
-    logic signed [15:0] pcm_l, pcm_r, v_l, v_r, f_l, f_r, o_l, o_r;
+    // The inputs' sum, saturated (three halves can exceed 16 bits)
+    function automatic logic signed [15:0] sum3(input logic signed [15:0] x, y, z);
+        logic signed [17:0] w;
+        w = 18'(x) + 18'(y) + 18'(z);
+        if (w > 18'sd32767)
+            return 16'sd32767;
+        if (w < -18'sd32768)
+            return -16'sd32768;
+        return 16'(w);
+    endfunction
+
+    logic signed [15:0] pcm_l, pcm_r, v_l, v_r, f_l, f_r, c_l, c_r, o_l, o_r;
     always_ff @(posedge clk) begin
         pcm_l <= speaker ? dac_l : 16'sd0;
         pcm_r <= speaker ? dac_r : 16'sd0;
@@ -623,8 +641,10 @@ module sb_pro #(
         v_r <= scale_g(pcm_r >>> 1, g_vr);
         f_l <= scale_g(fm_l >>> 1, g_fl);
         f_r <= scale_g(fm_r >>> 1, g_fr);
-        o_l <= scale_g(v_l + f_l, g_ml);
-        o_r <= scale_g(v_r + f_r, g_mr);
+        c_l <= scale_g(cd_l >>> 1, g_cl);
+        c_r <= scale_g(cd_r >>> 1, g_cr);
+        o_l <= scale_g(sum3(v_l, f_l, c_l), g_ml);
+        o_r <= scale_g(sum3(v_r, f_r, c_r), g_mr);
         out_l <= SB16 ? boost(o_l, m16[17][7:6]) : o_l;
         out_r <= SB16 ? boost(o_r, m16[18][7:6]) : o_r;
     end

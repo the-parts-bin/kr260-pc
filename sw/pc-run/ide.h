@@ -61,6 +61,11 @@ public:
 
 	IdeResponse handle(const IdeEvent &ev, uint8_t *buf);
 
+	// CD audio for the speakers: N stereo samples (44.1 kHz, left and right
+	// interleaved) from a drive playing, advancing its play; false (nothing
+	// written) when no drive plays. The caller paces it (the shell's FIFO).
+	bool audio_fill(int16_t *lr, unsigned n);
+
 	struct Drive;
 private:
 	std::array<std::unique_ptr<Drive>, IDE_SLOTS> drives_;

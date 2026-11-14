@@ -179,6 +179,72 @@ int main()
 	expect("READ TOC: track 1, lead-out", r.bytes == 20 && buf[6] == 1 && buf[14] == 0xaa && buf[19] == 18);
 	ide.handle(after(r, 2, 0xa0), buf);
 
+	// A CUE sheet: track 1 data (MODE1/2352, 4 sectors whose user data is
+	// 80h + the sector), track 2 audio (3 frames: left the sample index plus
+	// 1000 x the frame, right its negative)
+	std::string bin = "/tmp/test_ide_cd.bin", cue = "/tmp/test_ide_cd.cue";
+	{
+		std::vector<uint8_t> d(7 * 2352);
+		for (unsigned i = 0; i < 4; i++)
+			memset(&d[i * 2352 + 16], 0x80 + int(i), 2048);
+		for (unsigned f = 0; f < 3; f++)
+			for (unsigned k = 0; k < 588; k++) {
+				int16_t l = int16_t(f * 1000 + k), rr = int16_t(-l);
+				uint8_t *q = &d[(4 + f) * 2352 + 4 * k];
+				q[0] = uint8_t(l); q[1] = uint8_t(l >> 8); q[2] = uint8_t(rr); q[3] = uint8_t(rr >> 8);
+			}
+		FILE *f = fopen(bin.c_str(), "wb");
+		fwrite(d.data(), 1, d.size(), f);
+		fclose(f);
+		f = fopen(cue.c_str(), "w");
+		fprintf(f, "FILE \"TEST_IDE_CD.BIN\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"
+			   "  TRACK 02 AUDIO\n    INDEX 00 00:00:03\n    INDEX 01 00:00:04\n");
+		fclose(f);
+	}
+	ide.change_disc(2, open_image(cue, true));
+	r = packet({ 0x00 });
+	expect("cue: unit attention", r.error >> 4 == 6);
+	r = packet({ 0x43, 0, 0, 0, 0, 0, 0, 0, 28 });
+	expect("cue: READ TOC: tracks 1-2", r.bytes == 28 && buf[2] == 1 && buf[3] == 2);
+	expect("cue: track 1 data at 0", buf[5] == 0x14 && buf[6] == 1 && buf[11] == 0);
+	expect("cue: track 2 audio at 4", buf[13] == 0x10 && buf[14] == 2 && buf[19] == 4);
+	expect("cue: lead-out at 7", buf[22] == 0xaa && buf[27] == 7);
+	ide.handle(after(r, 2, 0xa0), buf);
+	r = packet({ 0x28, 0, 0, 0, 0, 1, 0, 0, 1 });
+	expect("cue: READ(10) of a MODE1/2352 sector", r.bytes == 2048 && buf[0] == 0x81 && buf[2047] == 0x81);
+	ide.handle(after(r, 2, 0xa0), buf);
+	r = packet({ 0x28, 0, 0, 0, 0, 4, 0, 0, 1 });
+	expect("cue: READ(10) of audio: illegal mode", r.status & 1 && r.error >> 4 == 5);
+	r = packet({ 0x03, 0, 0, 0, 18 });
+	expect("cue: sense 64h", buf[12] == 0x64);
+	ide.handle(after(r, 2, 0xa0), buf);
+	r = packet({ 0x45, 0, 0, 0, 0, 0, 0, 0, 1 });
+	expect("cue: PLAY AUDIO of data: illegal", r.status & 1 && r.error >> 4 == 5);
+	int16_t lr[2 * 1200];
+	expect("cue: nothing plays", !ide.audio_fill(lr, 4));
+	r = packet({ 0x47, 0, 0, 0, 2, 4, 0, 2, 7 });        // MSF 00:02:04 to 00:02:07
+	expect("cue: PLAY AUDIO MSF", r.status == 0x50);
+	r = packet({ 0x42, 0, 0x40, 1, 0, 0, 0, 0, 16 });
+	expect("cue: sub-channel: playing, track 2, at 4", r.bytes == 16 && buf[1] == 0x11 &&
+	       buf[6] == 2 && buf[11] == 4 && buf[15] == 0);
+	ide.handle(after(r, 2, 0xa0), buf);
+	expect("cue: samples", ide.audio_fill(lr, 600) && lr[0] == 0 && lr[1] == 0 &&
+	       lr[2 * 587] == 587 && lr[2 * 588] == 1000 && lr[2 * 588 + 1] == -1000);
+	r = packet({ 0x4b, 0, 0, 0, 0, 0, 0, 0, 0 });       // pause
+	expect("cue: pause", r.status == 0x50 && !ide.audio_fill(lr, 4));
+	r = packet({ 0x4b, 0, 0, 0, 0, 0, 0, 0, 1 });       // resume
+	expect("cue: resume", ide.audio_fill(lr, 1) && lr[0] == 1012);
+	ide.audio_fill(lr, 1200);                             // past the end: silence
+	expect("cue: silence after the end", lr[2 * 1199] == 0);
+	r = packet({ 0x42, 0, 0x40, 1, 0, 0, 0, 0, 16 });
+	expect("cue: sub-channel: completed", buf[1] == 0x13);
+	ide.handle(after(r, 2, 0xa0), buf);
+	r = packet({ 0x42, 0, 0x40, 1, 0, 0, 0, 0, 16 });
+	expect("cue: sub-channel: then no status", buf[1] == 0x15);
+	ide.handle(after(r, 2, 0xa0), buf);
+	unlink(bin.c_str());
+	unlink(cue.c_str());
+
 	// A disc change: unit attention again; no disc: not ready
 	ide.change_disc(2, nullptr);
 	r = packet({ 0x00 });

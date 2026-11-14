@@ -291,6 +291,12 @@ module at_machine #(
     output logic        aud_valid,      // 48 kHz stereo samples
     output logic [15:0] aud_l,
     output logic [15:0] aud_r,
+    // CD audio for the sound card (pc-run's, through the shell's FIFO):
+    // {left, right} while cd_valid; cd_take takes one, cd_data follows a
+    // clock later
+    input  wire         cd_valid,
+    input  wire  [31:0] cd_data,
+    output logic        cd_take,
     output logic  [7:0] post_code,
     output logic        halted,
 
@@ -1822,6 +1828,33 @@ module at_machine #(
         dack5_d <= dma2_ack[1];
         dack5_dd <= dack5_d;
     end
+    // The CD-ROM drive's audio: a sample every 1/44100 s from the FIFO (a
+    // phase accumulator on clk), held; silence when it runs dry
+    localparam int CD_STEP = int'(44100.0 * 2.0**32 / (14318180.0 * OSC_DIV));
+    logic [31:0] cd_phase;
+    logic        cd_tick, cd_got;
+    logic signed [15:0] cd_l, cd_r;
+    always_ff @(posedge clk) begin
+        {cd_tick, cd_phase} <= {1'b0, cd_phase} + 33'(CD_STEP);
+        cd_take <= cd_tick && cd_valid;
+        cd_got <= cd_take;
+        if (cd_tick && !cd_valid) begin
+            cd_l <= 0;
+            cd_r <= 0;
+        end
+        if (cd_got) begin                   // (the FIFO's read, a clock after the take)
+            cd_l <= cd_data[31:16];
+            cd_r <= cd_data[15:0];
+        end
+        if (rst) begin
+            cd_phase <= 0;
+            cd_take <= 0;
+            cd_got <= 0;
+            cd_l <= 0;
+            cd_r <= 0;
+        end
+    end
+
     sb_pro #(.CLK_HZ(14318180.0 * OSC_DIV), .SB16(SB16)) sb (
         .clk(clk), .rst(rst), .a(port[3:0]),
         .rd(io_rd && sel_sbd), .wr(io_wr && !io_wr_d && sel_sbd),
@@ -1830,7 +1863,7 @@ module at_machine #(
         .dma_rdata(dma_rbyte), .dma_wdata(sb_dma_out),
         .drq16(sb_drq16), .dack16(dma2_ack[1]), .dma16_done(dack5_dd && !dack5_d),
         .dma16_rdata(dma_rword), .dma16_wdata(sb_dma16_out),
-        .fm_l(opl_l), .fm_r(opl_r), .out_l(sb_l), .out_r(sb_r)
+        .fm_l(opl_l), .fm_r(opl_r), .cd_l(cd_l), .cd_r(cd_r), .out_l(sb_l), .out_r(sb_r)
     );
 
     pcm_sampler #(.CLK_HZ(14318180.0 * OSC_DIV)) audio (

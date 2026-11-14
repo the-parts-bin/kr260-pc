@@ -14,8 +14,8 @@
 //
 // Disk devices: 0 and 1 are the floppy drives, 2 and 3 the hard disks (the
 // XT's: its disk controller asks for sectors). The AT's IDE drives are
-// decided here (ide.h): --ide puts a hard disk or a CD-ROM (an ISO disc, or
-// none yet) at a position: pm, ps, sm, ss (primary master and slave,
+// decided here (ide.h): --ide puts a hard disk or a CD-ROM (an ISO disc, a
+// CUE sheet with its BIN files and audio tracks, or none yet) at a position: pm, ps, sm, ss (primary master and slave,
 // secondary...). --hd0 is the XT's disk and the AT's primary master, --cd
 // a CD-ROM at the secondary master.
 // --keyboard picks the scancodes (input.h): xt (the default) the 83-key
@@ -331,6 +331,21 @@ std::string drive_state(DiskService &disks, unsigned dev)
 	if (DiskImage *img = disks.image(dev))
 		return s + (img->read_only() ? " ro " : " rw ") + quote_word(img->path());
 	return s + " empty";
+}
+
+// The CD audio FIFO (CD_STATUS: its room in samples) topped up from a CD-ROM
+// that plays (ide.h), at most 1024 samples (23 ms) at a time
+void feed_cd_audio(IdeService &ide, Regs &shell)
+{
+	unsigned room = shell.read(reg::CD_STATUS) & 0xfff;
+	if (room < 64)
+		return;
+	room = std::min(room, 1024u);
+	int16_t lr[2 * 1024];
+	if (!ide.audio_fill(lr, room))
+		return;
+	for (unsigned i = 0; i < room; i++)
+		shell.write(reg::CD_PCM, uint32_t(uint16_t(lr[2 * i])) << 16 | uint16_t(lr[2 * i + 1]));
 }
 
 // Runs the disk service for a while (the machine may be waiting on it)
@@ -878,6 +893,9 @@ int main(int argc, char **argv)
 		}
 		// Received frames wait for the NE2000
 		net.pump();
+		// CD audio: a playing drive's samples into the shell's FIFO, which
+		// the machine empties at 44.1 kHz (an older bitstream reads no room)
+		feed_cd_audio(ide, shell);
 		uint32_t c4 = ide.present() | (net.waiting() ? 0x100 : 0) | (vga_only ? CFG4_VGA_ONLY : 0);
 		if (!roms.empty() && c4 != cfg4) {
 			cfg4 = c4;
