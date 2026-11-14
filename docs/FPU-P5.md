@@ -487,10 +487,28 @@ Area (P5 bitstream with 0043): the x87 is 17,900 of 103,900 LUTs: executor
 7,300 (its sequencer 3,900), the unit's pipe 2,600, the transfer FIFO 2,200,
 the command ROM 2,100, the register stack 2,000.
 
+Phase 3 (patch 0045). The forms phase 3 listed (FCOM/FUCOM and their pops,
+FLD1, FLDZ, FCHS, FABS, FST/FSTP ST(i)) were already in the unit (0035-0040),
+and an operand that is not normal or zero was already replayed into the slow
+engine. What was missing was the range check: the pipe, like the old FAST
+pipelines, took any two normal operands, and its result exponent wrapped
+around on an overflow or a tiny result. Testing that showed the slow engine
+did the same: the add/subtract and multiply microprograms (both builds)
+packed their exponent in 15 bits, so 1.5 * 2^16000 squared gave 2.25 *
+2^-16127 with no flags. 0045 fixes the microprograms (unbounded exponents;
+a tiny result denormalized before its one rounding; the masked overflow
+response) and gives the unit the Pentium's safe-instruction check: an add or
+multiply issues only when its result cannot leave the range whatever the
+significands (x87_mul_in_range, x87_add_in_range); the others replay. Test
+x87_p5_range checks 115 edge results against an exact model of the format;
+x87_chains.py --extreme mixes m80 values near both ends of the range into
+random chains. Specials (infinities, NaNs, denormal operands) stay with the
+slow engine: correct, and rare enough in the software that matters.
+
 Left for later: stores in the unit (2-3 clocks a store: skip the old
 engine's decode and start stages, take ST(0) at its writeback); FNSTSW AX
 without a full drain (6 clocks now); the CPU-side items above; the m64
-load's eight-word overlay; specials in the pipe; FDIV.
+load's eight-word overlay; specials in the pipe (if a profile asks); FDIV.
 
 Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in

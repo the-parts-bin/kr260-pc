@@ -8,12 +8,14 @@ block of instructions the FNSAVE image (108 bytes) and the memory the chain
 stored to. Any difference is printed with the chain's name and kept; the
 programs of chains that agree are removed.
 
-    scripts/x87_chains.py [-n 50] [--seed S] [--len 40] [--keep]
+    scripts/x87_chains.py [-n 50] [--seed S] [--len 40] [--keep] [--extreme]
 
 The chains use masked exceptions (FNINIT's control word) and keep the stack
 depth in range most of the time, with an occasional overflow or underflow
 (a masked stack fault) on purpose. Integer instructions between them vary
-the timing, so commands meet the x87 busy at different points.
+the timing, so commands meet the x87 busy at different points. --extreme
+also loads m80 values near both ends of the exponent range (overflow,
+tiny and denormal results, which the P5 unit leaves to the slow engine).
 
 The testbenches must be built (scripts/test-z486.sh does), and no other
 suite may run at the same time (they share intermediate files).
@@ -91,6 +93,8 @@ vals32:
 {vals32}
 ints32:
 {ints32}
+vals80:
+{vals80}
 out_area:
     times 32 db 0
 """
@@ -120,7 +124,21 @@ def gen_values(rnd):
     return v64, v32, i32
 
 
-def gen_chain(rnd, length, nblocks):
+def gen_values80(rnd):
+    """m80 values near both ends of the range: (significand, sign/exponent)"""
+    v = []
+    for _ in range(8):
+        sig = (1 << 63) | (rnd.getrandbits(52) << 11)
+        if rnd.random() < 0.5:
+            e = rnd.randint(0x7ff0, 0x7ffe)               # near overflow
+        else:
+            e = rnd.randint(0x0001, 0x0040)               # near the denormals
+        v.append((sig, (0x8000 if rnd.random() < 0.3 else 0) | e))
+    v.append((1 << 63, 0x3fff - 0x3ff0))                  # 2^-16368: squares go tiny
+    return v
+
+
+def gen_chain(rnd, length, nblocks, extreme=False):
     """Returns the instruction lines; tracks the stack depth."""
     lines = []
     depth = 0
@@ -136,6 +154,8 @@ def gen_chain(rnd, length, nblocks):
                         "fld dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fild dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8))]
                 ops += ["fld1", "fldz"]
+                if extreme:
+                    ops += ["fld tword [vals80 + BASE + %d]" % (10 * rnd.randrange(9))] * 3
                 if depth >= 1:
                     ops.append("fld st%d" % rnd.randrange(depth))
                 ops *= 2 if depth < 3 else 1
@@ -177,14 +197,16 @@ def gen_chain(rnd, length, nblocks):
     return lines
 
 
-def write_program(name, seed, length, nblocks):
+def write_program(name, seed, length, nblocks, extreme=False):
     rnd = random.Random(seed)
     v64, v32, i32 = gen_values(rnd)
-    body = gen_chain(rnd, length, nblocks)
+    v80 = gen_values80(rnd) if extreme else []
+    body = gen_chain(rnd, length, nblocks, extreme)
     asm = HEADER.format(name=name, seed=seed) + "\n".join(body) + "\n" + TRAILER.format(
         vals64="\n".join("    dq %r" % x for x in v64),
         vals32="\n".join("    dd %r" % x for x in v32),
-        ints32="\n".join("    dd %d" % x for x in i32))
+        ints32="\n".join("    dd %d" % x for x in i32),
+        vals80="\n".join("    dq 0x%016x\n    dw 0x%04x" % x for x in v80))
     with open(os.path.join(PROGS, name + ".asm"), "w") as f:
         f.write(asm)
     js = {"asm": name + ".asm", "requires_x87": True, "start_mode": "real",
@@ -218,11 +240,12 @@ def main():
     ap.add_argument("--len", type=int, default=40)
     ap.add_argument("--blocks", type=int, default=3)
     ap.add_argument("--keep", action="store_true", help="keep every program")
+    ap.add_argument("--extreme", action="store_true", help="m80 values near the range's ends too")
     a = ap.parse_args()
     names = []
     for k in range(a.n):
         name = "x87chain_%03d" % k
-        write_program(name, a.seed * 1000 + k, a.len, a.blocks)
+        write_program(name, a.seed * 1000 + k, a.len, a.blocks, a.extreme)
         names.append(name)
     ref = run("x87", names)
     p5 = run("p5x", names)

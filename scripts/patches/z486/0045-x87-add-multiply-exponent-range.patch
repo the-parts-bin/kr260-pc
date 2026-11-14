@@ -1,0 +1,982 @@
+x87: add, subtract and multiply results outside the exponent range
+
+The add/subtract and multiply microprograms packed their result exponent in
+15 bits: an overflow wrapped around (1.5 * 2^16000 squared gave 2.25 *
+2^-16127, no flags), and a result below the smallest normal wrapped too.
+Divide and the stores to m32/m64 checked the range; these did not. Both
+builds were affected (the P5 unit replays into the same microprograms).
+
+The exponents are now kept unbounded (17 bits, signed). A tiny result is
+denormalized before its one rounding (the rounding micro-op shifts the
+56-bit window right by 1 - e, the lost bits into the sticky bit), so it
+rounds where the denormal's last bit is; it packs as a denormal, the
+smallest normal if the rounding carried, or a zero, with UE when inexact
+(the masked response; an unmasked UE still raises from the flag, as divide
+does). An exponent past the format's packs as the masked overflow
+response: infinity or the largest value of the precision, by the rounding
+mode, with OE and PE.
+
+The P5 unit and the executor's one-step FAST pipelines do not check the
+range: they now take an add or multiply only when its result cannot leave
+it whatever the significands (x87_mul_in_range, x87_add_in_range in
+x87_pkg; a zero product is exact, a sum with a zero may still carry), and
+leave the others to the microprograms, as the Pentium's safe-instruction
+check does.
+
+Test x87_p5_range: 23 cases at the range's edges (register forms, m64/m32
+forms, ST(i) destinations; overflow, exact and inexact denormal results,
+underflow to zero, ordinary values) under each rounding mode and 24-bit
+precision, checked against a table from an exact model of the format and,
+on the P5 build, against the same case with ZM clear (the slow engine).
+Both suites 161/161; x87 executor and core unit tests pass; kr260-pc's
+x87p5-pipe 200000/0; 150 random chains with values near the range's ends
+(x87_chains.py --extreme) and 100 ordinary ones agree with the 486 build.
+
+diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
+--- a/x87/x87_executor.sv
++++ b/x87/x87_executor.sv
+@@ -73,7 +73,7 @@
+ logic shift_right_r;
+ logic signed [16:0] unbiased_r;
+ logic signed [16:0] format_exp_r;
+-logic [14:0] add_exp_r;
++logic signed [16:0] add_exp_r;      // unbounded: may leave the format's range
+ logic add_result_sign_r;
+ logic add_small_sign_r;
+ logic format_m32;
+@@ -112,7 +112,8 @@
+ logic [28:0] mul_limb1_sum;
+ logic [30:0] mul_limb2_sum;
+ logic [31:0] mul_top_sum;
+-logic [14:0] mul_exp_r;
++logic signed [16:0] mul_exp_r;      // unbounded: may leave the format's range
++logic        tiny_r;                // the add/multiply result being rounded is tiny
+ logic mul_result_sign_r;
+ // Divide and square root are non-restoring loops on the shared adder: WORK
+ // holds the partial remainder P, pre-shifted for the next step (2P for divide,
+@@ -432,6 +433,98 @@
+            (value.class_id == X87_DENORMAL);
+ endfunction
+ 
++// A tiny add or multiply result (unbounded biased exponent e <= 0) is
++// shifted right by 1 - e before its one rounding, so it rounds where the
++// denormal's last kept bit is: X (53 significand bits, guard, round, sticky)
++// with the bits shifted out ORed into the sticky bit.
++function automatic logic [55:0] denormalize56(input logic [55:0] x, input logic signed [16:0] e);
++    logic [16:0] shift;
++    logic [55:0] kept, lost;
++    begin
++        shift = 17'(17'sd1 - e);
++        if (shift >= 17'd56)
++            return {55'h0, |x};
++        kept = x >> shift[5:0];
++        lost = x & ~({56{1'b1}} << shift[5:0]);
++        return {kept[55:1], kept[0] | (|lost)};
++    end
++endfunction
++
++// The packed add or multiply result from the rounded WORK (carry in bit 53,
++// or 24 with 24-bit precision) and its unbounded exponent: a tiny result
++// (rounded where denormalize56 put it) is a denormal, the smallest normal
++// if the rounding carried into the leading bit, or a zero; an exponent past
++// the format's is the masked overflow response, infinity or the largest
++// value of the precision, by the rounding mode.
++typedef struct packed {
++    x87_reg_t value;
++    logic     overflow;
++    logic     underflow;
++    logic     inexact;
++    logic     rounded_up;
++} x87_ranged_t;
++
++function automatic x87_ranged_t pack_ranged(
++    input logic              sign,
++    input logic signed [16:0] e,
++    input logic              tiny,
++    input logic       [67:0] w,
++    input logic        [1:0] pc,
++    input logic        [1:0] mode,
++    input logic              inexact_in,
++    input logic              rounded_up_in
++);
++    x87_ranged_t r;
++    logic             carry, lead;
++    logic      [52:0] sig;
++    logic signed [16:0] e2;
++    begin
++        r = '0;
++        r.value.sign = sign;
++        r.inexact = inexact_in;
++        r.rounded_up = rounded_up_in;
++        carry = (pc == 2'b00) ? w[24] : w[53];
++        lead  = (pc == 2'b00) ? w[23] : w[52];
++        if (pc == 2'b00)
++            sig = carry ? {1'b1, 52'h0} : {w[23:0], 29'h0};
++        else
++            sig = carry ? {1'b1, 52'h0} : w[52:0];
++        e2 = e + (carry ? 17'sd1 : 17'sd0);
++        if (tiny) begin
++            r.underflow = inexact_in;
++            r.value.sig = sig;
++            if (carry || lead) begin
++                r.value.exp = 15'd1;
++                r.value.class_id = X87_NORMAL;
++            end else if (sig == 53'h0) begin
++                r.value.class_id = X87_ZERO;
++            end else begin
++                r.value.exp = 15'd0;
++                r.value.class_id = X87_DENORMAL;
++            end
++        end else if (e2 >= 17'sh7fff) begin
++            r.overflow = 1'b1;
++            r.inexact = 1'b1;
++            if (overflow_to_infinity(sign, mode)) begin
++                r.value.exp = 15'h7fff;
++                r.value.sig = {1'b1, 52'h0};
++                r.value.class_id = X87_INFINITY;
++                r.rounded_up = 1'b1;
++            end else begin
++                r.value.exp = 15'h7ffe;
++                r.value.sig = (pc == 2'b00) ? {24'hffffff, 29'h0} : {53{1'b1}};
++                r.value.class_id = X87_NORMAL;
++                r.rounded_up = 1'b0;
++            end
++        end else begin
++            r.value.exp = e2[14:0];
++            r.value.sig = sig;
++            r.value.class_id = X87_NORMAL;
++        end
++        return r;
++    end
++endfunction
++
+ function automatic logic overflow_to_infinity(
+     input logic sign,
+     input logic [1:0] mode
+@@ -556,6 +649,7 @@
+         divide_by_zero <= 1'b0;
+         overflow <= 1'b0;
+         underflow <= 1'b0;
++        tiny_r <= 1'b0;
+         denormal_operand <= 1'b0;
+         range_incomplete <= 1'b0;
+         rounded_up <= 1'b0;
+@@ -933,15 +1027,19 @@
+                     logic prepared_guard;
+                     logic prepared_sticky;
+                     logic prepared_increment;
++                    logic [55:0] w56;
+ 
++                    // (a tiny sum is denormalized first: one rounding)
++                    w56 = (add_exp_r <= 17'sd0) ? denormalize56(work_r[55:0], add_exp_r) : work_r[55:0];
++                    tiny_r <= add_exp_r <= 17'sd0;
+                     if (precision_control == 2'b00) begin
+-                        prepared_work = {44'h0, work_r[55:32]};
+-                        prepared_guard = work_r[31];
+-                        prepared_sticky = |work_r[30:0];
+-                    end else begin
+-                        prepared_work = {15'h0, work_r[55:3]};
+-                        prepared_guard = work_r[2];
+-                        prepared_sticky = |work_r[1:0];
++                        prepared_work = {44'h0, w56[55:32]};
++                        prepared_guard = w56[31];
++                        prepared_sticky = |w56[30:0];
++                    end else begin
++                        prepared_work = {15'h0, w56[55:3]};
++                        prepared_guard = w56[2];
++                        prepared_sticky = |w56[1:0];
+                     end
+                     prepared_increment =
+                         (rounding_mode == 2'b00)
+@@ -968,6 +1066,7 @@
+                     logic prepared_sticky;
+                     logic prepared_increment;
+ 
++                    logic signed [16:0] product_exp;
+                     if (mul_product[111]) begin
+                         normalized_sig = mul_product[111:59];
+                         normalized_guard = mul_product[58];
+@@ -979,6 +1078,13 @@
+                         normalized_round = mul_product[56];
+                         normalized_sticky = |mul_product[55:0];
+                     end
++                    // (a tiny product is denormalized first: one rounding)
++                    product_exp = mul_exp_r + (mul_product[111] ? 17'sd1 : 17'sd0);
++                    tiny_r <= product_exp <= 17'sd0;
++                    if (product_exp <= 17'sd0)
++                        {normalized_sig, normalized_guard, normalized_round, normalized_sticky} =
++                            denormalize56({normalized_sig, normalized_guard, normalized_round,
++                                           normalized_sticky}, product_exp);
+ 
+                     round_r <= 1'b0;
+                     if (precision_control == 2'b00) begin
+@@ -1214,39 +1320,25 @@
+                 end
+ 
+                 X87_PACK_PACK_ADDSUB: begin
+-                    result_r <= '0;
+-                    result_r.sign <= add_result_sign_r;
+-                    result_r.class_id <= X87_NORMAL;
+-                    if (precision_control == 2'b00) begin
+-                        result_r.exp <= add_exp_r +
+-                                        {{14{1'b0}}, work_r[24]};
+-                        result_r.sig <= work_r[24]
+-                                      ? {1'b1, 52'h0}
+-                                      : {work_r[23:0], 29'h0};
+-                    end else begin
+-                        result_r.exp <= add_exp_r +
+-                                        {{14{1'b0}}, work_r[53]};
+-                        result_r.sig <= work_r[53]
+-                                      ? {1'b1, 52'h0} : work_r[52:0];
+-                    end
++                    x87_ranged_t packed_sum;
++                    packed_sum = pack_ranged(add_result_sign_r, add_exp_r, tiny_r, work_r,
++                                             precision_control, rounding_mode, inexact, rounded_up);
++                    result_r <= packed_sum.value;
++                    overflow <= packed_sum.overflow;
++                    underflow <= packed_sum.underflow;
++                    inexact <= packed_sum.inexact;
++                    rounded_up <= packed_sum.rounded_up;
+                 end
+ 
+                 X87_PACK_PACK_MUL: begin
+-                    result_r <= '0;
+-                    result_r.sign <= mul_result_sign_r;
+-                    result_r.class_id <= X87_NORMAL;
+-                    if (precision_control == 2'b00) begin
+-                        result_r.exp <= mul_exp_r +
+-                                        {{14{1'b0}}, work_r[24]};
+-                        result_r.sig <= work_r[24]
+-                                      ? {1'b1, 52'h0}
+-                                      : {work_r[23:0], 29'h0};
+-                    end else begin
+-                        result_r.exp <= mul_exp_r +
+-                                        {{14{1'b0}}, work_r[53]};
+-                        result_r.sig <= work_r[53]
+-                                      ? {1'b1, 52'h0} : work_r[52:0];
+-                    end
++                    x87_ranged_t packed_product;
++                    packed_product = pack_ranged(mul_result_sign_r, mul_exp_r, tiny_r, work_r,
++                                                 precision_control, rounding_mode, inexact, rounded_up);
++                    result_r <= packed_product.value;
++                    overflow <= packed_product.overflow;
++                    underflow <= packed_product.underflow;
++                    inexact <= packed_product.inexact;
++                    rounded_up <= packed_product.rounded_up;
+                 end
+ 
+                 X87_PACK_PACK_DIVSQRT: begin
+@@ -1531,7 +1623,7 @@
+ always_ff @(posedge clk) begin
+     if (reset) begin
+         add_small_r <= 56'h0;
+-        add_exp_r <= 15'h0;
++        add_exp_r <= 17'sd0;
+         add_result_sign_r <= 1'b0;
+         add_small_sign_r <= 1'b0;
+     end else if (seq_exec_valid) begin
+@@ -1549,10 +1641,10 @@
+ 
+         if (uop.alu_route == X87_ALU_NORMALIZE_ADDSUB) begin
+             if ((work_r[56:0] != 57'h0) && work_r[56])
+-                add_exp_r <= add_exp_r + 15'd1;
++                add_exp_r <= add_exp_r + 17'sd1;
+             else if ((work_r[56:0] != 57'h0) && !work_r[55])
+-                add_exp_r <= add_exp_r - (FAST ? 15'(addsub_leading_zeros) :
+-                    ((work_r[55:52] == 4'h0) ? 15'd4 : 15'd1));
++                add_exp_r <= add_exp_r - (FAST ? 17'(addsub_leading_zeros) :
++                    ((work_r[55:52] == 4'h0) ? 17'sd4 : 17'sd1));
+         end
+ 
+         if (divsqrt_iterate)
+@@ -1573,13 +1665,13 @@
+                 add_small_r <= b_extended;
+                 add_result_sign_r <= operand.sign;
+                 add_small_sign_r <= effective_b_sign;
+-                add_exp_r <= operand.exp;
++                add_exp_r <= {2'b00, operand.exp};
+                 exponent_delta = operand.exp - operand_b.exp;
+             end else begin
+                 add_small_r <= a_extended;
+                 add_result_sign_r <= effective_b_sign;
+                 add_small_sign_r <= operand.sign;
+-                add_exp_r <= operand_b.exp;
++                add_exp_r <= {2'b00, operand_b.exp};
+                 exponent_delta = operand_b.exp - operand.exp;
+             end
+             if (exponent_delta >= 15'd56)
+@@ -1673,14 +1765,14 @@
+         mul_p11_r <= 58'd0;
+         mul_limb1_r <= 29'h0;
+         mul_limb2_r <= 31'h0;
+-        mul_exp_r <= 15'h0;
++        mul_exp_r <= 17'sd0;
+         mul_result_sign_r <= 1'b0;
+     end else begin
+       // FAST multiply: the prepare and accumulate captures on a fixed schedule.
+       if (fast_mul_go) begin
+           mul_result_sign_r <= operand.sign ^ operand_b.sign;
+           mul_p11_r <= mul_p11;
+-          mul_exp_r <= operand.exp + operand_b.exp - 15'h3fff;
++          mul_exp_r <= {2'b00, operand.exp} + {2'b00, operand_b.exp} - 17'sh3fff;
+           mul_limb1_r <= mul_limb1_sum;
+       end
+       if (fm1_valid)
+@@ -1699,11 +1791,11 @@
+         endcase
+ 
+         if ((uop.alu_route == X87_ALU_PREP_ROUND_MUL) && mul_product[111])
+-            mul_exp_r <= mul_exp_r + 15'd1;
++            mul_exp_r <= mul_exp_r + 17'sd1;
+ 
+         if (uop.prepare == X87_PREPARE_MUL) begin
+             mul_p11_r <= mul_p11;
+-            mul_exp_r <= operand.exp + operand_b.exp - 15'h3fff;
++            mul_exp_r <= {2'b00, operand.exp} + {2'b00, operand_b.exp} - 17'sh3fff;
+             mul_limb1_r <= mul_limb1_sum;
+         end
+       end
+@@ -1719,14 +1811,18 @@
+ // synthesis translate_on
+ 
+ // ---- FAST add/subtract pipeline (see fast_add_go) ----
++// (only where the result cannot leave the exponent range: these do not
++// check it; the microprograms do)
+ assign fast_add_go = FAST_PIPES && start &&
+                      ((exec_op == X87_ARITH_ADD) || (exec_op == X87_ARITH_SUB)) &&
+                      (operand.class_id == X87_NORMAL) &&
+-                     (operand_b.class_id == X87_NORMAL);
++                     (operand_b.class_id == X87_NORMAL) &&
++                     x87_add_in_range(operand.exp, operand_b.exp);
+ 
+ assign fast_mul_go = FAST_PIPES && start && (exec_op == X87_ARITH_MUL) &&
+                      (operand.class_id == X87_NORMAL) &&
+-                     (operand_b.class_id == X87_NORMAL);
++                     (operand_b.class_id == X87_NORMAL) &&
++                     x87_mul_in_range(operand.exp, operand_b.exp);
+ 
+ // PREP_ROUND_MUL and PACK_MUL in one step.
+ x87_reg_t    fm_result_c;
+@@ -1739,11 +1835,11 @@
+     if (mul_product[111]) begin
+         nsig = mul_product[111:59]; ng = mul_product[58]; nr = mul_product[57];
+         ns = |mul_product[56:0];
+-        exp = mul_exp_r + 15'd1;
++        exp = 15'(mul_exp_r + 17'sd1);
+     end else begin
+         nsig = mul_product[110:58]; ng = mul_product[57]; nr = mul_product[56];
+         ns = |mul_product[55:0];
+-        exp = mul_exp_r;
++        exp = mul_exp_r[14:0];
+     end
+     if (precision_control == 2'b00) begin
+         prepared = {44'h0, nsig[52:29]};
+diff --git a/x87/x87_pkg.sv b/x87/x87_pkg.sv
+--- a/x87/x87_pkg.sv
++++ b/x87/x87_pkg.sv
+@@ -159,6 +159,28 @@
+     end
+ endfunction
+ 
++// Whether an add/subtract or multiply of two normal values with these biased
++// exponents stays in the format's range whatever the significands (no
++// overflow, no tiny result), so a path without range checks may do it: the
++// product's exponent is ea + eb - 3FFFh, plus up to 2 for its normalization
++// and rounding; a sum's is the larger one's plus up to 2, or as low as 56
++// below it after a cancellation.
++function automatic logic x87_mul_in_range(input logic [14:0] ea, input logic [14:0] eb);
++    logic [15:0] sum;
++    begin
++        sum = {1'b0, ea} + {1'b0, eb};
++        return (sum >= 16'h4000) && (sum <= 16'hbffb);
++    end
++endfunction
++
++function automatic logic x87_add_in_range(input logic [14:0] ea, input logic [14:0] eb);
++    logic [14:0] emax;
++    begin
++        emax = (ea > eb) ? ea : eb;
++        return (emax >= 15'd64) && (emax <= 15'h7ffc);
++    end
++endfunction
++
+ function automatic x87_reg_t x87_from_m80(input logic [79:0] raw);
+     x87_reg_t value;
+     begin
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1065,6 +1065,21 @@
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
++// ...and only where the result stays in the exponent range (the pipe does
++// not check it): else the slow engine computes it, overflow and tiny
++// results included. A zero product is exact; a sum with a zero is the other
++// operand rounded, which cannot be tiny but may carry past the largest
++// exponent.
++function automatic logic p5_range_ok(input logic [1:0] op, input x87_reg_t a, input x87_reg_t b);
++    logic either_zero;
++    begin
++        either_zero = (a.class_id == X87_ZERO) || (b.class_id == X87_ZERO);
++        if (op == 2'd2)
++            return either_zero || x87_mul_in_range(a.exp, b.exp);
++        return x87_add_in_range(a.exp, b.exp) ||
++               (either_zero && (((a.exp > b.exp) ? a.exp : b.exp) <= 15'h7ffc));
++    end
++endfunction
+ assign p5h_op0 = x87_from_m80(p5h_raw0);
+ assign p5h_opi = x87_from_m80(p5h_rawi);
+ wire        p5h_empty0 = tag_word[p5h_row0*2 +: 2] == 2'b11;
+@@ -1143,7 +1158,8 @@
+     case (p5h_kind)
+         PK_ARITH: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+-            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi);
++            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi) &&
++                      p5_range_ok(p5h_op, p5h_op0, p5h_opi);
+         end
+         PK_FLDST: begin
+             p5h_wait = !p5h_readyi;
+@@ -1170,7 +1186,8 @@
+         end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+-            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0);
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) &&
++                      p5_range_ok(p5h_op, p5h_op0, p5h_opm);
+         end
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
+diff --git a/tests/programs/x87_p5_range.asm b/tests/programs/x87_p5_range.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_p5_range.asm
+@@ -0,0 +1,463 @@
++; x87_p5_range.asm - results at the edges of the extended exponent range
++; (overflow, underflow, denormal results) from two normal operands: each case
++; with every exception masked (the P5 build's x87 unit takes it) against the
++; same case with ZM clear (no zero divide happens, but an unmasked exception
++; keeps the unit out: the slow engine computes it). Register forms on two
++; m80 operands and memory forms (m64, m32) on a large ST, under each rounding
++; mode and 24-bit precision. On the 486 build both runs take the slow engine.
++; The masked run's result and flags are also checked against a table from an
++; exact model of the format (add and multiply did not check the range before:
++; their exponent wrapped around 15 bits).
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x100], 0          ; failures
++    mov dword [REF + 0x104], 0          ; cases run
++    mov ebp, CODE_BASE + cws
++.cw_loop:
++    mov esi, CODE_BASE + cases
++.case_loop:
++    mov ax, [ebp]
++    mov edi, REF
++    call run_case
++    mov ax, [ebp]
++    and ax, 0xFFFB                      ; ZM clear: the slow engine
++    mov edi, REF + 0x20
++    call run_case
++    ; the masked run's result against the model's (12 bytes a case)
++    mov eax, [REF + 0x104]
++    imul eax, eax, 12
++    add eax, CODE_BASE + expected
++    mov ebx, [REF]
++    cmp ebx, [eax]
++    jne .bad
++    mov ebx, [REF + 4]
++    cmp ebx, [eax + 4]
++    jne .bad
++    mov bx, [REF + 8]
++    cmp bx, [eax + 8]
++    jne .bad
++    mov bx, [REF + 10]
++    and bx, 0x3F
++    cmp bx, [eax + 10]
++    jne .bad
++    mov eax, [REF]
++    cmp eax, [REF + 0x20]
++    jne .bad
++    mov eax, [REF + 4]
++    cmp eax, [REF + 0x24]
++    jne .bad
++    mov eax, [REF + 8]
++    cmp eax, [REF + 0x28]
++    jne .bad
++    mov ax, [REF + 10]
++    cmp ax, [REF + 0x2A]
++    je .next
++.bad:
++    mov eax, [REF + 0x100]
++    inc dword [REF + 0x100]
++    mov ebx, esi
++    sub ebx, CODE_BASE + cases
++    mov ecx, ebp
++    sub ecx, CODE_BASE + cws
++    shl ecx, 16
++    or ebx, ecx
++    and eax, 0x3F
++    mov [REF + 0x140 + eax * 4], ebx    ; which: cw index << 17 | case offset
++.next:
++    inc dword [REF + 0x104]
++    add esi, 12
++    cmp esi, CODE_BASE + cases_end
++    jb .case_loop
++    add ebp, 2
++    cmp ebp, CODE_BASE + cws_end
++    jb .cw_loop
++    cmp dword [REF + 0x100], 0
++    jne fail
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++; m80 values: mantissa (explicit integer bit), sign and exponent
++%macro M80 2
++    dq %1
++    dw %2
++%endmacro
++align 16
++v_big:    M80 0xC000000000000000, 0x7E7F    ; 1.5 * 2^16000
++v_maxn:   M80 0xFFFFFFFFFFFFF800, 0x7FFE    ; the largest with 53 bits
++v_top:    M80 0x8000000000000000, 0x7FFE    ; 2^16383
++v_tiny:   M80 0xC000000000000000, 0x017F    ; 1.5 * 2^-16000
++v_minn:   M80 0x8000000000000000, 0x0001    ; 2^-16382, the smallest normal
++v_minn2:  M80 0xC000000000000000, 0x0001    ; 1.5 * 2^-16382
++v_034:    M80 0xC000000000000000, 0x3FFE    ; 0.75
++v_07:     M80 0xB333333333333000, 0x3FFE    ; about 0.7
++v_two:    M80 0x8000000000000000, 0x4000    ; 2
++v_negtop: M80 0x8000000000000000, 0xFFFE    ; -2^16383
++v_15:     M80 0xC000000000000000, 0x3FFF    ; 1.5
++v_25:     M80 0xA000000000000000, 0x4000    ; 2.5
++v_nmin2:  M80 0xC000000000000000, 0x8001    ; -1.5 * 2^-16382
++v_half:   M80 0x8000000000000000, 0x3FFE    ; 0.5
++m64_big:  dq 0x7E37E43C8800759C             ; 1e300
++m64_tiny: dq 0x01A56E1FC2F8F359             ; 1e-300
++m32_big:  dd 0x7E967699                     ; 1e38
++m32_tiny: dd 0x00800000                     ; 2^-126
++
++; cases: operand A (ST1 after the loads, or the only one), operand B (ST0),
++; operation: 0 FMUL ST0,ST1  1 FADD ST0,ST1  2 FSUB ST0,ST1  3 FSUBR ST0,ST1
++; 4 FMUL m64  5 FMUL m32  6 FADD m64  7 FMUL ST1,ST0 (ST(i) destination)
++%macro CASE 3
++    dd CODE_BASE + %1, CODE_BASE + %2, %3
++%endmacro
++cases:
++    CASE v_big,   v_big,   0       ; overflow
++    CASE v_tiny,  v_tiny,  0       ; underflow to zero
++    CASE v_maxn,  v_maxn,  1       ; overflow
++    CASE v_top,   v_top,   1       ; exactly 2^16384: overflow
++    CASE v_top,   v_two,   0       ; overflow at the boundary
++    CASE v_minn2, v_minn,  2       ; exact denormal result
++    CASE v_minn,  v_minn2, 3       ; the same, reversed
++    CASE v_minn,  v_034,   0       ; exact denormal product
++    CASE v_minn,  v_07,    0       ; inexact denormal product
++    CASE v_negtop, v_top,  2       ; -2^16384: overflow, negative
++    CASE v_nmin2, v_minn,  1       ; -0.5 * 2^-16382: denormal
++    CASE v_15,    v_25,    0       ; an ordinary product
++    CASE v_15,    v_25,    2       ; an ordinary difference
++    CASE v_big,   v_big,   4       ; (only B) * 1e300: in range
++    CASE v_top,   v_top,   4       ; 2^16383 * 1e300: overflow
++    CASE v_tiny,  v_tiny,  4       ; tiny * 1e300
++    CASE v_top,   v_top,   5       ; 2^16383 * 1e38: overflow
++    CASE v_minn,  v_minn,  5       ; 2^-16382 * 1e38
++    CASE v_top,   v_top,   6       ; 2^16383 + 1e300
++    CASE v_big,   v_big,   7       ; overflow into ST1
++    CASE v_tiny,  v_minn,  7       ; underflow into ST1
++    CASE v_minn,  v_half,  0       ; exact 2^-16383
++    CASE v_minn2, v_half,  0       ; inexact? 0.75 * 2^-16382
++cases_end:
++
++; control words: rounding to nearest, down, up, toward zero, 24-bit precision
++cws: dw 0x037F, 0x077F, 0x0B7F, 0x0F7F, 0x007F
++cws_end:
++
++; run one case (ESI: the case) with the control word in AX: result m80 to
++; [EDI], status word to [EDI + 10]
++run_case:
++    fninit
++    mov [REF + 0x300], ax
++    fldcw [REF + 0x300]
++    mov ebx, [esi]
++    fld tword [ebx]
++    mov ebx, [esi + 4]
++    fld tword [ebx]
++    mov ebx, [esi + 8]
++    cmp ebx, 0
++    je .mul
++    cmp ebx, 1
++    je .add
++    cmp ebx, 2
++    je .sub
++    cmp ebx, 3
++    je .subr
++    cmp ebx, 4
++    je .mul64
++    cmp ebx, 5
++    je .mul32
++    cmp ebx, 6
++    je .add64
++    fmul st1, st0
++    fstp st0
++    jmp .done
++.mul:
++    fmul st0, st1
++    jmp .done
++.add:
++    fadd st0, st1
++    jmp .done
++.sub:
++    fsub st0, st1
++    jmp .done
++.subr:
++    fsubr st0, st1
++    jmp .done
++.mul64:
++    fstp st0
++    fmul qword [CODE_BASE + m64_big]
++    jmp .done
++.mul32:
++    fstp st0
++    fmul dword [CODE_BASE + m32_big]
++    jmp .done
++.add64:
++    fstp st0
++    fadd qword [CODE_BASE + m64_big]
++.done:
++    fstp tword [edi]
++    fnstsw ax
++    mov [edi + 10], ax
++    fninit
++    ret
++
++
++; expected results of the masked runs, in run order (control word, then
++; case): significand, sign and exponent, exception flags (status bits 5-0);
++; from an exact model of the format (53-bit significand, 24 with PC=00, one
++; rounding at the result's or the denormal's position, masked responses)
++align 4
++expected:
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x5999999999999800
++    dw 0x0000, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0xF000000000000000
++    dw 0x4000, 0x00
++    dq 0x8000000000000000
++    dw 0x3FFF, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8F596B3002C1A800
++    dw 0x0564, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x9676990000000000
++    dw 0x007F, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFE, 0x20
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x4000000000000000
++    dw 0x0000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x5999999999999800
++    dw 0x0000, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0xF000000000000000
++    dw 0x4000, 0x00
++    dq 0x8000000000000000
++    dw 0x3FFF, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x8F596B3002C1A800
++    dw 0x0564, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x9676990000000000
++    dw 0x007F, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFE, 0x20
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x4000000000000000
++    dw 0x0000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000800
++    dw 0x0000, 0x30
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x5999999999999800
++    dw 0x0000, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0xF000000000000000
++    dw 0x4000, 0x00
++    dq 0x8000000000000000
++    dw 0x3FFF, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8F596B3002C1A800
++    dw 0x0564, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x9676990000000000
++    dw 0x007F, 0x00
++    dq 0x8000000000000800
++    dw 0x7FFE, 0x20
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000800
++    dw 0x0000, 0x30
++    dq 0x4000000000000000
++    dw 0x0000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x5999999999999800
++    dw 0x0000, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0xF000000000000000
++    dw 0x4000, 0x00
++    dq 0x8000000000000000
++    dw 0x3FFF, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x8F596B3002C1A800
++    dw 0x0564, 0x00
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x9676990000000000
++    dw 0x007F, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFE, 0x20
++    dq 0xFFFFFFFFFFFFF800
++    dw 0x7FFE, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x4000000000000000
++    dw 0x0000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++    dq 0x59999A0000000000
++    dw 0x0000, 0x30
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x4000000000000000
++    dw 0x8000, 0x00
++    dq 0xF000000000000000
++    dw 0x4000, 0x00
++    dq 0x8000000000000000
++    dw 0x3FFF, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x8F596B0000000000
++    dw 0x0564, 0x20
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x9676990000000000
++    dw 0x007F, 0x00
++    dq 0x8000000000000000
++    dw 0x7FFE, 0x20
++    dq 0x8000000000000000
++    dw 0x7FFF, 0x28
++    dq 0x0000000000000000
++    dw 0x0000, 0x30
++    dq 0x4000000000000000
++    dw 0x0000, 0x00
++    dq 0x6000000000000000
++    dw 0x0000, 0x00
++
++times 0x1000 - ($ - $$) db 0
+diff --git a/tests/programs/x87_p5_range.json b/tests/programs/x87_p5_range.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_p5_range.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_p5_range.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 3000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
