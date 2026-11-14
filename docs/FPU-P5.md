@@ -505,6 +505,20 @@ x87_chains.py --extreme mixes m80 values near both ends of the range into
 random chains. Specials (infinities, NaNs, denormal operands) stay with the
 slow engine: correct, and rare enough in the software that matters.
 
+Phase 4 so far (patch 0046). Measured on the P5 testbench (RDTSC, warm):
+FNSAVE 319 clocks, FRSTOR 270, FNSTENV 113, FLDENV 106, against a real
+486's 143-154, 120-131, 56-67 and 44. Plain stores and loads of the same
+108 bytes take 71 and 39, so the time is the ESC routines': six native
+microcode words a dword (the x87 port and memory share IND, so each dword
+swaps it twice) plus the bridge's four states a read. 0046 lets paging's
+x87 reads use the bridge's fast completion (control has each stream word
+ready in the FIFO): FNSAVE 265, FNSTENV 99. The rest needs the overlays
+planned above (a word read into OPR_R by the unit, written, IND += 4: two
+or three clocks a dword, about 110 for FNSAVE or FRSTOR). Not done: Windows
+9x switches FPU state lazily (CR0.TS), so these run only when a second task
+uses the FPU, and at today's cost a thousand a second would be 0.3% of the
+CPU.
+
 Left for later: stores in the unit (2-3 clocks a store: skip the old
 engine's decode and start stages, take ST(0) at its writeback); FNSTSW AX
 without a full drain (6 clocks now); the CPU-side items above; the m64

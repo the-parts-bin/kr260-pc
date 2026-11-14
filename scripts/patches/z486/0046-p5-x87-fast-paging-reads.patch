@@ -1,0 +1,31 @@
+p5 x87: paging's x87 reads complete with the answer (FNSAVE, FNSTENV)
+
+The bridge's fast read (req_fast: completed in the dispatch cycle when
+control has the word, or with its answer, without the BR_COMPLETE cycle)
+served only the store overlays' own reads. With FAST it serves paging's
+reads too: the ESC routines' FNSAVE/FNSTENV streams (control generates
+them ahead into the transfer FIFO, so each read is answered at once) and
+the F8 status reads. Two clocks less a dword: on the P5 testbench (RDTSC,
+warm) FNSAVE 319 -> 265 clocks, FNSTENV 113 -> 99, FNSTCW 16.5 -> 15.5.
+FRSTOR and FLDENV, whose words are posted writes, stay at 270 and 106:
+there the native loop itself (six words and two stalls a dword) is the
+cost.
+
+Both suites 161/161; 60 random chains (an FNSAVE/FRSTOR after every block)
+agree with the 486 build.
+
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -194,7 +194,10 @@
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+         .req_valid(own_cmd || own_read || (!dcmd_sel && req_valid)),
+-        .req_fast(FAST && !own_cmd && own_read),
++        // (FAST: paging's reads too, the ESC routines' FNSAVE/FNSTENV
++        // streams and status reads: completed with the x87's answer, in the
++        // dispatch cycle when control has the word, not a cycle later)
++        .req_fast(FAST && !own_cmd && (own_read || (!dcmd_sel && req_valid && !req_write))),
+         .abort(FAST && tx_abort),
+         .req_data_port(own_cmd ? 1'b0 : own_read ? !st_status_r : req_data_port),
+         .req_write(own_cmd || (!dcmd_sel && req_write)),
