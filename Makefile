@@ -28,7 +28,10 @@ OPTS.at           := MACHINE=at
 OPTS.386          := MACHINE=386
 OPTS.486          := MACHINE=486
 OPTS.pci          := MACHINE=pci S3_MB=4
-OPTS.pci-voodoo   := MACHINE=pci-voodoo OSC_DIV=7 S3_MB=4 IMPL_STRATEGY=Performance_ExplorePostRoutePhysOpt
+# (Congestion_SpreadLogic_high: at 89% of the LUTs its paths are mostly
+# routing; Performance_ExplorePostRoutePhysOpt missed by 0.1-0.6 ns once
+# z486 0045 and CD audio were in, this met timing at +0.057 ns)
+OPTS.pci-voodoo   := MACHINE=pci-voodoo OSC_DIV=7 S3_MB=4 IMPL_STRATEGY=Congestion_SpreadLogic_high
 
 BITS := core/out/bitstreams
 
