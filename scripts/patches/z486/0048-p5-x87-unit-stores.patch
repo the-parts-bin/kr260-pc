@@ -1,0 +1,173 @@
+p5 x87: FST/FSTP m32/m64 in the unit
+
+A store command now joins the P5 unit's queue (PK_STM; the kind field is
+5 bits). At the head, once ST(0) is ready and nothing older is in flight
+(their writebacks set C1), it issues: ST(0) from the register file with
+the writeback bypass through fast_fst, the words into the transfer queue,
+C1 and PE, the pop due at commit and the status word saved for a fault,
+exactly as the core's fast store sets them up; what fast_fst cannot do
+(an empty register, a value whose result is not normal) replays into the
+core. This skips the core's acceptance, the command ROM's cycle and
+start_store. A store still queued when the CPU's write check faults is
+dropped (the restart posts it again), and a queued store keeps PEREQ up:
+the ESC routines' coprocessor wait (16-bit code, no direct store) must
+not find it low before the store issues.
+
+POD's loop (x87_pod_loop_timing): 854 -> 838 clocks for 16 passes; the
+rest of an m64 store is the bridge's two clocks a command and a read.
+Both suites 161/161; 120 random chains (40 of them --extreme) agree with
+the 486 build.
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -880,14 +880,19 @@
+ // core as an ordinary command once the unit is empty; any other command
+ // waits until the unit is empty. Control's top, tag_word, rmap and
+ // status_flags are the only copy of the state.
+-localparam logic [3:0] PK_NONE = 4'd0, PK_ARITH = 4'd1, PK_FLDST = 4'd2, PK_FXCH = 4'd3,
+-                       PK_LDM32 = 4'd4, PK_LDM64 = 4'd5, PK_LDI16 = 4'd6, PK_LDI32 = 4'd7,
+-                       PK_FSTST = 4'd8, PK_FSTPST = 4'd9, PK_FCHS = 4'd10, PK_FABS = 4'd11,
+-                       PK_FLD1 = 4'd12, PK_FLDZ = 4'd13, PK_MARITH = 4'd14, PK_CMP = 4'd15;
+-function automatic logic p5_kind_is_load(input logic [3:0] k);
++localparam logic [4:0] PK_NONE = 5'd0, PK_ARITH = 5'd1, PK_FLDST = 5'd2, PK_FXCH = 5'd3,
++                       PK_LDM32 = 5'd4, PK_LDM64 = 5'd5, PK_LDI16 = 5'd6, PK_LDI32 = 5'd7,
++                       PK_FSTST = 5'd8, PK_FSTPST = 5'd9, PK_FCHS = 5'd10, PK_FABS = 5'd11,
++                       PK_FLD1 = 5'd12, PK_FLDZ = 5'd13, PK_MARITH = 5'd14, PK_CMP = 5'd15,
++                       PK_STM = 5'd16;     // FST/FSTP m32/m64 (a command: the CPU reads the result)
++function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return (k >= PK_LDM32) && (k <= PK_LDI32);
+ endfunction
+-function automatic logic [3:0] p5_kind_reg(input logic [10:0] fop);
++function automatic logic [4:0] p5_kind_reg(input logic [10:0] fop);
++    // FST/FSTP m32 (D9 /2, /3) and m64 (DD /2, /3)
++    if ((fop[7:6] != 2'b11) && ((fop[10:8] == 3'b001) || (fop[10:8] == 3'b101)) &&
++        ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3)))
++        return PK_STM;
+     if (fop[7:6] != 2'b11)
+         return PK_NONE;
+     // FCOM, FCOMP (D8 D0/D8), FUCOM, FUCOMP (DD E0/E8), FCOMPP (DE D9), FUCOMPP (DA E9)
+@@ -914,7 +919,7 @@
+         return PK_FXCH;
+     return PK_NONE;
+ endfunction
+-function automatic logic [3:0] p5_kind_mem(input logic [10:0] fop);
++function automatic logic [4:0] p5_kind_mem(input logic [10:0] fop);
+     if (fop[7:6] == 2'b11)
+         return PK_NONE;
+     // FADD/FMUL/FSUB/FSUBR with an m32 (D8), i32 (DA), m64 (DC) or i16 (DE)
+@@ -934,7 +939,7 @@
+ logic [10:0] p5q_fop  [4];
+ logic [31:0] p5q_lo   [4];
+ logic [31:0] p5q_hi   [4];
+-logic  [3:0] p5q_kind [4];
++logic  [4:0] p5q_kind [4];
+ logic  [1:0] p5q_head;
+ logic  [2:0] p5q_count;
+ logic  [7:0] p5_pend;                   // a result in flight for this physical row
+@@ -950,8 +955,8 @@
+ logic        p5_replay_valid;           // the head is replayed as a command
+ logic        p5_dreplay;                // ...a load, through the direct registers
+ logic [79:0] p5_prf_c, p5_prf_d;
+-wire  [3:0]  p5_kind_cmd = FAST ? p5_kind_reg(cmd_fop) : PK_NONE;
+-wire  [3:0]  p5_kind_direct = FAST ? p5_kind_mem(direct_m32_fop) : PK_NONE;
++wire  [4:0]  p5_kind_cmd = FAST ? p5_kind_reg(cmd_fop) : PK_NONE;
++wire  [4:0]  p5_kind_direct = FAST ? p5_kind_mem(direct_m32_fop) : PK_NONE;
+ wire         p5_cmd_elig = (p5_kind_cmd != PK_NONE) && queue_safe;
+ wire         p5_inflight = p5_dl_valid[1] || p5_dl_valid[2] || p5_dl_valid[3];
+ wire         p5_empty = (p5q_count == 3'd0) && !p5_inflight;
+@@ -1031,7 +1036,7 @@
+ 
+ // ---- The P5 unit: the head of the queue, and the writeback ----
+ wire [10:0] p5h_fop    = p5q_fop[p5q_head];
+-wire  [3:0] p5h_kind   = p5q_kind[p5q_head];
++wire  [4:0] p5h_kind   = p5q_kind[p5q_head];
+ wire [31:0] p5h_lo     = p5q_lo[p5q_head];
+ wire [31:0] p5h_hi     = p5q_hi[p5q_head];
+ wire  [2:0] p5h_row0   = top;
+@@ -1149,6 +1154,8 @@
+ end
+ x87_reg_t p5h_opm;                      // the memory operand
+ assign p5h_opm = x87_from_m80(p5h_ld_raw);
++// a store's conversion (FST/FSTP m32, m64: D9 or DD), as the core's fast one
++wire [66:0] p5h_st = fast_fst(p5h_raw0, p5h_fop[10], control_word[11:10]);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+ logic p5h_wait, p5h_can;
+@@ -1180,6 +1187,12 @@
+             p5h_can = !p5h_empty0;
+         end
+         PK_FLD1, PK_FLDZ: p5h_can = !p5h_full;
++        // (nothing older in flight: their writebacks set C1; and not as the
++        // CPU's write faults: the abort drops a queued store instead)
++        PK_STM: begin
++            p5h_wait = !p5h_ready0 || p5_inflight || tx_abort;
++            p5h_can = !p5h_empty0 && p5h_st[66];
++        end
+         PK_CMP: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+             p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi);
+@@ -1317,7 +1330,16 @@
+ // PEREQ releases the 80386 coprocessor-wait microcode as well as requesting
+ // operand transfers. Keep it asserted throughout an accepted command because
+ // a one-cycle completion pulse can precede the CPU's CORWAIT sample.
+-assign pereq = (rx_kind != RX_NONE) || poly_active ||
++// (a store the P5 unit has queued counts as accepted: the ESC routines'
++// coprocessor wait must not find PEREQ low before it issues)
++logic p5_store_queued;
++always_comb begin
++    p5_store_queued = 1'b0;
++    for (int k = 0; k < 4; k++)
++        if ((3'(k) < p5q_count) && (p5q_kind[2'(p5q_head + 2'(k))] == PK_STM))
++            p5_store_queued = 1'b1;
++end
++assign pereq = (rx_kind != RX_NONE) || poly_active || (FAST && p5_store_queued) ||
+                ((tx_kind != TX_NONE) &&
+                 (transfer_pop_valid || !tx_generation_done)) ||
+                direct_m32_pending || direct_hi_pending || command_pending ||
+@@ -1745,6 +1767,7 @@
+         if (FAST) begin
+             logic [1:0] tail;
+             logic       pop_head;
++            logic       p5_drop;
+             pop_head = 1'b0;
+             // the delay line moves on
+             for (int k = 3; k > 1; k--) begin
+@@ -1862,6 +1885,23 @@
+                         p5_dl_raw[1] <= {(p5h_kind == PK_FCHS) && !p5h_raw0[79], p5h_raw0[78:0]};
+                         p5_pend[p5h_phys0] <= 1'b1;
+                     end
++                    PK_STM: begin                   // FST/FSTP m32/m64: the result to the CPU
++                        // (as the core's fast store: the words into the
++                        // transfer queue, C1 and PE; the pop and the restored
++                        // status word for a fault as the core has them)
++                        store_status_save <= status_flags;
++                        store_status_saved <= 1'b1;
++                        tx_state_shift <= {96'h0, p5h_st[63:0]};
++                        tx_count <= p5h_fop[10] ? 2'd2 : 2'd1;
++                        tx_last_be <= 4'hf;
++                        tx_index <= 5'd0;
++                        tx_kind <= TX_VALUE;
++                        tx_generation_done <= 1'b0;
++                        status_flags[9] <= p5h_st[65];
++                        if (p5h_st[64])
++                            status_flags[5] <= 1'b1;
++                        tx_pop <= p5h_fop[3];
++                    end
+                     default: begin                  // FLD ST(i), the loads, FLD1, FLDZ: a push
+                         top <= p5h_newtop;
+                         set_tag_a(p5h_newtop, 2'b00);   // (in use; exact at writeback)
+@@ -1900,7 +1940,12 @@
+                 p5_dreplay <= 1'b0;
+             if (pop_head)
+                 p5q_head <= p5q_head + 2'd1;
+-            p5q_count <= p5q_count + {2'b0, p5_take_cmd || p5_take_direct} - {2'b0, pop_head};
++            // a store the CPU's write check faulted, still queued (the
++            // newest entry: the CPU waits on it), goes: the restart posts it again
++            p5_drop = tx_abort && (p5q_count != 3'd0) && !pop_head &&
++                      (p5q_kind[p5q_head + p5q_count[1:0] - 2'd1] == PK_STM);
++            p5q_count <= p5q_count + {2'b0, p5_take_cmd || p5_take_direct} - {2'b0, pop_head} -
++                         {2'b0, p5_drop};
+         end
+ 
+         if (fxch_q_take) begin
