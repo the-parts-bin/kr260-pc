@@ -528,6 +528,44 @@ Still open: 2 (unmasked exceptions: fallback proposed), 3 (multiply latency,
 after a synthesis trial), 6 (one source behind P5 proposed), 8 (specials in
 the pipe or replay, after a profile).
 
+Timing room (patches 0049-0050, 2026-11-15). The CPU's near-critical paths
+were one chain: a stall term, uc_exec, q_flush, i_issue, then the segment
+unit, the ROM address and the D2 registers. The issue now takes no-stall
+views of uc_exec and q_flush (checked against the real ones), the segment
+unit selects the issue's INIT_SEG only at its registers, D2's flat/readable
+qualifiers are registers, and the P5 unit converts memory operands on entry
+to its queue. pci-voodoo: CPU endpoints within 0.3 ns of failing 253 -> ~50.
+
+Register forms one a clock (patch 0051, with the overlays below). An x87 register form that goes
+direct ends in its first word, which is now a dead slot (B1) for its
+successor, but only in the clock its command leaves (the x87 hold does not
+freeze the ROM output register); x87 register forms are B1 successors of
+another such form or of a hardwired recipe without memory (a predecessor
+that may still fault would squash an instruction whose command already
+went); a launch may proceed while the previous command is taken; the bridge
+holds a second command, taken from registered state only. POD's loop (16
+passes) 838 -> 694 clocks. Tests x87_b1_successor (a register form whose
+command waits, then CALL/RET, PUSH/POP, ALU, Jcc, a store) and the existing
+x87_pf_reg_after. Two combinational loops that Verilator's UNOPTFLAT check
+missed came up only in Vivado's DRC (LUTLP-1): paging's x87 accept formed
+through the unit's own requests, and a hold on the bridge's acceptance.
+
+FNSAVE, FRSTOR, FNSTENV, FLDENV (patch 0051). The 387-protocol routines
+of FNSAVE and FRSTOR (entries 3F0 and 45C, each a protection test that
+redirects to 449 or 4B5) move each dword with six words: IND switched to
+the data port and back. Each is copied whole (A40-AA8, AB0-B0E) but for its
+transfer subroutine, and the protection unit redirects into the copy when
+the unit took the instruction; FNSTENV and FLDENV (3ED, 459) run the same
+routines with MISC1 set, so only their first words are copied.
+The new subroutines: FNSAVE's three words a dword (the unit hands the next
+data-port word into OPR_R, read ahead while COUNTR says more follow);
+FRSTOR's four (memory read, IND step, the unit posts OPR_R to the data
+port, TMPH). The 32-bit formats only (a stream word is a dword); the 16-bit
+ones take the original routines. FNSAVE 266 -> 148 clocks, FRSTOR 271 ->
+169, the pair 536 -> 316 (a real 486: about 265-285), FNSTENV 100 -> 77,
+FLDENV 107 -> 83. Tests x87_pf_save (a #PF in the middle of the image) and
+x87_save16; x87_chains.py saves and restores after every block.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486
