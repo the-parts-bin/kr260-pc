@@ -600,6 +600,28 @@ x87_cw_fast (fixed bits, a rounding control reaching the next FIST,
 pointers, a #PF on each); x87_chains.py adds the integer stores, FLDCW
 and FNSTCW.
 
+Compares, FNSTSW AX and FRNDINT (patch 0053). FCOM/FCOMP m32 and m64
+and FICOM/FICOMP m16 and m32 came with their operand on the direct load
+paths but drained the unit for the slow compare; the unit now takes them
+(PK_MCMP). FNSTSW AX takes control's status word directly once nothing is
+in flight (status_now_valid, registered state only), with no command or
+bridge read. FRNDINT is one step in the unit (mask the fraction, add one
+at the binary point when rounding up), for values with no significand
+bits beyond the slow engine's 53.
+
+| | Before | Now | Pentium |
+|---|---|---|---|
+| FCOM m32; FNSTSW AX; SAHF | 20 | 13 | 9 |
+| FTST; FNSTSW AX | 13 | 10 | 7 |
+| FNSTSW AX | 7 | 5 | 6 |
+| FLD ST; FRNDINT; FSTP ST | 115 | 8.5 | 9-20 |
+
+What is left of the compare is the m32 operand's demand read through
+paging (about four clocks: the VIPT load token would make it one) and the
+compare's three clocks to writeback, which FNSTSW waits for. Tests x87_mcmp
+and x87_frndint (tables from the 486 build); the chains add memory
+compares and FRNDINT.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486

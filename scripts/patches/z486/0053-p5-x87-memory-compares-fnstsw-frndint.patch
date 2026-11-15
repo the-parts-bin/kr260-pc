@@ -1,0 +1,870 @@
+p5 x87: memory compares and FRNDINT in the unit; FNSTSW AX without a command
+
+Memory compares. FCOM/FCOMP m32 and m64 and FICOM/FICOMP m16 and m32
+already reached control on the direct load paths, with their operand, but
+the unit had no kind for them, so each drained it and ran the slow
+compare. PK_MCMP takes them: the operand converted as PK_MARITH's, the
+condition codes as the register compares' (p5h_cc, its second operand now
+p5h_cmpb), one pop for /3; an operand that is not normal or zero replays.
+
+FNSTSW AX. It posted a command, waited for control to accept it once
+everything older was done, then read the F8 port through the bridge.
+Control now exports its status word with status_now_valid (no command,
+operand, result or stack write left in control or the unit: registered
+state only, as it feeds the store word's hold), and the store path takes
+it into OPR_R once the bridge is drained, with no bridge traffic. FNSTCW
+keeps the command (it reads the control word).
+
+FRNDINT. In the unit, one step (fast_frndint: the fraction bits cleared
+and, rounding up, one added at the binary point, a carry moving the
+exponent; C1 for a magnitude rounded up, PE), for zeros and normal values
+with no significand bits beyond the slow engine's 53; anything else
+replays. Its C1 and PE travel the delay line in p5_dl_cc (p5_dl_rnd).
+
+Clocks (x87_ops_timing): FCOM m32, FNSTSW AX, SAHF 20 -> 13; FTST, FNSTSW
+13 -> 10; FNSTSW AX 7 -> 5; FLD ST, FRNDINT, FSTP ST 115 -> 8.5. Tests
+x87_mcmp (nine stack values against ten memory values through five
+compare forms) and x87_frndint (31 values, four rounding controls), each
+against a table from the 486 build.
+
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -36,6 +36,8 @@
+     output logic [31:0] read_resp_data,         // x87-to-CPU status/result data.
+     output logic        read_now_valid,         // FAST: a result-data read is answered now...
+     output logic [31:0] read_now_data,          // ...with this (read_resp follows as usual).
++    output logic        status_now_valid,       // FAST: nothing in flight, status_now is final...
++    output logic [15:0] status_now,             // ...the status word (FNSTSW AX without a command).
+ 
+     input  logic        tx_abort,               // The CPU's store faulted: drop the transfer.
+     input  logic        tx_commit,              // The CPU issued its next instruction.
+@@ -587,6 +589,60 @@
+     end
+ endfunction
+ 
++// FRNDINT of a zero, or of a normal value with no significand bits beyond the
++// slow engine's 53 (every arithmetic result), in one step: {ok, rounded up
++// (C1), inexact, the result}. The fraction bits are cleared and, rounding
++// up, one is added at the binary point (a carry out moves the exponent).
++function automatic logic [82:0] fast_frndint(input logic [79:0] raw,
++                                             input logic [1:0] rc);
++    logic        sign, guard, sticky, inc, ok;
++    logic [14:0] exp;
++    logic [63:0] mant, fmask, trunc, unit;
++    logic [64:0] sum;
++    logic [5:0]  sh;
++    logic [79:0] res;
++    begin
++        sign = raw[79];
++        exp = raw[78:64];
++        mant = raw[63:0];
++        if (exp == 15'd0 && mant == 64'd0)
++            return {1'b1, 1'b0, 1'b0, raw};
++        ok = mant[63] && (exp != 15'h7fff) && (mant[10:0] == 11'd0);
++        if (exp >= 15'd16446) begin             // already an integer
++            guard = 1'b0;
++            sticky = 1'b0;
++            inc = 1'b0;
++            res = raw;
++        end else if (exp <= 15'd16382) begin    // |x| < 1: 0, or 1 by the rounding
++            guard = (exp == 15'd16382);
++            sticky = (exp == 15'd16382) ? |mant[62:0] : 1'b1;
++            case (rc)
++                2'b00: inc = guard && sticky;
++                2'b01: inc = sign;
++                2'b10: inc = !sign;
++                default: inc = 1'b0;
++            endcase
++            res = inc ? {sign, 15'd16383, 64'h8000_0000_0000_0000} : {sign, 79'd0};
++        end else begin
++            sh = 6'(15'd16446 - exp);           // fraction bits: 1..63
++            fmask = (64'd1 << sh) - 64'd1;
++            unit = 64'd1 << sh;
++            guard = |(mant & (unit >> 1));
++            sticky = |(mant & (fmask >> 1));
++            case (rc)
++                2'b00: inc = guard && (sticky || |(mant & unit));
++                2'b01: inc = sign && (guard || sticky);
++                2'b10: inc = !sign && (guard || sticky);
++                default: inc = 1'b0;
++            endcase
++            trunc = mant & ~fmask;
++            sum = {1'b0, trunc} + (inc ? {1'b0, unit} : 65'd0);
++            res = sum[64] ? {sign, exp + 15'd1, 64'h8000_0000_0000_0000} : {sign, exp, sum[63:0]};
++        end
++        return {ok, inc, guard || sticky, res};
++    end
++endfunction
++
+ // A normal double is exact in the extended format: rebias, explicit 1.
+ function automatic logic m64_is_normal(input logic [63:0] raw);
+     return (raw[62:52] != 11'h000) && (raw[62:52] != 11'h7ff);
+@@ -933,8 +989,10 @@
+                        PK_LDM32 = 5'd4, PK_LDM64 = 5'd5, PK_LDI16 = 5'd6, PK_LDI32 = 5'd7,
+                        PK_FSTST = 5'd8, PK_FSTPST = 5'd9, PK_FCHS = 5'd10, PK_FABS = 5'd11,
+                        PK_FLD1 = 5'd12, PK_FLDZ = 5'd13, PK_MARITH = 5'd14, PK_CMP = 5'd15,
+-                       PK_STM = 5'd16;     // FST/FSTP m32/m64, FIST/FISTP m16/m32/m64
++                       PK_STM = 5'd16,     // FST/FSTP m32/m64, FIST/FISTP m16/m32/m64
+                                            // (a command: the CPU reads the result)
++                       PK_MCMP = 5'd17,    // FCOM/FCOMP m32/m64, FICOM/FICOMP m16/m32
++                       PK_FRND = 5'd18;    // FRNDINT
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return (k >= PK_LDM32) && (k <= PK_LDI32);
+ endfunction
+@@ -962,6 +1020,7 @@
+     case (fop)
+         11'h1E0: return PK_FCHS;
+         11'h1E1: return PK_FABS;
++        11'h1FC: return PK_FRND;
+         11'h1E8: return PK_FLD1;
+         11'h1EE: return PK_FLDZ;
+         default: ;
+@@ -982,6 +1041,9 @@
+     if ((fop[8] == 1'b0) &&
+         ((fop[5:3] == 3'd0) || (fop[5:3] == 3'd1) || (fop[5:3] == 3'd4) || (fop[5:3] == 3'd5)))
+         return PK_MARITH;
++    // FCOM/FCOMP (and FICOM/FICOMP) with the same operands: /2, /3
++    if ((fop[8] == 1'b0) && ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3)))
++        return PK_MCMP;
+     if (fop[5:3] != 3'd0)
+         return PK_NONE;
+     case (fop[10:8])
+@@ -1007,7 +1069,8 @@
+ logic        p5_dl_arith [4];
+ logic        p5_dl_c1w   [4];           // ...writes C1 (rounding or push), not FST/FCHS/FABS
+ logic        p5_dl_cmp   [4];           // ...a compare: C3, C2, C0 from
+-logic  [1:0] p5_dl_cc    [4];           //     {equal, less}
++logic  [1:0] p5_dl_cc    [4];           //     {equal, less}; FRNDINT's {rounded up, inexact}
++logic        p5_dl_rnd   [4];           // ...FRNDINT: C1 and PE from p5_dl_cc
+ logic  [2:0] p5_dl_phys  [4];
+ logic [79:0] p5_dl_raw   [4];
+ logic        p5_replay_valid;           // the head is replayed as a command
+@@ -1124,6 +1187,7 @@
+ wire        p5h_ready0 = !p5_pend[p5h_phys0] || p5_byp0;
+ wire        p5h_readyi = !p5_pend[p5h_physi] || p5_bypi;
+ x87_reg_t   p5h_op0, p5h_opi;
++x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or the memory one
+ // the pipe takes normal values and zeros
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+@@ -1155,19 +1219,20 @@
+ wire  [1:0] p5h_op       = (p5h_fop[5:3] == 3'd0) ? 2'd0 : (p5h_fop[5:3] == 3'd1) ? 2'd2 : 2'd1;
+ wire  [2:0] p5h_dest_row = p5h_dest_sti ? p5h_rowi : p5h_row0;
+ // a compare of two normal values (x87_executor's compare_relation): {equal, less}
+-wire  [1:0] p5h_cmp_pops = ((p5h_fop == 11'h6D9) || (p5h_fop == 11'h2E9)) ? 2'd2 :
++wire  [1:0] p5h_cmp_pops = (p5h_kind == PK_MCMP) ? {1'b0, p5h_fop[3]} :
++                           ((p5h_fop == 11'h6D9) || (p5h_fop == 11'h2E9)) ? 2'd2 :
+                            ((p5h_fop[10:3] == 8'h1B) || (p5h_fop[10:3] == 8'hBD)) ? 2'd1 : 2'd0;
+ logic [1:0] p5h_cc;
+ always_comb begin
+     logic [55:0] xa, xb;
+     logic        mag_lt, mag_eq;
+     xa = {p5h_op0.sig, p5h_op0.guard_bit, p5h_op0.round_bit, p5h_op0.sticky_bit};
+-    xb = {p5h_opi.sig, p5h_opi.guard_bit, p5h_opi.round_bit, p5h_opi.sticky_bit};
+-    mag_eq = (p5h_op0.exp == p5h_opi.exp) && (xa == xb);
+-    mag_lt = (p5h_op0.exp != p5h_opi.exp) ? (p5h_op0.exp < p5h_opi.exp) : (xa < xb);
+-    if ((p5h_op0.class_id == X87_ZERO) && (p5h_opi.class_id == X87_ZERO))
++    xb = {p5h_cmpb.sig, p5h_cmpb.guard_bit, p5h_cmpb.round_bit, p5h_cmpb.sticky_bit};
++    mag_eq = (p5h_op0.exp == p5h_cmpb.exp) && (xa == xb);
++    mag_lt = (p5h_op0.exp != p5h_cmpb.exp) ? (p5h_op0.exp < p5h_cmpb.exp) : (xa < xb);
++    if ((p5h_op0.class_id == X87_ZERO) && (p5h_cmpb.class_id == X87_ZERO))
+         p5h_cc = 2'b10;                     // +0 = -0
+-    else if (p5h_op0.sign != p5h_opi.sign)
++    else if (p5h_op0.sign != p5h_cmpb.sign)
+         p5h_cc = {1'b0, p5h_op0.sign};
+     else if (mag_eq)
+         p5h_cc = 2'b10;
+@@ -1193,7 +1258,7 @@
+         end
+         PK_LDI16: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
+         PK_LDI32: p5d_ld_raw = int32_to_m80(direct_m32_data);
+-        PK_MARITH:                          // the operand, as the core converts it
++        PK_MARITH, PK_MCMP:                 // the operand, as the core converts it
+             case (direct_m32_fop[10:9])
+                 2'b00: begin
+                     p5d_ld_ok = m32_is_normal(direct_m32_data) || (direct_m32_data[30:0] == 31'h0);
+@@ -1215,6 +1280,7 @@
+ wire        p5h_ld_ok  = p5q_ldok[p5q_head];
+ x87_reg_t p5h_opm;                      // the memory operand
+ assign p5h_opm = x87_from_m80(p5h_ld_raw);
++assign p5h_cmpb = (p5h_kind == PK_MCMP) ? p5h_opm : p5h_opi;
+ // a store's conversion (FST/FSTP m32, m64: D9 or DD), as the core's fast one;
+ // an integer store's (DB: m32; DF: m16, or m64 for /7)
+ wire        p5h_sti = p5_fop_int_store(p5h_fop);
+@@ -1222,6 +1288,7 @@
+ wire        p5h_st2 = p5h_sti ? (p5h_stw == 2'd2) : p5h_fop[10];    // two result words
+ wire [66:0] p5h_st = p5h_sti ? fast_fist(p5h_raw0, p5h_stw, control_word[11:10])
+                              : fast_fst(p5h_raw0, p5h_fop[10], control_word[11:10]);
++wire [82:0] p5h_rnd = fast_frndint(p5h_raw0, control_word[11:10]);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+ logic p5h_wait, p5h_can;
+@@ -1252,6 +1319,10 @@
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0;
+         end
++        PK_FRND: begin
++            p5h_wait = !p5h_ready0;
++            p5h_can = !p5h_empty0 && p5h_rnd[82];
++        end
+         PK_FLD1, PK_FLDZ: p5h_can = !p5h_full;
+         // (nothing older in flight: their writebacks set C1; and not as the
+         // CPU's write faults: the abort drops a queued store instead)
+@@ -1263,6 +1334,10 @@
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+             p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi);
+         end
++        PK_MCMP: begin
++            p5h_wait = !p5h_ready0;
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opm);
++        end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) &&
+@@ -1271,6 +1346,14 @@
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
+ end
++// FNSTSW AX's answer without the protocol: no command, operand, result or
++// stack write left anywhere in control or the unit (registered state only:
++// the CPU's store hold waits on it; an older direct operand is in
++// direct_m32_pending, as its instruction retired only once it was taken)
++assign status_now_valid = FAST && core_quiet && p5_empty && !p5_replay_valid && !p5_dreplay &&
++                          !cmd_valid && !stack_write_a && !stack_write_b &&
++                          !fxch_q_valid;
++assign status_now = status_word;
+ wire p5_head   = FAST && (p5q_count != 3'd0) && !p5_replay_valid && !p5_dreplay &&
+                  core_quiet && !stack_write_a && !stack_write_b && !fxch_q_valid;
+ wire p5_issue  = p5_head && !p5h_wait && p5h_can;
+@@ -1843,11 +1926,13 @@
+                 p5_dl_c1w[k]   <= p5_dl_c1w[k-1];
+                 p5_dl_cmp[k]   <= p5_dl_cmp[k-1];
+                 p5_dl_cc[k]    <= p5_dl_cc[k-1];
++                p5_dl_rnd[k]   <= p5_dl_rnd[k-1];
+                 p5_dl_phys[k]  <= p5_dl_phys[k-1];
+                 p5_dl_raw[k]   <= p5_dl_raw[k-1];
+             end
+             p5_dl_valid[1] <= 1'b0;
+             p5_dl_cmp[1] <= 1'b0;
++            p5_dl_rnd[1] <= 1'b0;
+             // the writeback (as the core's completion: the value and its
+             // tag, C1 from the rounding, PE)
+             if (p5_wb) begin
+@@ -1864,6 +1949,11 @@
+                 end
+                 if (p5_dl_arith[3] && p5_pipe_inexact)
+                     status_flags[5] <= 1'b1;
++                if (p5_dl_rnd[3]) begin
++                    status_flags[9] <= p5_dl_cc[3][1];
++                    if (p5_dl_cc[3][0])
++                        status_flags[5] <= 1'b1;
++                end
+             end
+             // into the queue
+             tail = p5q_head + p5q_count[1:0];
+@@ -1909,7 +1999,7 @@
+                             set_tag_b(p5h_rowi, tag_word[p5h_row0*2 +: 2]);
+                         end
+                     end
+-                    PK_CMP: begin                   // C3, C0 (C2, C1 cleared) and the pops
++                    PK_CMP, PK_MCMP: begin          // C3, C0 (C2, C1 cleared) and the pops
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b0;
+                         p5_dl_c1w[1] <= 1'b1;
+@@ -1946,6 +2036,17 @@
+                             top <= top + 3'd1;
+                         end
+                     end
++                    PK_FRND: begin                  // ST(0) rounded to an integer
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b0;
++                        p5_dl_rnd[1] <= 1'b1;
++                        p5_dl_cc[1] <= p5h_rnd[81:80];
++                        p5_dl_write[1] <= 1'b1;
++                        p5_dl_phys[1] <= p5h_phys0;
++                        p5_dl_raw[1] <= p5h_rnd[79:0];
++                        p5_pend[p5h_phys0] <= 1'b1;
++                    end
+                     PK_FCHS, PK_FABS: begin         // ST(0)'s sign, flipped or cleared
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= 1'b0;
+@@ -1989,12 +2090,13 @@
+             end
+             // the head is replayed into the core
+             if (p5_replay) begin
+-                if (p5_kind_is_load(p5h_kind) || (p5h_kind == PK_MARITH)) begin
++                if (p5_kind_is_load(p5h_kind) || (p5h_kind == PK_MARITH) || (p5h_kind == PK_MCMP)) begin
+                     direct_m32_pending <= 1'b1;
+                     direct_m32_fop_r <= p5h_fop;
+                     direct_m32_data_r <= p5h_lo;
+                     direct_m64_r <= (p5h_kind == PK_LDM64) ||
+-                                    ((p5h_kind == PK_MARITH) && (p5h_fop[10:9] == 2'b10));
++                                    (((p5h_kind == PK_MARITH) || (p5h_kind == PK_MCMP)) &&
++                                     (p5h_fop[10:9] == 2'b10));
+                     direct_m64_hi_r <= p5h_hi;
+                     p5_dreplay <= 1'b1;
+                     pop_head = 1'b1;
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -30,7 +30,8 @@
+     input  logic        direct_save,        // ...FNSAVE (FAST): every store word reads the next data-port word.
+     input  logic        stream_more,        // FNSAVE: the transfer has a word after the current one (COUNTR >= 2).
+     input  logic        direct_restore,     // ...FRSTOR (FAST): every store word posts OPR_R (split_rdata) to the data port.
+-    input  logic        direct_status,      // ...FNSTSW AX: the store path reads the status port.
++    input  logic        direct_status,      // ...FNSTSW AX or FNSTCW: the store path reads the F8 port.
++    input  logic        direct_sw,          // ...FNSTSW AX (FAST: the status word without a command).
+     input  logic        direct_wait,        // ...WAIT/FWAIT: taken when there is nothing to wait for.
+     input  logic        direct_data32,      // ...in 32-bit operand size.
+     input  logic        direct_m16,         // ...an m16 integer load (FILD m16, DE m16): a word read.
+@@ -111,6 +112,12 @@
+ logic [31:0] ld64_lo_r;
+ logic        st64_r;               // ...an m64 store, its second word still to read.
+ logic        st_status_r;          // ...FNSTSW AX: the status port, no pointers recorded.
++// FAST: FNSTSW AX takes control's status word once nothing is in flight
++// (status_now_valid, the bridge drained), with no command or bridge read.
++logic        st_sw_r;
++logic        ctl_status_now_valid;
++logic [15:0] ctl_status_now;
++wire         sw_hit;
+ // FNSAVE (FAST): its routine (the overlay's copy) posts its own commands
+ // through paging, as before; only its transfer subroutine's port reads come
+ // here: each store word reads the next data-port word into OPR_R, never a
+@@ -133,7 +140,7 @@
+ // x87 as it was. The m32 command and result read then overlap the write
+ // check instead of following it.
+ wire         st_early = FAST;
+-wire         st_cmd = direct_st_r && (store_go || st_early) && !cancel && !st_word2_r &&
++wire         st_cmd = direct_st_r && !st_sw_r && (store_go || st_early) && !cancel && !st_word2_r &&
+                       !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         st_read_req = (st_state == ST_READ);
+ logic        st_read_issued_r;     // The bridge accepted the result read.
+@@ -144,6 +151,9 @@
+ logic        pf_issued_r;          // The bridge accepted the second word's read.
+ logic [31:0] pf_data_r;
+ wire         pf_read_req = (pf_state == PF_READ);
++// (registered state and the store word only, as pf_hit)
++assign       sw_hit = FAST && direct_st_r && st_sw_r && store_word && (st_state == ST_IDLE) &&
++                      ctl_status_now_valid && bridge_drained;
+ // (registered state and the store word only: this feeds the store word's own
+ // hold, so no memory stall or fault may enter it; a cancel resets the state)
+ wire         pf_hit = direct_st_r && st_word2_r && store_word &&
+@@ -160,7 +170,7 @@
+ // write owns it for its whole store word.)
+ // (st_sel: st_cmd's registered terms and the ROM word, without its cancel
+ // and store_go, which depend on the stall)
+-wire         st_sel = direct_st_r && (store_word || st_early) && !st_word2_r &&
++wire         st_sel = direct_st_r && !st_sw_r && (store_word || st_early) && !st_word2_r &&
+                       !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         dcmd_sel = dcmd_pending_r || st_sel || st_read_req || pf_read_req ||
+                         (direct_rs_r && store_word && !rs_done_r);
+@@ -246,8 +256,8 @@
+     assign req_complete = ((br_idle && req_valid && req_write) || br_read_complete) && !dcmd_sel;
+     assign req_read_complete = br_read_complete && !dcmd_sel;
+     assign req_rdata = br_rdata;
+-    assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit || pf_hit_now;
+-    assign store_opr_data = pf_hit ? pf_data_r : br_rdata;
++    assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit || pf_hit_now || sw_hit;
++    assign store_opr_data = sw_hit ? {16'h0, ctl_status_now} : pf_hit ? pf_data_r : br_rdata;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+         .req_valid(own_cmd || own_read || own_dwr || (!dcmd_sel && req_valid)),
+@@ -288,6 +298,7 @@
+         .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+         .read_resp_data(read_resp_data),
+         .read_now_valid(read_now_valid), .read_now_data(read_now_data),
++        .status_now_valid(ctl_status_now_valid), .status_now(ctl_status_now),
+         .busy_n(ctl_busy_n), .pereq(ctl_pereq), .error_n(error_n),
+         .queue_safe(queue_safe), .debug_state(debug_state), .debug_cw(debug_cw)
+     );
+@@ -310,6 +321,8 @@
+     assign error_n = 1'b1;
+     assign queue_safe = 1'b0;
+     assign direct_ready = 1'b0;
++    assign ctl_status_now_valid = 1'b0;
++    assign ctl_status_now = 16'h0;
+     assign debug_state = 32'h8000_0000;
+     assign debug_cw = 16'hffff;
+ end
+@@ -319,6 +332,7 @@
+     if (!reset_n) begin
+         direct_st_r         <= 1'b0;
+         st_status_r         <= 1'b0;
++        st_sw_r             <= 1'b0;
+         direct_wait_r       <= 1'b0;
+         direct_ld_r         <= 1'b0;
+         direct_ld64_r       <= 1'b0;
+@@ -363,7 +377,9 @@
+         if (direct_st_r && store_word)
+             st_word_seen_r <= 1'b1;
+         case (st_state)
+-            ST_IDLE: if (st_cmd) begin
++            ST_IDLE: if (sw_hit) begin
++                         st_state <= ST_DONE;   // FNSTSW AX's status word
++                     end else if (st_cmd) begin
+                          st_state <= br_accepted ? ST_READ : ST_CMD;
+                          st_cmd_done_r <= br_accepted;
+                      end else if (pf_hit || pf_hit_now) begin
+@@ -431,6 +447,7 @@
+             st_word_seen_r      <= 1'b0;
+             pf_state            <= PF_IDLE;
+             st_status_r         <= direct_status;
++            st_sw_r             <= FAST && direct_sw;
+             // busy_n covers a posted command (see gen_x87); a register form's
+             // is accepted before its instruction retires
+             direct_wait_r       <= ENABLE_X87 && direct_candidate && direct_wait &&
+--- a/z486.sv
++++ b/z486.sv
+@@ -3282,6 +3282,7 @@
+     // (FNSTCW too: its answer is the F8 port's, as FNSTSW's)
+     .direct_status(x87_fnstsw_ax ||
+                    ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7))),
++    .direct_sw(x87_fnstsw_ax),
+     .direct_wait(x87_fwait),
+     .direct_store64((i_bus.opcode == 8'hDD) || ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7))),
+     .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
+diff --git a/tests/programs/x87_mcmp.asm b/tests/programs/x87_mcmp.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_mcmp.asm
+@@ -0,0 +1,176 @@
++; x87_mcmp.asm - FCOM m32, FCOM m64, FICOM m32, FICOM m16 and FCOMP m32 of
++; nine stack values against ten memory values (zeros of both signs, equal,
++; less, greater, infinities, a NaN: masked IE, a single-precision denormal),
++; each status word (FNCLEX before it) into a table compared with the one at
++; the end (exp), which the 486 build (the reference) produced. On a
++; mismatch: index, got, expected to the data port.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++RES         equ 0x20000
++NA          equ (avals_end - avals) / 8
++NB          equ (b32_end - b32) / 4
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    mov edi, RES
++    xor esi, esi
++a_loop:
++    xor ebx, ebx
++b_loop:
++    fld qword [avals + BASE + esi*8]
++    fnclex
++    fcom dword [b32 + BASE + ebx*4]
++    fnstsw ax
++    mov [edi], ax
++    fnclex
++    fcom qword [b64 + BASE + ebx*8]
++    fnstsw ax
++    mov [edi + 2], ax
++    fnclex
++    ficom dword [i32 + BASE + ebx*4]
++    fnstsw ax
++    mov [edi + 4], ax
++    fnclex
++    ficom word [i16 + BASE + ebx*2]
++    fnstsw ax
++    mov [edi + 6], ax
++    fnclex
++    fcomp dword [b32 + BASE + ebx*4]
++    fnstsw ax
++    mov [edi + 8], ax
++    mov word [edi + 10], 0
++    add edi, 12
++    inc ebx
++    cmp ebx, NB
++    jne b_loop
++    inc esi
++    cmp esi, NA
++    jne a_loop
++    mov esi, RES
++    mov ebx, exp + BASE
++    mov ecx, NA * NB * 3
++cmp_loop:
++    mov eax, [esi]
++    cmp eax, [ebx]
++    jne bad
++    add esi, 4
++    add ebx, 4
++    dec ecx
++    jnz cmp_loop
++%ifdef DUMP
++    jmp dump
++%endif
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++bad:
++    mov eax, esi
++    sub eax, RES
++    shr eax, 2
++    mov dx, DATA_PORT
++    out dx, eax
++    mov eax, [esi]
++    out dx, eax
++    mov eax, [ebx]
++    out dx, eax
++%ifdef DUMP
++dump:
++    mov esi, RES
++    mov ecx, NA * NB * 3
++    mov dx, DATA_PORT
++dump_l:
++    lodsd
++    out dx, eax
++    loop dump_l
++%endif
++    mov al, 0xff
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 8
++avals:
++    dq 0.0, -0.0, 1.0, -1.0, 2.5, 1.0e30, -1.0e-30, __?Infinity?__, __?QNaN?__
++avals_end:
++b32:
++    dd 0.0, -0.0, 1.0, -1.0, 2.5, 3.0, 1.0e30, __?Infinity?__, __?QNaN?__, 0x00000001
++b32_end:
++align 8
++b64:
++    dq 0.0, -0.0, 1.0, -1.0, 2.5, 3.0, 1.0e30, -__?Infinity?__, __?QNaN?__, 1.0e-310
++i32:
++    dd 0, 0, 1, -1, 2, 3, 1000000, -2147483648, 2147483647, -5
++i16:
++    dw 0, 0, 1, -1, 2, 3, 1000, -32768, 32767, -5
++align 4
++exp:
++    dd 0x78007800, 0x78007800, 0x00004000, 0x78007800, 0x78007800, 0x00004000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x39003900, 0x38003800, 0x00000100
++    dd 0x78007800, 0x78007800, 0x00004000, 0x78007800, 0x78007800, 0x00004000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x39003900, 0x38003800, 0x00000100
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x78007800, 0x78007800, 0x00004000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x78007800, 0x78007800, 0x00004000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x39003900, 0x38003800, 0x00000100
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x78007800, 0x38003800, 0x00004000, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x78003900, 0x38003800, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x38003800, 0x00004501, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003800, 0x38003800, 0x00000000
++    dd 0x39003900, 0x39003900, 0x00000100, 0x39003900, 0x39003900, 0x00000100
++    dd 0x39003900, 0x39003900, 0x00000100, 0x38003900, 0x38003800, 0x00000100
++    dd 0x7d017d01, 0x39003900, 0x00004501, 0x39003900, 0x38003800, 0x00000100
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38003800, 0x38003800, 0x00000000
++    dd 0x38003800, 0x38003800, 0x00000000, 0x38007800, 0x38003800, 0x00004000
++    dd 0x7d017d01, 0x38003800, 0x00004501, 0x38003800, 0x38003800, 0x00000000
++    dd 0x7d017d01, 0x7d017d01, 0x00004501, 0x7d017d01, 0x7d017d01, 0x00004501
++    dd 0x7d017d01, 0x7d017d01, 0x00004501, 0x7d017d01, 0x7d017d01, 0x00004501
++    dd 0x7d017d01, 0x7d017d01, 0x00004501, 0x7d017d01, 0x7d017d01, 0x00004501
++    dd 0x7d017d01, 0x7d017d01, 0x00004501, 0x7d017d01, 0x7d017d01, 0x00004501
++    dd 0x7d017d01, 0x7d017d01, 0x00004501, 0x7d017d01, 0x7d017d01, 0x00004501
+diff --git a/tests/programs/x87_mcmp.json b/tests/programs/x87_mcmp.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_mcmp.json
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_mcmp.asm",
++  
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 3000000
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_frndint.asm b/tests/programs/x87_frndint.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_frndint.asm
+@@ -0,0 +1,207 @@
++; x87_frndint.asm - FRNDINT of values that round, tie, are tiny, large or
++; already integers, signed zeros, specials, and an m80 value with bits
++; beyond the 53 the slow engine keeps, in all four rounding controls: the
++; m80 result and the status word (FNCLEX before it) into a table compared
++; with the one at the end (exp), which the 486 build (the reference)
++; produced. On a mismatch: index, got, expected to the data port.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++RES         equ 0x20000
++NVAL        equ (vals_end - vals) / 10
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    mov edi, RES
++    xor ebx, ebx                    ; rounding control
++rc_loop:
++    mov ax, bx
++    shl ax, 10
++    or ax, 0x037F
++    mov [cw + BASE], ax
++    fldcw [cw + BASE]
++    xor esi, esi
++val_loop:
++    lea eax, [esi + esi*4]
++    fld tword [vals + BASE + eax*2]
++    fnclex
++    frndint
++    fnstsw ax
++    fstp tword [edi]
++    mov [edi + 10], ax
++    add edi, 12
++    inc esi
++    cmp esi, NVAL
++    jne val_loop
++    inc ebx
++    cmp ebx, 4
++    jne rc_loop
++    ; compare (the status words: C3-C0, the exception flags, SF, ES, TOP)
++    mov esi, RES
++    mov ebx, exp + BASE
++    mov ecx, NVAL * 4 * 3
++cmp_loop:
++    mov eax, [esi]
++    cmp eax, [ebx]
++    jne bad
++    add esi, 4
++    add ebx, 4
++    dec ecx
++    jnz cmp_loop
++%ifdef DUMP
++    jmp dump
++%endif
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++bad:
++    mov eax, esi
++    sub eax, RES
++    shr eax, 2
++    mov dx, DATA_PORT
++    out dx, eax
++    mov eax, [esi]
++    out dx, eax
++    mov eax, [ebx]
++    out dx, eax
++%ifdef DUMP
++dump:
++    mov esi, RES
++    mov ecx, NVAL * 4 * 3
++    mov dx, DATA_PORT
++dump_l:
++    lodsd
++    out dx, eax
++    loop dump_l
++%endif
++fail:
++    mov al, 0xff
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++cw: dw 0
++align 8
++vals:
++    dt 0.0
++    dt -0.0
++    dt 0.5
++    dt -0.5
++    dt 1.5
++    dt -1.5
++    dt 2.5
++    dt -2.5
++    dt 0.49999
++    dt 0.75
++    dt -0.75
++    dt 1.0e-300
++    dt -1.0e-300
++    dt 3.75
++    dt -3.75
++    dt 1.0
++    dt -7.0
++    dt 123456789.987
++    dt -987654.321
++    dt 4503599627370495.5
++    dt -4503599627370495.5
++    dt 9007199254740991.0
++    dt 1.0e20
++    dt -1.0e300
++    dt 0.999999999
++    dt -0.999999999
++    dt __?Infinity?__
++    dt -__?Infinity?__
++    dt __?QNaN?__
++    dq 0xa000000000000001
++    dw 0x4000            ; 2.5 and a bit below the 53
++    dq 0x0000000000000001
++    dw 0x0000            ; a denormal
++vals_end:
++align 4
++exp:
++    dd 0x00000000, 0x00000000, 0x38000000, 0x00000000, 0x00000000, 0x38008000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x00000000, 0x38208000
++    dd 0x00000000, 0x80000000, 0x3a204000, 0x00000000, 0x80000000, 0x3a20c000
++    dd 0x00000000, 0x80000000, 0x38204000, 0x00000000, 0x80000000, 0x3820c000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x80000000, 0x3a203fff
++    dd 0x00000000, 0x80000000, 0x3a20bfff, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38208000, 0x00000000, 0x80000000, 0x3a204001
++    dd 0x00000000, 0x80000000, 0x3a20c001, 0x00000000, 0x80000000, 0x38003fff
++    dd 0x00000000, 0xe0000000, 0x3800c001, 0x00000000, 0xeb79a2c0, 0x3a204019
++    dd 0x00000000, 0xf1206000, 0x3820c012, 0x00000000, 0x80000000, 0x3a204033
++    dd 0x00000000, 0x80000000, 0x3a20c033, 0xfffff800, 0xffffffff, 0x38004033
++    dd 0xac620000, 0xad78ebc5, 0x38004041, 0x03acd800, 0xbf21e440, 0x3800c3e3
++    dd 0x00000000, 0x80000000, 0x3a203fff, 0x00000000, 0x80000000, 0x3a20bfff
++    dd 0x00000000, 0x80000000, 0x38007fff, 0x00000000, 0x80000000, 0x3800ffff
++    dd 0x00000000, 0xc0000000, 0x38007fff, 0x00000000, 0xc0000000, 0x3a204000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x00000000, 0x38000000
++    dd 0x00000000, 0x00000000, 0x38008000, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x80000000, 0x3a20bfff, 0x00000000, 0x80000000, 0x38203fff
++    dd 0x00000000, 0x80000000, 0x3a20c000, 0x00000000, 0x80000000, 0x38204000
++    dd 0x00000000, 0xc0000000, 0x3a20c000, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x80000000, 0x3a20bfff
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x80000000, 0x3a20bfff
++    dd 0x00000000, 0xc0000000, 0x38204000, 0x00000000, 0x80000000, 0x3a20c001
++    dd 0x00000000, 0x80000000, 0x38003fff, 0x00000000, 0xe0000000, 0x3800c001
++    dd 0x00000000, 0xeb79a2a0, 0x38204019, 0x00000000, 0xf1207000, 0x3a20c012
++    dd 0xfffff000, 0xffffffff, 0x38204032, 0x00000000, 0x80000000, 0x3a20c033
++    dd 0xfffff800, 0xffffffff, 0x38004033, 0xac620000, 0xad78ebc5, 0x38004041
++    dd 0x03acd800, 0xbf21e440, 0x3800c3e3, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x80000000, 0x3a20bfff, 0x00000000, 0x80000000, 0x38007fff
++    dd 0x00000000, 0x80000000, 0x3800ffff, 0x00000000, 0xc0000000, 0x38007fff
++    dd 0x00000000, 0x80000000, 0x38204000, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38000000, 0x00000000, 0x00000000, 0x38008000
++    dd 0x00000000, 0x80000000, 0x3a203fff, 0x00000000, 0x00000000, 0x38208000
++    dd 0x00000000, 0x80000000, 0x3a204000, 0x00000000, 0x80000000, 0x3820bfff
++    dd 0x00000000, 0xc0000000, 0x3a204000, 0x00000000, 0x80000000, 0x3820c000
++    dd 0x00000000, 0x80000000, 0x3a203fff, 0x00000000, 0x80000000, 0x3a203fff
++    dd 0x00000000, 0x00000000, 0x38208000, 0x00000000, 0x80000000, 0x3a203fff
++    dd 0x00000000, 0x00000000, 0x38208000, 0x00000000, 0x80000000, 0x3a204001
++    dd 0x00000000, 0xc0000000, 0x3820c000, 0x00000000, 0x80000000, 0x38003fff
++    dd 0x00000000, 0xe0000000, 0x3800c001, 0x00000000, 0xeb79a2c0, 0x3a204019
++    dd 0x00000000, 0xf1206000, 0x3820c012, 0x00000000, 0x80000000, 0x3a204033
++    dd 0xfffff000, 0xffffffff, 0x3820c032, 0xfffff800, 0xffffffff, 0x38004033
++    dd 0xac620000, 0xad78ebc5, 0x38004041, 0x03acd800, 0xbf21e440, 0x3800c3e3
++    dd 0x00000000, 0x80000000, 0x3a203fff, 0x00000000, 0x00000000, 0x38208000
++    dd 0x00000000, 0x80000000, 0x38007fff, 0x00000000, 0x80000000, 0x3800ffff
++    dd 0x00000000, 0xc0000000, 0x38007fff, 0x00000000, 0xc0000000, 0x3a204000
++    dd 0x00000000, 0x80000000, 0x3a203fff, 0x00000000, 0x00000000, 0x38000000
++    dd 0x00000000, 0x00000000, 0x38008000, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38208000, 0x00000000, 0x80000000, 0x38203fff
++    dd 0x00000000, 0x80000000, 0x3820bfff, 0x00000000, 0x80000000, 0x38204000
++    dd 0x00000000, 0x80000000, 0x3820c000, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x00000000, 0x38208000
++    dd 0x00000000, 0x00000000, 0x38200000, 0x00000000, 0x00000000, 0x38208000
++    dd 0x00000000, 0xc0000000, 0x38204000, 0x00000000, 0xc0000000, 0x3820c000
++    dd 0x00000000, 0x80000000, 0x38003fff, 0x00000000, 0xe0000000, 0x3800c001
++    dd 0x00000000, 0xeb79a2a0, 0x38204019, 0x00000000, 0xf1206000, 0x3820c012
++    dd 0xfffff000, 0xffffffff, 0x38204032, 0xfffff000, 0xffffffff, 0x3820c032
++    dd 0xfffff800, 0xffffffff, 0x38004033, 0xac620000, 0xad78ebc5, 0x38004041
++    dd 0x03acd800, 0xbf21e440, 0x3800c3e3, 0x00000000, 0x00000000, 0x38200000
++    dd 0x00000000, 0x00000000, 0x38208000, 0x00000000, 0x80000000, 0x38007fff
++    dd 0x00000000, 0x80000000, 0x3800ffff, 0x00000000, 0xc0000000, 0x38007fff
++    dd 0x00000000, 0x80000000, 0x38204000, 0x00000000, 0x00000000, 0x38200000
+diff --git a/tests/programs/x87_frndint.json b/tests/programs/x87_frndint.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_frndint.json
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_frndint.asm",
++  
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 3000000
++}
+\ No newline at end of file

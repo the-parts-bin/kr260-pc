@@ -188,9 +188,13 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                         "fist word [out_area + BASE + %d]" % (2 * rnd.randrange(16)),
                         "fistp word [out_area + BASE + %d]" % (2 * rnd.randrange(16)),
                         "fistp qword [out_area + BASE + %d]" % (8 * rnd.randrange(4)),
+                        "fcom dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fcomp qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
+                        "ficom dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "ficomp word [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fstp st%d" % rnd.randrange(max(1, depth)),
                         "fst st%d" % rnd.randrange(max(1, depth)),
-                        "fchs", "fabs", "fxch st0"]
+                        "fchs", "fabs", "fxch st0", "frndint"]
             # the rounding control (exceptions stay masked), and its read
             ops += ["fldcw [cws + BASE + %d]" % (2 * rnd.randrange(4)),
                     "fnstcw [out_area + BASE + %d]" % (2 * rnd.randrange(16))]
@@ -199,7 +203,7 @@ def gen_chain(rnd, length, nblocks, extreme=False):
             m = op.split()[0]
             if m in ("fld", "fild", "fld1", "fldz"):
                 depth = min(8, depth + 1)
-            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp", "fcomp", "fucomp"):
+            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp", "fcomp", "fucomp", "ficomp"):
                 depth = max(0, depth - 1)
             elif m in ("fcompp", "fucompp"):
                 depth = max(0, depth - 2)
