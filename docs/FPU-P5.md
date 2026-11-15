@@ -622,6 +622,22 @@ compare's three clocks to writeback, which FNSTSW waits for. Tests x87_mcmp
 and x87_frndint (tables from the 486 build); the chains add memory
 compares and FRNDINT.
 
+FDIV (patch 0054). x87_p5_div, beside the pipe: restoring division, two
+quotient bits a clock (56 bits and a sticky bit from the remainder in 28
+clocks), rounded to 24 or 53 bits as the pipe's multiply. FDIV and FDIVR
+in register and memory forms (FIDIV too) are operation 3 of the unit's
+arithmetic kinds; the queue head starts the divide once its operands are
+ready and issues (its writeback, through the delay line) when the quotient
+is there, so results stay in order. The unit takes operands with no
+significand bits beyond 53 (the slow engine divides by the divisor's 53)
+and a quotient exponent in range; a zero divisor, specials and the rest
+replay. FDIV 66 -> 34 clocks (a Pentium: 33 at double precision, 39 at
+extended). FSQRT was already at the Pentium's (74 against 70).
+
+The slow engine's divide never sets C1 (none of x87_fdiv's 514 inexact
+quotients has it), where a real x87 sets it for a quotient rounded up; the
+unit matches the slow engine, so a fix would go into both.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486

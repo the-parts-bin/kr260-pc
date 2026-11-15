@@ -171,6 +171,8 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                         "fsub st%d, st0" % i,
                         "faddp st%d, st0" % i, "fmulp st%d, st0" % i,
                         "fsubrp st%d, st0" % i,
+                        "fdiv st0, st%d" % i, "fdivr st0, st%d" % i, "fdiv st%d, st0" % i,
+                        "fdivp st%d, st0" % i, "fdivrp st%d, st0" % i,
                         "fcom st%d" % i, "fcomp st%d" % i, "fucom st%d" % i, "fucomp st%d" % i]
                 if depth >= 2:
                     ops += ["fcompp", "fucompp"]
@@ -181,6 +183,9 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                         "fimul word [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fsubr dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fsub qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
+                        "fdiv dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fdivr qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
+                        "fidiv dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fstp qword [out_area + BASE + %d]" % (8 * rnd.randrange(4)),
                         "fst dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fistp dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
@@ -203,7 +208,8 @@ def gen_chain(rnd, length, nblocks, extreme=False):
             m = op.split()[0]
             if m in ("fld", "fild", "fld1", "fldz"):
                 depth = min(8, depth + 1)
-            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp", "fcomp", "fucomp", "ficomp"):
+            elif m in ("fstp", "fistp", "faddp", "fmulp", "fsubrp", "fdivp", "fdivrp", "fcomp",
+                       "fucomp", "ficomp"):
                 depth = max(0, depth - 1)
             elif m in ("fcompp", "fucompp"):
                 depth = max(0, depth - 2)
