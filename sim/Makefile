@@ -829,7 +829,7 @@ $(LOCK_OBJ)/Vtb_xt: $(XT_RTL) $(ROOT)/rtl/cpu/cpu8088/cpu8088.sv xt/tb_xt.cpp $(
 	mkdir -p $(LOCK_OBJ)
 	$(VERILATOR) $(VFLAGS) -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND -Wno-CASEINCOMPLETE \
 		-Wno-PINMISSING -Wno-UNDRIVEN $(XT_INC) -GEXACT_CPU=1 -GUCODE_DIR='"$(abspath out/ucode)"' \
-		-GRAM_BYTES=$(LOCK_RAM) -GHAS_MDA=0 \
+		-GRAM_BYTES=$(LOCK_RAM) -GHAS_MDA=0 +define+CGA_XTCE_STATUS \
 		-CFLAGS "-std=c++23 -DXTCE_LOCKSTEP -DCONVENTIONAL_RAM_SIZE=$(LOCK_RAM) $(I8088_INC)" \
 		--top-module tb_xt -Mdir $(LOCK_OBJ) $(filter-out %.svh,$(XT_RTL)) \
 		$(CPU8088_SRC) xt/tb_xt.cpp \

@@ -17,6 +17,10 @@
 /bootfw/*
 !/bootfw/README.md
 
+# Datasheets and manuals: third-party, kept locally (specs/README.md lists them)
+/specs/*
+!/specs/README.md
+
 # ROMs and disk images are user-supplied
 /roms/
 *.img

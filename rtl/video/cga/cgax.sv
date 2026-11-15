@@ -635,13 +635,32 @@ module cgax (
         dbg_regs = cr.r;
     end
 
-    // Status and register reads
+    // Status and register reads. On the IBM card (Technical Reference,
+    // logic diagrams sheets 2 and 5) status bit 0 is the 6845's display
+    // enable through one inverter, and bit 3 is VSYNC through U21, an LS174
+    // clocked by HCLK (every 8 ticks). The 6845 changes its outputs up to
+    // 250 ns (3.6 ticks) after its clock edge (tDTD, tVSD). So a read sees
+    // display enable as it was before the last character step for 3 ticks,
+    // and vertical retrace for 8 (in 80 columns, a whole character).
+    // XTCE-Blue reports both at the step; CGA_XTCE_STATUS keeps that (the
+    // lockstep against it). Area 5150's lockstep needs the 6845's delay:
+    // with none, two of its four CPU/CGA phases start the elephant scene a
+    // scanline off.
+`ifdef CGA_XTCE_STATUS
+    localparam int ST_DE_TICKS = 0, ST_VS_TICKS = 0;
+`else
+    localparam int ST_DE_TICKS = 3, ST_VS_TICKS = 8;
+`endif
     always_comb begin
         case (io_a)
         4'h0, 4'h2, 4'h4: io_rdata = crtc_read(cr, 0);
         4'h1, 4'h3, 4'h5: io_rdata = crtc_read(cr, 1);
-        4'ha: io_rdata = 8'hf0 | (cr.in_vsync ? 8'h08 : 8'h00) | (!den(cr) ? 8'h01 : 8'h00) |
-                         (cg.lp_latch ? 8'h02 : 8'h00);
+        // (inline: a named signal would change the Verilator snapshot layout)
+        4'ha: io_rdata = 8'hf0 | (cg.lp_latch ? 8'h02 : 8'h00) |
+                         (((int'(cg.ticks & (cg.lchar ? 4'hf : 4'h7)) < ST_VS_TICKS) ? d.vs : cr.in_vsync)
+                            ? 8'h08 : 8'h00) |
+                         (((int'(cg.ticks & (cg.lchar ? 4'hf : 4'h7)) < ST_DE_TICKS) ? !d.den : !den(cr))
+                            ? 8'h01 : 8'h00);
         default: io_rdata = 8'hff;
         endcase
     end
