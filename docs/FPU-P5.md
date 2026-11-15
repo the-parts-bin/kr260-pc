@@ -638,6 +638,12 @@ The slow engine's divide never sets C1 (none of x87_fdiv's 514 inexact
 quotients has it), where a real x87 sets it for a quotient rounded up; the
 unit matches the slow engine, so a fix would go into both.
 
+FILD m64 (patch 0055). It shares FLD m64's routine and so its overlay; the
+unit converts the integer exactly on entry to the queue when it fits 53
+bits (longer ones replay). FILD m64, FSTP ST 27 -> 10.4 clocks. The slow
+engine truncates longer integers to 53 bits with no rounding and no PE (a
+real x87 loads them exactly), another place the 53-bit significand shows.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486

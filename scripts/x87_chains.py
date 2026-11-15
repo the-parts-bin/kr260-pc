@@ -155,7 +155,8 @@ def gen_chain(rnd, length, nblocks, extreme=False):
             if depth < 7 or rnd.random() < 0.02:
                 ops += ["fld qword [vals64 + BASE + %d]" % (8 * rnd.randrange(16)),
                         "fld dword [vals32 + BASE + %d]" % (4 * rnd.randrange(8)),
-                        "fild dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8))]
+                        "fild dword [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fild qword [ints32 + BASE + %d]" % (8 * rnd.randrange(4))]
                 ops += ["fld1", "fldz"]
                 if extreme:
                     ops += ["fld tword [vals80 + BASE + %d]" % (10 * rnd.randrange(9))] * 3

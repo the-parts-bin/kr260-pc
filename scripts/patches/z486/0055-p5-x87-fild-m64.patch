@@ -1,0 +1,317 @@
+p5 x87: FILD m64 direct and in the unit
+
+FILD m64 (DF /5) runs FLD m64's routine (4DB), so the m64 load overlay
+takes it (its qualifier and direct_load64), and the unit has a kind for it
+(PK_LDI64): the integer converted exactly on entry to the queue
+(int64_to_m80), taken when it fits the 53 significand bits the slow
+engine keeps; anything longer replays. The slow engine truncates those to
+53 bits, whatever the rounding control and without PE (a real x87 loads
+every 64-bit integer exactly); the unit leaves them to it.
+
+A replayed (or core-path) direct operand of DF went into the transfer FIFO
+as a word, as the m16 integers of DE and DF are; FILD m64's is two dwords
+(direct_m64_r), so its receive waited for bytes that never came.
+
+FILD m64, FSTP ST 27 -> 10.4 clocks. Test x87_fild64 (15
+values within and beyond 53 bits, four rounding controls, against a table
+from the 486 build).
+
+--- a/pla_group_entry.hex
++++ b/pla_group_entry.hex
+@@ -713,7 +713,7 @@
+ 20288080a2020288080a20
+ 00534c014d300534c014d3
+ 000f68003da000f68003da
+-00536c014db00536c014db
++20684081a1020684081a10
+ 000f68003da000f68003da
+ 0054e0015380054e001538
+ 000f68003da000f68003da
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -388,7 +388,7 @@
+     Patch(0xA1E, "x87 FNSTCW overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+-    # FLD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
++    # FLD m64, FILD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+     # CPU's: both dwords read by microcode (so limits and paging fault before
+     # the command). A read's data is in OPR_R the word after its DLY word, so
+     # hardware takes the low dword as the high one is read, and the high one
+@@ -1196,7 +1196,8 @@
+             return "(opcode == 8'hDF) && (modrm[7:3] == 5'b11100)"
+         if recipe.qualifier == OverlayQualifier.X87_LD_M64:
+             return "(modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || " \
+-                   "((opcode == 8'hDD) && (modrm[5:3] == 3'd0)))"
++                   "((opcode == 8'hDD) && (modrm[5:3] == 3'd0)) || " \
++                   "((opcode == 8'hDF) && (modrm[5:3] == 3'd5)))"
+         if recipe.qualifier == OverlayQualifier.RMW_UNARY:
+             return "(modrm[7:6] != 2'b11) && ((((opcode == 8'hF6) || (opcode == 8'hF7)) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || " \
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -38,7 +38,7 @@
+                 recipe_effective_entry = 12'h9D3;
+         end
+         12'h4DB: begin
+-            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || ((opcode == 8'hDD) && (modrm[5:3] == 3'd0))))
++            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || ((opcode == 8'hDD) && (modrm[5:3] == 3'd0)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd5))))
+                 recipe_effective_entry = 12'hA10;
+         end
+         12'h3DA: begin
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -490,6 +490,21 @@
+     end
+ endfunction
+ 
++// a 64-bit integer, exactly (a zero is +0)
++function automatic logic [79:0] int64_to_m80(input logic [63:0] value);
++    logic [63:0] mag;
++    logic [5:0]  lz;
++    begin
++        mag = value[63] ? (~value + 64'd1) : value;
++        lz = 6'd0;
++        for (int b = 0; b < 64; b++)
++            if (mag[b]) lz = 6'(63 - b);
++        if (mag == 64'd0)
++            return 80'h0;
++        return {value[63], 15'd16446 - {9'd0, lz}, mag << lz};
++    end
++endfunction
++
+ // FST m32/m64 of a zero, or of a normal value whose result is normal whatever
+ // the rounding (biased exponent 1..max-1, so a carry stays in range), in one
+ // step: {ok, rounded up (C1), inexact, the stored bits}.
+@@ -992,9 +1007,10 @@
+                        PK_STM = 5'd16,     // FST/FSTP m32/m64, FIST/FISTP m16/m32/m64
+                                            // (a command: the CPU reads the result)
+                        PK_MCMP = 5'd17,    // FCOM/FCOMP m32/m64, FICOM/FICOMP m16/m32
+-                       PK_FRND = 5'd18;    // FRNDINT
++                       PK_FRND = 5'd18,    // FRNDINT
++                       PK_LDI64 = 5'd19;   // FILD m64
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+-    return (k >= PK_LDM32) && (k <= PK_LDI32);
++    return ((k >= PK_LDM32) && (k <= PK_LDI32)) || (k == PK_LDI64);
+ endfunction
+ // an integer store: FIST/FISTP m32 (DB /2, /3), m16 (DF /2, /3), FISTP m64 (DF /7)
+ function automatic logic p5_fop_int_store(input logic [10:0] fop);
+@@ -1044,6 +1060,8 @@
+     // FCOM/FCOMP (and FICOM/FICOMP) with the same operands: /2, /3
+     if ((fop[8] == 1'b0) && ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3)))
+         return PK_MCMP;
++    if ((fop[10:8] == 3'b111) && (fop[5:3] == 3'd5))
++        return PK_LDI64;
+     if (fop[5:3] != 3'd0)
+         return PK_NONE;
+     case (fop[10:8])
+@@ -1270,6 +1288,10 @@
+                          normal_m64_to_m80({direct_m64_hi, direct_m32_data});
+         end
+         PK_LDI16: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
++        PK_LDI64: begin                     // (as the slow engine's only within 53 bits)
++            p5d_ld_raw = int64_to_m80({direct_m64_hi, direct_m32_data});
++            p5d_ld_ok = (p5d_ld_raw[10:0] == 11'd0);
++        end
+         PK_LDI32: p5d_ld_raw = int32_to_m80(direct_m32_data);
+         PK_MARITH, PK_MCMP:                 // the operand, as the core converts it
+             case (direct_m32_fop[10:9])
+@@ -1587,9 +1609,10 @@
+     endcase
+ 
+     if (core_cmd_direct && core_cmd_valid && core_cmd_ready) begin
+-        // (DE and DF direct operands are m16 integers: one word)
++        // (DE and DF direct operands are m16 integers: one word; but FILD
++        // m64, DF /5, is two dwords)
+         transfer_push_valid = 1'b1;
+-        transfer_push_data = {(direct_m32_fop_r[10:9] == 2'b11) ? 4'h3 : 4'hf,
++        transfer_push_data = {((direct_m32_fop_r[10:9] == 2'b11) && !direct_m64_r) ? 4'h3 : 4'hf,
+                               direct_m32_data_r};
+     end else if (direct_hi_pending) begin
+         transfer_push_valid = 1'b1;
+@@ -2154,7 +2177,7 @@
+                     direct_m32_pending <= 1'b1;
+                     direct_m32_fop_r <= p5h_fop;
+                     direct_m32_data_r <= p5h_lo;
+-                    direct_m64_r <= (p5h_kind == PK_LDM64) ||
++                    direct_m64_r <= (p5h_kind == PK_LDM64) || (p5h_kind == PK_LDI64) ||
+                                     (((p5h_kind == PK_MARITH) || (p5h_kind == PK_MCMP)) &&
+                                      (p5h_fop[10:9] == 2'b10));
+                     direct_m64_hi_r <= p5h_hi;
+--- a/z486.sv
++++ b/z486.sv
+@@ -3287,7 +3287,8 @@
+     .direct_store64((i_bus.opcode == 8'hDD) || ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7))),
+     .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
+                    ((i_bus.opcode == 8'hDC) ||
+-                    ((i_bus.opcode == 8'hDD) && (i_bus.modrm[5:3] == 3'd0)))),
++                    ((i_bus.opcode == 8'hDD) && (i_bus.modrm[5:3] == 3'd0)) ||
++                    ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd5)))),
+     // (FNSAVE DD /6, FNSTENV D9 /6: their overlays; FRSTOR DD /4, FLDENV D9 /4)
+     .direct_save((i_bus.modrm[7:6] != 2'b11) &&
+                  ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
+diff --git a/tests/programs/x87_fild64.asm b/tests/programs/x87_fild64.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fild64.asm
+@@ -0,0 +1,134 @@
++; x87_fild64.asm - FILD m64 of values within and beyond the 53 significand
++; bits the slow engine keeps (those it rounds: the unit leaves them to it),
++; in all four rounding controls: the m80 result and the status word (FNCLEX
++; before it) into a table compared with the one at the end (exp), which the
++; 486 build (the reference) produced. On a mismatch: index, got, expected
++; to the data port.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++RES         equ 0x20000
++NV          equ 15
++NRES        equ NV * 4 * 3
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    mov edi, RES
++    xor ebp, ebp
++m_loop:
++    fldcw [modes + BASE + ebp*2]
++    xor esi, esi
++v_loop:
++    fnclex
++    fild qword [ivals + BASE + esi*8]
++    fnstsw ax
++    fstp tword [edi]
++    mov [edi + 10], ax
++    add edi, 12
++    inc esi
++    cmp esi, NV
++    jne v_loop
++    inc ebp
++    cmp ebp, 4
++    jne m_loop
++    mov esi, RES
++    mov ebx, exp + BASE
++    mov ecx, NRES
++cmp_loop:
++    mov eax, [esi]
++    cmp eax, [ebx]
++    jne bad
++    add esi, 4
++    add ebx, 4
++    dec ecx
++    jnz cmp_loop
++%ifdef DUMP
++    jmp dump
++%endif
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++bad:
++    mov eax, esi
++    sub eax, RES
++    shr eax, 2
++    mov dx, DATA_PORT
++    out dx, eax
++    mov eax, [esi]
++    out dx, eax
++    mov eax, [ebx]
++    out dx, eax
++%ifdef DUMP
++dump:
++    mov esi, RES
++    mov ecx, NRES
++    mov dx, DATA_PORT
++dump_l:
++    lodsd
++    out dx, eax
++    loop dump_l
++%endif
++    mov al, 0xff
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++modes: dw 0x037f, 0x077f, 0x0b7f, 0x0f7f
++align 8
++ivals: dq 0, 1, -1, 1000, -123456789, 9007199254740991, 9007199254740992, 9007199254740993, -9007199254740993, -9223372036854775808, 9223372036854775807, 1234567890123456789, -4096, 0x0010000000000001, 0x7ff0000000000000
++align 4
++exp:
++    dd 0x00000000, 0x00000000, 0x38000000, 0x00000000, 0x80000000, 0x38003fff
++    dd 0x00000000, 0x80000000, 0x3800bfff, 0x00000000, 0xfa000000, 0x38004008
++    dd 0x00000000, 0xeb79a2a0, 0x3800c019, 0xfffff800, 0xffffffff, 0x38004033
++    dd 0x00000000, 0x80000000, 0x38004034, 0x00000000, 0x80000000, 0x38004034
++    dd 0x00000000, 0x80000000, 0x3800c034, 0x00000000, 0x80000000, 0x3800c03e
++    dd 0xfffff800, 0xffffffff, 0x3800403d, 0xef4c0800, 0x891087a3, 0x3800403b
++    dd 0x00000000, 0x80000000, 0x3800c00b, 0x00000800, 0x80000000, 0x38004033
++    dd 0x00000000, 0xffe00000, 0x3800403d, 0x00000000, 0x00000000, 0x38000000
++    dd 0x00000000, 0x80000000, 0x38003fff, 0x00000000, 0x80000000, 0x3800bfff
++    dd 0x00000000, 0xfa000000, 0x38004008, 0x00000000, 0xeb79a2a0, 0x3800c019
++    dd 0xfffff800, 0xffffffff, 0x38004033, 0x00000000, 0x80000000, 0x38004034
++    dd 0x00000000, 0x80000000, 0x38004034, 0x00000000, 0x80000000, 0x3800c034
++    dd 0x00000000, 0x80000000, 0x3800c03e, 0xfffff800, 0xffffffff, 0x3800403d
++    dd 0xef4c0800, 0x891087a3, 0x3800403b, 0x00000000, 0x80000000, 0x3800c00b
++    dd 0x00000800, 0x80000000, 0x38004033, 0x00000000, 0xffe00000, 0x3800403d
++    dd 0x00000000, 0x00000000, 0x38000000, 0x00000000, 0x80000000, 0x38003fff
++    dd 0x00000000, 0x80000000, 0x3800bfff, 0x00000000, 0xfa000000, 0x38004008
++    dd 0x00000000, 0xeb79a2a0, 0x3800c019, 0xfffff800, 0xffffffff, 0x38004033
++    dd 0x00000000, 0x80000000, 0x38004034, 0x00000000, 0x80000000, 0x38004034
++    dd 0x00000000, 0x80000000, 0x3800c034, 0x00000000, 0x80000000, 0x3800c03e
++    dd 0xfffff800, 0xffffffff, 0x3800403d, 0xef4c0800, 0x891087a3, 0x3800403b
++    dd 0x00000000, 0x80000000, 0x3800c00b, 0x00000800, 0x80000000, 0x38004033
++    dd 0x00000000, 0xffe00000, 0x3800403d, 0x00000000, 0x00000000, 0x38000000
++    dd 0x00000000, 0x80000000, 0x38003fff, 0x00000000, 0x80000000, 0x3800bfff
++    dd 0x00000000, 0xfa000000, 0x38004008, 0x00000000, 0xeb79a2a0, 0x3800c019
++    dd 0xfffff800, 0xffffffff, 0x38004033, 0x00000000, 0x80000000, 0x38004034
++    dd 0x00000000, 0x80000000, 0x38004034, 0x00000000, 0x80000000, 0x3800c034
++    dd 0x00000000, 0x80000000, 0x3800c03e, 0xfffff800, 0xffffffff, 0x3800403d
++    dd 0xef4c0800, 0x891087a3, 0x3800403b, 0x00000000, 0x80000000, 0x3800c00b
++    dd 0x00000800, 0x80000000, 0x38004033, 0x00000000, 0xffe00000, 0x3800403d
+diff --git a/tests/programs/x87_fild64.json b/tests/programs/x87_fild64.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fild64.json
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_fild64.asm",
++  
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 3000000
++}
+\ No newline at end of file
