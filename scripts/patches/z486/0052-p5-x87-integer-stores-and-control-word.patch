@@ -1,0 +1,1885 @@
+p5 x87: FIST/FISTP in the unit; FIST m16, FISTP m64, FLDCW, FNSTCW direct
+
+Integer stores. The unit's store kind takes FIST/FISTP m32 (DB /2, /3),
+FIST/FISTP m16 (DF /2, /3) and FISTP m64 (DF /7), converted in one step
+(fast_fist: the slow engine's rounding, C1 for a magnitude rounded up, PE
+when inexact). It takes a value only when the exponent and fixed
+significand bits show the result fits (|x| < 2^(n-2), or below 2^(n-1)
+with an integer part short of the largest), so the decision stays off the
+shifter; out-of-range values, -2^(n-1) itself and specials replay to the
+slow engine, which raises IE. On the CPU side FISTP m64 shares FST m64's
+overlay (540), and FIST/FISTP m16 (544) gets an overlay (A08-A0E) that sets
+the word width with a copy of 544's BITS16 word before the write check: a
+word's bus operation takes the width set before it, and the fallback words
+run on the fallback path too. It goes direct in either operand size.
+
+The control word. FLDCW (4DF) reads its word as FILD m16 does (A25-A26),
+and control takes it as its routine's data-port word; FNSTCW (3D9) has the
+m16 store overlay's shape (A18-A1E) and reads the F8 port, as FNSTSW AX.
+Neither records FIP/FDP/FOP. The 486 keeps its routines for every DF
+memory form and for both.
+
+Clocks (x87_ops_timing, a new table of about fifty instructions, each
+block ending in FNSTSW AX): FIST m32 20 -> 7; FLD ST then FISTP m16, m32,
+m64 39, 25, 45 -> 11, 11, 14; FLDCW 24 -> 4; FNSTCW 15 -> 8; MSVC's _ftol
+(FNSTCW, FLDCW, FISTP m64, FLDCW) 113 -> 35. Tests x87_fist (39 values in
+four rounding controls through every width, against a table from the 486
+build, and a word write at a segment's limit) and x87_cw_fast.
+
+--- a/pla_group_entry.hex
++++ b/pla_group_entry.hex
+@@ -697,19 +697,19 @@
+ 1c2744709d11c2744709d1
+ 206aa481aa9206aa481aa9
+ 1c2744709d11c2744709d1
+-00537c014df00537c014df
++286894a1a25286894a1a25
+ 1c2744709d11c2744709d1
+ 2068c081a302068c081a30
+ 1c2744709d11c2744709d1
+-000f64003d9000f64003d9
++20286080a1820286080a18
+ 1c2744709d11c2744709d1
+ 2868a8a1a2a2868a8a1a2a
+ 1c2744709d11c2744709d1
+ 001304004c1001304004c1
+ 1c2744709d11c2744709d1
+-0055100154400551001544
++20682081a0820682081a08
+ 1c2744709d11c2744709d1
+-0055100154400551001544
++20682081a0820682081a08
+ 20288080a2020288080a20
+ 00534c014d300534c014d3
+ 000f68003da000f68003da
+@@ -717,7 +717,7 @@
+ 000f68003da000f68003da
+ 0054e0015380054e001538
+ 000f68003da000f68003da
+-0055000154000550001540
++20680081a0020680081a00
+ 0000f40003d0000f40003d
+ 00410c0104300410c01043
+ 0000f40003d0000f40003d
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A10 A20 A30 A3E AA9 AAE
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+@@ -46,7 +46,7 @@
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd10: begin  // 9C5 A2A
++        6'd10: begin  // 9C5 A25 A2A
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.early = 3'd3;
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -102,6 +102,9 @@
+     X87_FRSTOR = 12
+     X87_FNSTENV = 13
+     X87_FLDENV = 14
++    X87_ST_M16 = 15
++    X87_FLDCW = 16
++    X87_FNSTCW = 17
+ 
+ 
+ class RecipeAction(IntEnum):
+@@ -321,7 +324,7 @@
+     Patch(0x9D8, "x87 m32 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+-    # FST/FSTP m64 (540) in 32-bit code, the Pentium-like CPU's: the FOP
++    # FST/FSTP m64 and FISTP m64 (540) in 32-bit code, the Pentium-like CPU's: the FOP
+     # posted and the low dword read into OPR_R and written, then the high
+     # dword read (no second command) and written at EA+4. No write check
+     # first: the x87 commits a store's pop only when the next instruction
+@@ -346,6 +349,45 @@
+     Patch(0xA07, "x87 m64 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
++    # FIST/FISTP m16 (544), the Pentium-like CPU's: as the m32 store overlay,
++    # after BITS16 (a word of its own, as 544's 54A: a word's bus operation
++    # takes the width set before it, and the fallback words run on the
++    # fallback path too), so the write check and the write are word-sized
++    # in either operand size. Falls back to 544 when not taken.
++    Patch(0xA08, "x87 m16 store overlay: fallback point",
++          copy_from=0x20E),
++    Patch(0xA09, "x87 m16 store overlay: fallback delay slot",
++          copy_from=0x20E),
++    Patch(0xA0A, "x87 m16 store overlay: BITS16 (54A)",
++          copy_from=0x54A),
++    Patch(0xA0B, "x87 m16 store overlay: check the destination for writing",
++          copy_from=0x030, fields=dict(bus=0x0A)),
++    Patch(0xA0C, "x87 m16 store overlay: after the check (DLY), command and result read into OPR_R",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xA0D, "x87 m16 store overlay: write the result back and retire",
++          copy_from=0x0AE, fields=dict(op=0)),
++    Patch(0xA0E, "x87 m16 store overlay: RNI delay slot waits for the write",
++          copy_from=0x047),
++
++    # FNSTCW m16 (3D9), the Pentium-like CPU's: the m16 store overlay's
++    # words, in either operand size; the result is read from the F8 port (the
++    # control word), as FNSTSW AX's status. No pointers recorded. Falls back
++    # to 3D9 (CR0's #NM; an unmasked exception pending: the routine's order).
++    Patch(0xA18, "x87 FNSTCW overlay: fallback point",
++          copy_from=0x20E),
++    Patch(0xA19, "x87 FNSTCW overlay: fallback delay slot",
++          copy_from=0x20E),
++    Patch(0xA1A, "x87 FNSTCW overlay: BITS16 (54A)",
++          copy_from=0x54A),
++    Patch(0xA1B, "x87 FNSTCW overlay: check the destination for writing",
++          copy_from=0x030, fields=dict(bus=0x0A)),
++    Patch(0xA1C, "x87 FNSTCW overlay: after the check (DLY), command and control word read into OPR_R",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xA1D, "x87 FNSTCW overlay: write it and retire",
++          copy_from=0x0AE, fields=dict(op=0)),
++    Patch(0xA1E, "x87 FNSTCW overlay: RNI delay slot waits for the write",
++          copy_from=0x047),
++
+     # FLD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+     # CPU's: both dwords read by microcode (so limits and paging fault before
+     # the command). A read's data is in OPR_R the word after its DLY word, so
+@@ -401,6 +443,14 @@
+     Patch(0xA2B, "x87 m16 direct-load overlay: retire after x87 queue accepts operand",
+           copy_from=0x20F),
+ 
++    # FLDCW m16 (4DF), the Pentium-like CPU's: as the m16 load overlay (a
++    # fault-checked word read posted with the FOP; control takes it as the
++    # routine's data-port word). No pointers recorded (z486.sv).
++    Patch(0xA25, "x87 FLDCW overlay: wait for fault-checked operand",
++          copy_from=0x20E),
++    Patch(0xA26, "x87 FLDCW overlay: retire after x87 queue accepts operand",
++          copy_from=0x20F),
++
+     # Cached RMW alternate entries. RD_FAST/WR_FAST are semantic actions owned
+     # by the entry, while the ordinary fields keep ALU, flags, OPR_R/OPR_W and
+     # RNI behavior in the microcode/data-unit path. Rejected RD_FAST probes
+@@ -871,6 +921,18 @@
+                   tuple(range(0xA00, 0xA08)), OverlayQualifier.X87_ST_M64,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
++    OverlayRecipe("x87-fnstcw", 0x3D9, 0xA18, EarlyKind.SEQ,
++                  tuple(range(0xA18, 0xA1F)), OverlayQualifier.X87_FNSTCW,
++                  RecipeAction.X87_OVERLAY, "x87-direct-store",
++                  ("ea", "paging", "x87-order"), True),
++    OverlayRecipe("x87-fldcw", 0x4DF, 0xA25, EarlyKind.LOAD,
++                  (0xA25, 0xA26), OverlayQualifier.X87_FLDCW,
++                  RecipeAction.X87_OVERLAY, "x87-direct-m32",
++                  ("ea", "paging", "x87-order")),
++    OverlayRecipe("x87-st-m16", 0x544, 0xA08, EarlyKind.SEQ,
++                  tuple(range(0xA08, 0xA0F)), OverlayQualifier.X87_ST_M16,
++                  RecipeAction.X87_OVERLAY, "x87-direct-store",
++                  ("ea", "paging", "x87-order"), True),
+     # (FNSAVE's entry 3F0 is its protection test, which redirects to 449:
+     # to A99, 449's copy, when the unit took the save; protection.sv)
+     OverlayRecipe("x87-fnsave", 0x3F0, 0xA3E, EarlyKind.SEQ,
+@@ -1118,7 +1180,15 @@
+             return "(modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))"
+         if recipe.qualifier == OverlayQualifier.X87_ST_M64:
+-            return "(modrm[7:6] != 2'b11) && (opcode == 8'hDD) && " \
++            return "(modrm[7:6] != 2'b11) && (((opcode == 8'hDD) && " \
++                   "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || " \
++                   "((opcode == 8'hDF) && (modrm[5:3] == 3'd7)))"
++        if recipe.qualifier == OverlayQualifier.X87_FNSTCW:
++            return "(modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)"
++        if recipe.qualifier == OverlayQualifier.X87_FLDCW:
++            return "(modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5)"
++        if recipe.qualifier == OverlayQualifier.X87_ST_M16:
++            return "(modrm[7:6] != 2'b11) && (opcode == 8'hDF) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))"
+         if recipe.qualifier == OverlayQualifier.X87_FWAIT:
+             return "opcode == 8'h9B"
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2566,13 +2566,13 @@
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFD2FFF
++1FFFFFFFCA
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+@@ -2582,21 +2582,21 @@
+ 1FFFFFFF3F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFD2FFF
++1FFFFFFFCA
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FF1FFFF3F
+ 1FFFFFF83F
+ 1FC0B7FF7F
+-1FFFFFFFFF
+-1FFFFFFFFF
++7FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2566,13 +2566,13 @@
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFD2FFF
++1FFFFFFFCA
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+@@ -2582,21 +2582,21 @@
+ 1FFFFFFF3F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FFFFD2FFF
++1FFFFFFFCA
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FF1FFFF3F
+ 1FFFFFF83F
+ 1FC0B7FF7F
+-1FFFFFFFFF
+-1FFFFFFFFF
++7FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2573,13 +2573,13 @@
+     A05 : 1FF1FFFF3F;
+     A06 : 1FFFFFF8DA;
+     A07 : 1FFFFFFF3F;
+-    A08 : 1FFFFFFFFF;
+-    A09 : 1FFFFFFFFF;
+-    A0A : 1FFFFFFFFF;
+-    A0B : 1FFFFFFFFF;
+-    A0C : 1FFFFFFFFF;
+-    A0D : 1FFFFFFFFF;
+-    A0E : 1FFFFFFFFF;
++    A08 : 1FFFFFFF3F;
++    A09 : 1FFFFFFF3F;
++    A0A : 1FFFFD2FFF;
++    A0B : 1FFFFFFFCA;
++    A0C : 1FF1FFFF3F;
++    A0D : 1FFFFFF8DA;
++    A0E : 1FFFFFFF3F;
+     A0F : 1FFFFFFFFF;
+     A10 : 1FFFFFFF3F;
+     A11 : 1FFFFFFF3F;
+@@ -2589,21 +2589,21 @@
+     A15 : 1FFFFFFF3F;
+     A16 : 1FF1FFF8FF;
+     A17 : 1FFFFFFF3F;
+-    A18 : 1FFFFFFFFF;
+-    A19 : 1FFFFFFFFF;
+-    A1A : 1FFFFFFFFF;
+-    A1B : 1FFFFFFFFF;
+-    A1C : 1FFFFFFFFF;
+-    A1D : 1FFFFFFFFF;
+-    A1E : 1FFFFFFFFF;
++    A18 : 1FFFFFFF3F;
++    A19 : 1FFFFFFF3F;
++    A1A : 1FFFFD2FFF;
++    A1B : 1FFFFFFFCA;
++    A1C : 1FF1FFFF3F;
++    A1D : 1FFFFFF8DA;
++    A1E : 1FFFFFFF3F;
+     A1F : 1FFFFFFFFF;
+     A20 : 1FFFFFFF3F;
+     A21 : 1FFFFFFF3F;
+     A22 : 1FF1FFFF3F;
+     A23 : 1FFFFFF83F;
+     A24 : 1FC0B7FF7F;
+-    A25 : 1FFFFFFFFF;
+-    A26 : 1FFFFFFFFF;
++    A25 : 7FFFFFFF3F;
++    A26 : 1FFFFFF8FF;
+     A27 : 1FFFFFFFFF;
+     A28 : 3FFFFFFF3F;
+     A29 : 1FFFFFF8FF;
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -58,6 +58,9 @@
+ | `x87-fnstsw-ax` | `3DA` | `A20` | `X87_OVERLAY` | `A20 A21 A22 A23 A24` | x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
++| `x87-fnstcw` | `3D9` | `A18` | `X87_OVERLAY` | `A18 A19 A1A A1B A1C A1D A1E` | ea, paging, x87-order |
++| `x87-fldcw` | `4DF` | `A25` | `X87_OVERLAY` | `A25 A26` | ea, paging, x87-order |
++| `x87-st-m16` | `544` | `A08` | `X87_OVERLAY` | `A08 A09 A0A A0B A0C A0D A0E` | ea, paging, x87-order |
+ | `x87-fnsave` | `3F0` | `A3E` | `X87_OVERLAY` | `A3E A3F A40` | ea, paging, x87-order |
+ | `x87-frstor` | `45C` | `AAE` | `X87_OVERLAY` | `AAE AAF AB0` | ea, paging, x87-order |
+ | `x87-fnstenv` | `3ED` | `A30` | `X87_OVERLAY` | `A30 A31 A32` | ea, paging, x87-order |
+@@ -65,4 +68,4 @@
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 14.
++Qualified overlays: 17.
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -50,9 +50,21 @@
+                 recipe_effective_entry = 12'hA28;
+         end
+         12'h540: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
++            if ((modrm[7:6] != 2'b11) && (((opcode == 8'hDD) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd7))))
+                 recipe_effective_entry = 12'hA00;
+         end
++        12'h3D9: begin
++            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7))
++                recipe_effective_entry = 12'hA18;
++        end
++        12'h4DF: begin
++            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5))
++                recipe_effective_entry = 12'hA25;
++        end
++        12'h544: begin
++            if ((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
++                recipe_effective_entry = 12'hA08;
++        end
+         12'h3F0: begin
+             if ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6))
+                 recipe_effective_entry = 12'hA3E;
+@@ -95,6 +107,9 @@
+         12'hA20: recipe_fallback_entry = 12'h3DA;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
++        12'hA18: recipe_fallback_entry = 12'h3D9;
++        12'hA25: recipe_fallback_entry = 12'h4DF;
++        12'hA08: recipe_fallback_entry = 12'h544;
+         12'hA3E: recipe_fallback_entry = 12'h3F0;
+         12'hAAE: recipe_fallback_entry = 12'h45C;
+         12'hA30: recipe_fallback_entry = 12'h3ED;
+@@ -115,6 +130,9 @@
+         12'hA20: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hA18: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hA25: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hA08: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA3E: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hAAE: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA30: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -130,7 +148,7 @@
+     unique case (entry)
+         12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28: recipe_early_kind = RECIPE_EARLY_NONE;
+         12'h0B9: recipe_early_kind = RECIPE_EARLY_EA;
+-        12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5, 12'hA2A: recipe_early_kind = RECIPE_EARLY_LOAD;
++        12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5, 12'hA25, 12'hA2A: recipe_early_kind = RECIPE_EARLY_LOAD;
+         12'h013, 12'h015: recipe_early_kind = RECIPE_EARLY_STORE;
+         12'h039, 12'h04A, 12'h9CB, 12'h9CE: recipe_early_kind = RECIPE_EARLY_RMW;
+         12'h065, 12'h06A: recipe_early_kind = RECIPE_EARLY_BRANCH;
+@@ -426,6 +444,18 @@
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hA18: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hA25: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hA08: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA3E: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -538,6 +538,55 @@
+     end
+ endfunction
+ 
++// FIST/FISTP m16 (w=0), m32 (1), m64 (2) of a zero, or of a normal value whose
++// rounded result fits, in one step, as the slow engine's conversion: {ok,
++// rounded up (C1: the magnitude was incremented), inexact, the integer,
++// sign-extended}. ok comes from the exponent and fixed significand bits only
++// (it decides the unit's issue): |x| < 2^(n-2), or below 2^(n-1) with an
++// integer part short of the largest (so no rounding reaches 2^(n-1)).
++// Anything else (out of range, -2^(n-1) itself, specials) goes to the slow
++// engine, which raises IE where it must.
++function automatic logic [66:0] fast_fist(input logic [79:0] raw,
++                                          input logic [1:0] w,
++                                          input logic [1:0] rc);
++    logic        sign, guard, sticky, inc, ok, below, top, ones;
++    logic [14:0] exp;
++    logic [63:0] mant, keep, mag, value;
++    logic [5:0]  sh;
++    begin
++        sign = raw[79];
++        exp = raw[78:64];
++        mant = raw[63:0];
++        if (exp == 15'd0 && mant == 64'd0)
++            return {1'b1, 1'b0, 1'b0, 64'd0};
++        // exp - 16383 below n - 2, or equal to it (the integer part n - 1 bits)
++        below = (w == 2'd0) ? (exp < 15'd16397) : (w == 2'd1) ? (exp < 15'd16413) : (exp < 15'd16445);
++        top   = (w == 2'd0) ? (exp == 15'd16397) : (w == 2'd1) ? (exp == 15'd16413) : (exp == 15'd16445);
++        ones  = (w == 2'd0) ? (&mant[63:49]) : (w == 2'd1) ? (&mant[63:33]) : (&mant[63:1]);
++        ok = mant[63] && (below || (top && !ones));
++        if (exp < 15'd16382) begin              // |x| < 0.5: 0, or 1 by the rounding
++            keep = 64'd0;
++            guard = 1'b0;
++            sticky = 1'b1;
++        end else begin
++            // the binary point after bit sh of the significand: 63 - (exp - 16383)
++            sh = 6'(15'd16446 - exp);           // 1..64 here, big aside (64 wraps to 0)
++            keep = (exp == 15'd16382) ? 64'd0 : (mant >> sh);
++            guard = (exp == 15'd16382) ? mant[63] : mant[sh - 6'd1];
++            sticky = (exp == 15'd16382) ? |mant[62:0] : |(mant & ((64'd1 << (sh - 6'd1)) - 64'd1));
++        end
++        case (rc)
++            2'b00: inc = guard && (sticky || keep[0]);
++            2'b01: inc = sign && (guard || sticky);
++            2'b10: inc = !sign && (guard || sticky);
++            default: inc = 1'b0;
++        endcase
++        mag = keep + {63'd0, inc};
++        value = sign ? (~mag + 64'd1) : mag;
++        return {ok, inc, guard || sticky, value};
++    end
++endfunction
++
+ // A normal double is exact in the extended format: rebias, explicit 1.
+ function automatic logic m64_is_normal(input logic [63:0] raw);
+     return (raw[62:52] != 11'h000) && (raw[62:52] != 11'h7ff);
+@@ -884,14 +933,21 @@
+                        PK_LDM32 = 5'd4, PK_LDM64 = 5'd5, PK_LDI16 = 5'd6, PK_LDI32 = 5'd7,
+                        PK_FSTST = 5'd8, PK_FSTPST = 5'd9, PK_FCHS = 5'd10, PK_FABS = 5'd11,
+                        PK_FLD1 = 5'd12, PK_FLDZ = 5'd13, PK_MARITH = 5'd14, PK_CMP = 5'd15,
+-                       PK_STM = 5'd16;     // FST/FSTP m32/m64 (a command: the CPU reads the result)
++                       PK_STM = 5'd16;     // FST/FSTP m32/m64, FIST/FISTP m16/m32/m64
++                                           // (a command: the CPU reads the result)
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return (k >= PK_LDM32) && (k <= PK_LDI32);
+ endfunction
++// an integer store: FIST/FISTP m32 (DB /2, /3), m16 (DF /2, /3), FISTP m64 (DF /7)
++function automatic logic p5_fop_int_store(input logic [10:0] fop);
++    return (fop[7:6] != 2'b11) &&
++           (((fop[10:8] == 3'b011) && ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3))) ||
++            ((fop[10:8] == 3'b111) && ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3) || (fop[5:3] == 3'd7))));
++endfunction
+ function automatic logic [4:0] p5_kind_reg(input logic [10:0] fop);
+-    // FST/FSTP m32 (D9 /2, /3) and m64 (DD /2, /3)
+-    if ((fop[7:6] != 2'b11) && ((fop[10:8] == 3'b001) || (fop[10:8] == 3'b101)) &&
+-        ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3)))
++    // FST/FSTP m32 (D9 /2, /3) and m64 (DD /2, /3); the integer stores
++    if (((fop[7:6] != 2'b11) && ((fop[10:8] == 3'b001) || (fop[10:8] == 3'b101)) &&
++         ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3))) || p5_fop_int_store(fop))
+         return PK_STM;
+     if (fop[7:6] != 2'b11)
+         return PK_NONE;
+@@ -1159,8 +1215,13 @@
+ wire        p5h_ld_ok  = p5q_ldok[p5q_head];
+ x87_reg_t p5h_opm;                      // the memory operand
+ assign p5h_opm = x87_from_m80(p5h_ld_raw);
+-// a store's conversion (FST/FSTP m32, m64: D9 or DD), as the core's fast one
+-wire [66:0] p5h_st = fast_fst(p5h_raw0, p5h_fop[10], control_word[11:10]);
++// a store's conversion (FST/FSTP m32, m64: D9 or DD), as the core's fast one;
++// an integer store's (DB: m32; DF: m16, or m64 for /7)
++wire        p5h_sti = p5_fop_int_store(p5h_fop);
++wire  [1:0] p5h_stw = !p5h_fop[10] ? 2'd1 : p5h_fop[5] ? 2'd2 : 2'd0;
++wire        p5h_st2 = p5h_sti ? (p5h_stw == 2'd2) : p5h_fop[10];    // two result words
++wire [66:0] p5h_st = p5h_sti ? fast_fist(p5h_raw0, p5h_stw, control_word[11:10])
++                             : fast_fst(p5h_raw0, p5h_fop[10], control_word[11:10]);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+ logic p5h_wait, p5h_can;
+@@ -1901,8 +1962,8 @@
+                         store_status_save <= status_flags;
+                         store_status_saved <= 1'b1;
+                         tx_state_shift <= {96'h0, p5h_st[63:0]};
+-                        tx_count <= p5h_fop[10] ? 2'd2 : 2'd1;
+-                        tx_last_be <= 4'hf;
++                        tx_count <= p5h_st2 ? 2'd2 : 2'd1;
++                        tx_last_be <= (p5h_sti && (p5h_stw == 2'd0)) ? 4'h3 : 4'hf;
+                         tx_index <= 5'd0;
+                         tx_kind <= TX_VALUE;
+                         tx_generation_done <= 1'b0;
+--- a/z486.sv
++++ b/z486.sv
+@@ -476,6 +476,10 @@
+ wire        x87_direct_restore_taken;  // the issued FRSTOR's stream likewise
+ wire        x87_direct_load_taken;     // ...as an m32/m64 load
+ wire        x87_direct_store_taken;    // ...as a store
++// FLDCW, FNSTCW (D9 /5, /7 memory): the D1 instruction's, and the executing one's
++wire        x87_cw_bus = (i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) &&
++                         ((i_bus.modrm[5:3] == 3'd5) || (i_bus.modrm[5:3] == 3'd7));
++wire        x87_cw_insn;
+ wire        x87_store_opr_commit;      // the x87 m32 store result arrived for OPR_R
+ wire [31:0] x87_store_opr_data;
+ wire        x87_store_hold;            // the store word waits for the x87 result
+@@ -2697,7 +2701,8 @@
+     .x87_reg_rni((P5 != 0) && i_first && (i.ucode_action == RECIPE_ACTION_X87_OVERLAY) &&
+                  (x87_direct_reg_taken ||
+                   (x87_direct_load_taken &&
+-                   ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A))))),
++                   ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A) ||
++                    (i.entry_point == 12'hA25))))),
+     .i_rni(i_rni_raw),
+     .i_rni_delay(i_rni_delay),
+     .i_rni_delay_ea(i_rni_delay_ea),
+@@ -3161,11 +3166,12 @@
+     .pend_write_mask(pend_write_mask),
+     .x87_reg_commit(uc_exec && i_first && x87_direct_reg_taken &&
+                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+-    .x87_load_commit(uc_exec && i_first && x87_direct_load_taken &&
++    // (FLDCW and FNSTCW record no pointers)
++    .x87_load_commit(uc_exec && i_first && x87_direct_load_taken && !x87_cw_insn &&
+                      (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     // at the first word, like the others: the result's arrival is held
+     // (no uc_exec), and an m64 store has two
+-    .x87_store_commit(uc_exec && i_first && x87_direct_store_taken &&
++    .x87_store_commit(uc_exec && i_first && x87_direct_store_taken && !x87_cw_insn &&
+                       (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     .ind(IND),
+     .ea(ea_reg),
+@@ -3237,6 +3243,9 @@
+ // Unit 10: x87 Coprocessor
+ //=============================================================================
+ 
++assign x87_cw_insn = (i.fop[10:8] == 3'b001) && (i.fop[7:6] != 2'b11) &&
++                     ((i.fop[5:3] == 3'd5) || (i.fop[5:3] == 3'd7));
++
+ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .clk(clk),
+     .reset_n(reset_n),
+@@ -3259,16 +3268,22 @@
+                      !((i_bus.opcode == 8'hDA) || (i_bus.opcode == 8'hDC) || (i_bus.opcode == 8'hDD) ||
+                        (i_bus.opcode == 8'hDE) ||
+                        ((i_bus.opcode == 8'hDB) && (i_bus.modrm[5:3] == 3'd0)) ||
+-                       ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd0))))),
++                       (i_bus.opcode == 8'hDF) || x87_cw_bus))),
+     .direct_fop(i.fop),
+     .direct_reg((i_bus.modrm[7:6] == 2'b11) && !x87_fnstsw_ax && !x87_fwait),
++    // (FST/FSTP m32 and m64, FIST/FISTP m32 and m16, FISTP m64 DF /7, FNSTCW)
+     .direct_store(((i_bus.modrm[7:6] != 2'b11) &&
+-                   ((i_bus.opcode == 8'hD9) || (i_bus.opcode == 8'hDB) || (i_bus.opcode == 8'hDD)) &&
+-                   ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
++                   (((i_bus.opcode == 8'hD9) || (i_bus.opcode == 8'hDB) || (i_bus.opcode == 8'hDD) ||
++                     (i_bus.opcode == 8'hDF)) &&
++                    ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3)) ||
++                    ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7)) ||
++                    ((i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)))) ||
+                   x87_fnstsw_ax),
+-    .direct_status(x87_fnstsw_ax),
++    // (FNSTCW too: its answer is the F8 port's, as FNSTSW's)
++    .direct_status(x87_fnstsw_ax ||
++                   ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7))),
+     .direct_wait(x87_fwait),
+-    .direct_store64(i_bus.opcode == 8'hDD),
++    .direct_store64((i_bus.opcode == 8'hDD) || ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7))),
+     .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
+                    ((i_bus.opcode == 8'hDC) ||
+                     ((i_bus.opcode == 8'hDD) && (i_bus.modrm[5:3] == 3'd0)))),
+@@ -3280,9 +3295,15 @@
+     .direct_restore((i_bus.modrm[7:6] != 2'b11) &&
+                     ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
+                     (i_bus.modrm[5:3] == 3'd4)),
+-    .direct_data32(i_bus.data32),
++    // (FIST/FISTP m16 and FNSTCW count as 32-bit: their overlays set the
++    // word width themselves, so they go direct in either operand size)
++    .direct_data32(i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
++                                    ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
++                   ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7))),
++    // (and FLDCW's word)
+     .direct_m16((i_bus.modrm[7:6] != 2'b11) &&
+-                ((i_bus.opcode == 8'hDE) || (i_bus.opcode == 8'hDF))),
++                ((i_bus.opcode == 8'hDE) || (i_bus.opcode == 8'hDF) ||
++                 ((i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd5)))),
+     .store_word(uc_active && (uc_dest == DEST_USTEP_X87_STORE)),
+     .store_go(uc_active && (uc_dest == DEST_USTEP_X87_STORE) && !stall_mem),
+     .store_exec(uc_exec && (uc_dest == DEST_USTEP_X87_STORE)),
+diff --git a/tests/programs/x87_cw_fast.asm b/tests/programs/x87_cw_fast.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_cw_fast.asm
+@@ -0,0 +1,178 @@
++; FLDCW and FNSTCW on their fast paths (the Pentium-like CPU's overlays; the
++; 486 runs the routines, and must pass the same): the loaded word's fixed
++; bits, a new rounding control reaching the very next FIST, FIP/FDP/FOP left
++; as the last FLD set them, and a #PF on each (the handler maps the page and
++; returns to the instruction). EBP names the failing check.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    and eax, 0xfffff000
++    cmp eax, PAGE
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    fninit
++
++    ; 1. the loaded word: bits 15-13 and 7 read 0, bit 6 reads 1
++    mov word [REF], 0xffff
++    fldcw [REF]
++    fnstcw [REF + 2]
++    mov ebp, 1
++    cmp word [REF + 2], 0x1f7f
++    jne fail
++    mov word [REF], 0x037f
++    fldcw [REF]
++    fnstcw [REF + 2]
++    mov ebp, 2
++    cmp word [REF + 2], 0x037f
++    jne fail
++
++    ; 2. each FLDCW's rounding reaches the FIST right behind it
++    fld qword [cs:two_half]
++    mov word [REF], 0x0b7f          ; up
++    fldcw [REF]
++    fist dword [REF + 4]
++    mov word [REF], 0x077f          ; down
++    fldcw [REF]
++    fist dword [REF + 8]
++    mov word [REF], 0x0f7f          ; chop
++    fldcw [REF]
++    fchs
++    fist dword [REF + 12]
++    mov word [REF], 0x037f          ; nearest
++    fldcw [REF]
++    fistp dword [REF + 16]
++    mov ebp, 3
++    cmp dword [REF + 4], 3
++    jne fail
++    mov ebp, 4
++    cmp dword [REF + 8], 2
++    jne fail
++    mov ebp, 5
++    cmp dword [REF + 12], -2
++    jne fail
++    mov ebp, 6
++    cmp dword [REF + 16], -2
++    jne fail
++
++    ; 3. FLDCW and FNSTCW leave the pointers as the FLD set them
++last_fld:
++    fld dword [REF + 0x100]
++    fldcw [REF]
++    fnstcw [REF + 2]
++    fnstenv [REF + 0x40]
++    mov ebp, 7
++    cmp dword [REF + 0x40 + 12], last_fld   ; FIP
++    jne fail
++    mov ebp, 8
++    cmp dword [REF + 0x40 + 20], REF + 0x100 ; FDP
++    jne fail
++    mov ebp, 9
++    mov ax, [REF + 0x40 + 18]               ; FOP: D9 05 (FLD m32, disp32)
++    and ax, 0x07ff
++    cmp ax, 0x0105
++    jne fail
++    fldenv [REF + 0x40]
++    fstp st0
++
++    ; 4. FNSTCW into a page that is not present
++    mov word [REF], 0x0e7f
++    fldcw [REF]
++    call unmap
++    fnstcw [PAGE + 6]
++    mov ebp, 10
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov ebp, 11
++    cmp word [PAGE + 6], 0x0e7f
++    jne fail
++
++    ; 5. FLDCW from a page that is not present
++    mov word [PAGE + 8], 0x0a7f
++    call unmap
++    fldcw [PAGE + 8]
++    fnstcw [REF + 2]
++    mov ebp, 12
++    cmp dword [REF + 0x200], 2
++    jne fail
++    mov ebp, 13
++    cmp word [REF + 2], 0x0a7f
++    jne fail
++    fnstsw ax
++    mov ebp, 14
++    test ax, 0x3841                 ; TOP 0, no stack fault or IE (PE is set: the FISTs)
++    jnz fail
++
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov eax, ebp
++    out DATA_PORT, eax
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++align 8
++two_half: dq 2.5
++
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_cw_fast.json b/tests/programs/x87_cw_fast.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_cw_fast.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_cw_fast.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_fist.asm b/tests/programs/x87_fist.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fist.asm
+@@ -0,0 +1,305 @@
++; x87_fist.asm - FIST/FISTP m16, m32, m64 over values that round, tie, sit at
++; each format's limits, overflow, and specials (masked IE: the indefinite), in
++; all four rounding modes. Each store's result and status word (FNCLEX
++; before it) go into a table compared with the table at the end (exp), which the 486
++; build (the reference: no P5 unit) produced. On a mismatch: index, got,
++; expected to the data port.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++RES         equ 0x20000
++NVAL        equ (vals_end - vals) / 8
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    mov edi, RES
++    xor ebx, ebx                    ; rounding control
++rc_loop:
++    mov ax, bx
++    shl ax, 10
++    or ax, 0x037F
++    mov [cw + BASE], ax
++    fldcw [cw + BASE]
++    xor esi, esi
++val_loop:
++    fld qword [vals + BASE + esi*8]
++    mov dword [edi], 0x5a5a5a5a
++    fnclex
++    fist word [edi]
++    fnstsw ax
++    mov [edi + 2], ax
++    fnclex
++    fist dword [edi + 4]
++    fnstsw ax
++    mov [edi + 8], eax
++    fld st0
++    fnclex
++    fistp dword [edi + 12]
++    fnstsw ax
++    mov [edi + 16], eax
++    fnclex
++    fistp qword [edi + 20]
++    fnstsw ax
++    mov [edi + 28], eax
++    add edi, 32
++    inc esi
++    cmp esi, NVAL
++    jne val_loop
++    inc ebx
++    cmp ebx, 4
++    jne rc_loop
++    ; FISTP m16 into the last word of a segment (ES limit 0x20001): the
++    ; write check must be word-sized (a dword check raises #GP: no IDT)
++    push dword [RES]                ; (the table's first entry)
++    mov ax, 0x18
++    mov es, ax
++    fld qword [vals + BASE + 4*8]   ; 1.5
++    fistp word [es:0x20000]
++    mov ax, 0x10
++    mov es, ax
++    cmp word [0x20000], 1           ; (RC is still 3, chop)
++    jne bad_seg
++    pop dword [RES]
++    ; compare (the status words: C3-C0, the exception flags, SF, ES, TOP)
++    mov esi, RES
++    mov ebx, exp + BASE
++    mov ecx, NVAL * 4 * 8
++cmp_loop:
++    mov eax, [esi]
++    cmp eax, [ebx]
++    jne bad
++    add esi, 4
++    add ebx, 4
++    dec ecx
++    jnz cmp_loop
++%ifdef DUMP
++    jmp dump
++%endif
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++bad_seg:
++    mov eax, 0xdead0016
++    mov dx, DATA_PORT
++    out dx, eax
++    jmp fail
++bad:
++    mov eax, esi
++    sub eax, RES
++    shr eax, 2
++    mov dx, DATA_PORT
++    out dx, eax
++    mov eax, [esi]
++    out dx, eax
++    mov eax, [ebx]
++    out dx, eax
++%ifdef DUMP
++dump:
++    mov esi, RES
++    mov ecx, NVAL * 4 * 8
++    mov dx, DATA_PORT
++dump_l:
++    lodsd
++    out dx, eax
++    loop dump_l
++%endif
++fail:
++    mov al, 0xff
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++    dq 0x0042930000000001       ; data, byte granular, limit 0x20001
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++cw: dw 0
++align 8
++vals:
++    dq 0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.49999, 0.75, -0.75
++    dq 1.0e-300, -1.0e-300, 3.75, -3.75
++    dq 32767.4, 32767.5, 32767.6, -32768.4, -32768.5, -32768.6, 32768.0, -32769.0
++    dq 2147483647.25, 2147483647.5, -2147483648.5, -2147483648.0, 2147483648.0
++    dq 123456789.987, -987654.321, 4503599627370495.5, 9007199254740992.0
++    dq 9223372036854774784.0, -9223372036854775808.0, 9223372036854775808.0, 1.0e20
++    dq __?Infinity?__, -__?Infinity?__, __?QNaN?__
++vals_end:
++align 4
++exp:
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200002, 0x00000002, 0x00003a20, 0x00000002, 0x00003a20, 0x00000002, 0x00000000, 0x00000220
++    dd 0x3a20fffe, 0xfffffffe, 0x00003a20, 0xfffffffe, 0x00003a20, 0xfffffffe, 0xffffffff, 0x00000220
++    dd 0x38200002, 0x00000002, 0x00003820, 0x00000002, 0x00003820, 0x00000002, 0x00000000, 0x00000020
++    dd 0x3820fffe, 0xfffffffe, 0x00003820, 0xfffffffe, 0x00003820, 0xfffffffe, 0xffffffff, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200001, 0x00000001, 0x00003a20, 0x00000001, 0x00003a20, 0x00000001, 0x00000000, 0x00000220
++    dd 0x3a20ffff, 0xffffffff, 0x00003a20, 0xffffffff, 0x00003a20, 0xffffffff, 0xffffffff, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200004, 0x00000004, 0x00003a20, 0x00000004, 0x00003a20, 0x00000004, 0x00000000, 0x00000220
++    dd 0x3a20fffc, 0xfffffffc, 0x00003a20, 0xfffffffc, 0x00003a20, 0xfffffffc, 0xffffffff, 0x00000220
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x00008000, 0x00003a20, 0x00008000, 0x00003a20, 0x00008000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x00008000, 0x00003a20, 0x00008000, 0x00003a20, 0x00008000, 0x00000000, 0x00000220
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0xffff7fff, 0x00003a20, 0xffff7fff, 0x00003a20, 0xffff7fff, 0xffffffff, 0x00000220
++    dd 0x38018000, 0x00008000, 0x00003800, 0x00008000, 0x00003800, 0x00008000, 0x00000000, 0x00000000
++    dd 0x38018000, 0xffff7fff, 0x00003800, 0xffff7fff, 0x00003800, 0xffff7fff, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003820, 0x80000000, 0x00003820, 0x80000000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003800, 0x80000000, 0x00003800, 0x80000000, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000000
++    dd 0x38018000, 0x075bcd16, 0x00003a20, 0x075bcd16, 0x00003a20, 0x075bcd16, 0x00000000, 0x00000220
++    dd 0x38018000, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00100000, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00200000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xfffffc00, 0x7fffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a20ffff, 0xffffffff, 0x00003a20, 0xffffffff, 0x00003a20, 0xffffffff, 0xffffffff, 0x00000220
++    dd 0x38200001, 0x00000001, 0x00003820, 0x00000001, 0x00003820, 0x00000001, 0x00000000, 0x00000020
++    dd 0x3a20fffe, 0xfffffffe, 0x00003a20, 0xfffffffe, 0x00003a20, 0xfffffffe, 0xffffffff, 0x00000220
++    dd 0x38200002, 0x00000002, 0x00003820, 0x00000002, 0x00003820, 0x00000002, 0x00000000, 0x00000020
++    dd 0x3a20fffd, 0xfffffffd, 0x00003a20, 0xfffffffd, 0x00003a20, 0xfffffffd, 0xffffffff, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a20ffff, 0xffffffff, 0x00003a20, 0xffffffff, 0x00003a20, 0xffffffff, 0xffffffff, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a20ffff, 0xffffffff, 0x00003a20, 0xffffffff, 0x00003a20, 0xffffffff, 0xffffffff, 0x00000220
++    dd 0x38200003, 0x00000003, 0x00003820, 0x00000003, 0x00003820, 0x00000003, 0x00000000, 0x00000020
++    dd 0x3a20fffc, 0xfffffffc, 0x00003a20, 0xfffffffc, 0x00003a20, 0xfffffffc, 0xffffffff, 0x00000220
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38018000, 0xffff7fff, 0x00003a20, 0xffff7fff, 0x00003a20, 0xffff7fff, 0xffffffff, 0x00000220
++    dd 0x38018000, 0xffff7fff, 0x00003a20, 0xffff7fff, 0x00003a20, 0xffff7fff, 0xffffffff, 0x00000220
++    dd 0x38018000, 0xffff7fff, 0x00003a20, 0xffff7fff, 0x00003a20, 0xffff7fff, 0xffffffff, 0x00000220
++    dd 0x38018000, 0x00008000, 0x00003800, 0x00008000, 0x00003800, 0x00008000, 0x00000000, 0x00000000
++    dd 0x38018000, 0xffff7fff, 0x00003800, 0xffff7fff, 0x00003800, 0xffff7fff, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x7fffffff, 0xffffffff, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003800, 0x80000000, 0x00003800, 0x80000000, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000000
++    dd 0x38018000, 0x075bcd15, 0x00003820, 0x075bcd15, 0x00003820, 0x075bcd15, 0x00000000, 0x00000020
++    dd 0x38018000, 0xfff0edf9, 0x00003a20, 0xfff0edf9, 0x00003a20, 0xfff0edf9, 0xffffffff, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xffffffff, 0x000fffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00200000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xfffffc00, 0x7fffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x3a200001, 0x00000001, 0x00003a20, 0x00000001, 0x00003a20, 0x00000001, 0x00000000, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200002, 0x00000002, 0x00003a20, 0x00000002, 0x00003a20, 0x00000002, 0x00000000, 0x00000220
++    dd 0x3820ffff, 0xffffffff, 0x00003820, 0xffffffff, 0x00003820, 0xffffffff, 0xffffffff, 0x00000020
++    dd 0x3a200003, 0x00000003, 0x00003a20, 0x00000003, 0x00003a20, 0x00000003, 0x00000000, 0x00000220
++    dd 0x3820fffe, 0xfffffffe, 0x00003820, 0xfffffffe, 0x00003820, 0xfffffffe, 0xffffffff, 0x00000020
++    dd 0x3a200001, 0x00000001, 0x00003a20, 0x00000001, 0x00003a20, 0x00000001, 0x00000000, 0x00000220
++    dd 0x3a200001, 0x00000001, 0x00003a20, 0x00000001, 0x00003a20, 0x00000001, 0x00000000, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200001, 0x00000001, 0x00003a20, 0x00000001, 0x00003a20, 0x00000001, 0x00000000, 0x00000220
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x3a200004, 0x00000004, 0x00003a20, 0x00000004, 0x00003a20, 0x00000004, 0x00000000, 0x00000220
++    dd 0x3820fffd, 0xfffffffd, 0x00003820, 0xfffffffd, 0x00003820, 0xfffffffd, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x00008000, 0x00003a20, 0x00008000, 0x00003a20, 0x00008000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x00008000, 0x00003a20, 0x00008000, 0x00003a20, 0x00008000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x00008000, 0x00003a20, 0x00008000, 0x00003a20, 0x00008000, 0x00000000, 0x00000220
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x00008000, 0x00003800, 0x00008000, 0x00003800, 0x00008000, 0x00000000, 0x00000000
++    dd 0x38018000, 0xffff7fff, 0x00003800, 0xffff7fff, 0x00003800, 0xffff7fff, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003820, 0x80000000, 0x00003820, 0x80000000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003800, 0x80000000, 0x00003800, 0x80000000, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000000
++    dd 0x38018000, 0x075bcd16, 0x00003a20, 0x075bcd16, 0x00003a20, 0x075bcd16, 0x00000000, 0x00000220
++    dd 0x38018000, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00100000, 0x00000220
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00200000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xfffffc00, 0x7fffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38000000, 0x00000000, 0x00003800, 0x00000000, 0x00003800, 0x00000000, 0x00000000, 0x00000000
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200001, 0x00000001, 0x00003820, 0x00000001, 0x00003820, 0x00000001, 0x00000000, 0x00000020
++    dd 0x3820ffff, 0xffffffff, 0x00003820, 0xffffffff, 0x00003820, 0xffffffff, 0xffffffff, 0x00000020
++    dd 0x38200002, 0x00000002, 0x00003820, 0x00000002, 0x00003820, 0x00000002, 0x00000000, 0x00000020
++    dd 0x3820fffe, 0xfffffffe, 0x00003820, 0xfffffffe, 0x00003820, 0xfffffffe, 0xffffffff, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200000, 0x00000000, 0x00003820, 0x00000000, 0x00003820, 0x00000000, 0x00000000, 0x00000020
++    dd 0x38200003, 0x00000003, 0x00003820, 0x00000003, 0x00003820, 0x00000003, 0x00000000, 0x00000020
++    dd 0x3820fffd, 0xfffffffd, 0x00003820, 0xfffffffd, 0x00003820, 0xfffffffd, 0xffffffff, 0x00000020
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38207fff, 0x00007fff, 0x00003820, 0x00007fff, 0x00003820, 0x00007fff, 0x00000000, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38208000, 0xffff8000, 0x00003820, 0xffff8000, 0x00003820, 0xffff8000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x00008000, 0x00003800, 0x00008000, 0x00003800, 0x00008000, 0x00000000, 0x00000000
++    dd 0x38018000, 0xffff7fff, 0x00003800, 0xffff7fff, 0x00003800, 0xffff7fff, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00003820, 0x7fffffff, 0x00000000, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003820, 0x80000000, 0x00003820, 0x80000000, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003800, 0x80000000, 0x00003800, 0x80000000, 0xffffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x80000000, 0x00000000, 0x00000000
++    dd 0x38018000, 0x075bcd15, 0x00003820, 0x075bcd15, 0x00003820, 0x075bcd15, 0x00000000, 0x00000020
++    dd 0x38018000, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0x00003820, 0xfff0edfa, 0xffffffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xffffffff, 0x000fffff, 0x00000020
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x00200000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0xfffffc00, 0x7fffffff, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000000
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
++    dd 0x38018000, 0x80000000, 0x00003801, 0x80000000, 0x00003801, 0x00000000, 0x80000000, 0x00000001
+diff --git a/tests/programs/x87_fist.json b/tests/programs/x87_fist.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_fist.json
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_fist.asm",
++  
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 3000000
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_ops_timing.asm b/tests/programs/x87_ops_timing.asm
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_ops_timing.asm
+@@ -0,0 +1,349 @@
++; x87_ops_timing.asm - clocks of a wide set of x87 instructions by RDTSC, in
++; flat 32-bit protected mode. Each block runs twice and the second (warm)
++; count goes to the data port; the first block is empty (RDTSC overhead).
++; Each block ends with FNSTSW AX, so a count includes finishing its commands.
++; Bodies keep the stack balanced. Generated by the list in the commit that
++; added it; the names are in x87_ops_timing.names. Not a pass/fail test.
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++
++%macro T 2
++    mov esi, 2
++%%top:
++    rdtsc
++    mov ebx, eax
++    %rep %1
++    %2
++    %endrep
++    fnstsw ax                   ; waits until every older command is done
++    rdtsc
++    sub eax, ebx
++    dec esi
++    jnz %%top
++    mov dx, DATA_PORT
++    out dx, eax
++%endmacro
++
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 1
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x13000
++    fninit
++    fld dword [mul1 + BASE]
++    fld1
++    fld dword [onefive + BASE]
++%macro B0 0
++%endmacro
++    T 0, B0    ; empty
++%macro B1 0
++    fadd st0, st1
++%endmacro
++    T 8, B1    ; fadd st,st1 dep
++%macro B2 0
++    fmul st0, st2
++%endmacro
++    T 8, B2    ; fmul st,st1 dep
++%macro B3 0
++    fadd dword [one + BASE]
++%endmacro
++    T 8, B3    ; fadd m32
++%macro B4 0
++    fmul dword [mul1 + BASE]
++%endmacro
++    T 8, B4    ; fmul m32
++%macro B5 0
++    fdiv st0, st2
++%endmacro
++    T 4, B5    ; fdiv st,st1 dep
++%macro B6 0
++    fdiv dword [mul1 + BASE]
++%endmacro
++    T 4, B6    ; fdiv m32
++%macro B7 0
++    fdivr dword [mul1 + BASE]
++    fdivr dword [mul1 + BASE]
++%endmacro
++    T 4, B7    ; fdivr m32
++%macro B8 0
++    fld st0
++    fsqrt
++    fstp st0
++%endmacro
++    T 4, B8    ; fsqrt
++%macro B9 0
++    fld dword [one + BASE]
++    fstp st0
++%endmacro
++    T 8, B9    ; fld m32;fstp st0
++%macro B10 0
++    fld qword [d64 + BASE]
++    fstp st0
++%endmacro
++    T 8, B10    ; fld m64;fstp st0
++%macro B11 0
++    fld tword [t80 + BASE]
++    fstp st0
++%endmacro
++    T 8, B11    ; fld m80;fstp st0
++%macro B12 0
++    fild word [i16 + BASE]
++    fstp st0
++%endmacro
++    T 8, B12    ; fild m16;fstp st0
++%macro B13 0
++    fild dword [i32 + BASE]
++    fstp st0
++%endmacro
++    T 8, B13    ; fild m32;fstp st0
++%macro B14 0
++    fild qword [i64 + BASE]
++    fstp st0
++%endmacro
++    T 8, B14    ; fild m64;fstp st0
++%macro B15 0
++    fld st0
++    fstp dword [res32 + BASE]
++%endmacro
++    T 8, B15    ; fld st;fstp m32
++%macro B16 0
++    fld st0
++    fstp qword [res64 + BASE]
++%endmacro
++    T 8, B16    ; fld st;fstp m64
++%macro B17 0
++    fld st0
++    fstp tword [res80 + BASE]
++%endmacro
++    T 8, B17    ; fld st;fstp m80
++%macro B18 0
++    fst dword [res32 + BASE]
++%endmacro
++    T 8, B18    ; fst m32
++%macro B19 0
++    fist dword [res32 + BASE]
++%endmacro
++    T 8, B19    ; fist m32
++%macro B20 0
++    fld st0
++    fistp word [res32 + BASE]
++%endmacro
++    T 8, B20    ; fld st;fistp m16
++%macro B21 0
++    fld st0
++    fistp dword [res32 + BASE]
++%endmacro
++    T 8, B21    ; fld st;fistp m32
++%macro B22 0
++    fld st0
++    fistp qword [res64 + BASE]
++%endmacro
++    T 8, B22    ; fld st;fistp m64
++%macro B23 0
++    fcom dword [one + BASE]
++    fnstsw ax
++    sahf
++%endmacro
++    T 8, B23    ; fcom m32;fnstsw;sahf
++%macro B24 0
++    fld st0
++    fcomp st1
++%endmacro
++    T 8, B24    ; fld st;fcomp st1
++%macro B25 0
++    ftst
++    fnstsw ax
++%endmacro
++    T 8, B25    ; ftst;fnstsw
++%macro B26 0
++    fxam
++    fnstsw ax
++%endmacro
++    T 8, B26    ; fxam;fnstsw
++%macro B27 0
++    fnstsw ax
++%endmacro
++    T 8, B27    ; fnstsw ax
++%macro B28 0
++    fnstcw [cw0 + BASE]
++%endmacro
++    T 8, B28    ; fnstcw m16
++%macro B29 0
++    fldcw [cwr + BASE]
++%endmacro
++    T 8, B29    ; fldcw m16
++%macro B30 0
++    fnstcw [cw0 + BASE]
++    mov ax, [cw0 + BASE]
++    or ah, 0x0c
++    mov [cw1 + BASE], ax
++    fldcw [cw1 + BASE]
++    fld st0
++    fistp qword [res64 + BASE]
++    fldcw [cw0 + BASE]
++%endmacro
++    T 8, B30    ; _ftol (msvc)
++%macro B31 0
++    fchs
++%endmacro
++    T 8, B31    ; fchs
++%macro B32 0
++    fabs
++%endmacro
++    T 8, B32    ; fabs
++%macro B33 0
++    fxch st1
++%endmacro
++    T 8, B33    ; fxch st1
++%macro B34 0
++    fldz
++    fstp st0
++%endmacro
++    T 8, B34    ; fldz;fstp st0
++%macro B35 0
++    fldpi
++    fstp st0
++%endmacro
++    T 8, B35    ; fldpi;fstp st0
++%macro B36 0
++    fiadd dword [i32 + BASE]
++    fisub dword [i32 + BASE]
++%endmacro
++    T 8, B36    ; fiadd m32
++%macro B37 0
++    fimul word [i16 + BASE]
++    fidiv word [i16 + BASE]
++%endmacro
++    T 8, B37    ; fimul m16
++%macro B38 0
++    fld st0
++    frndint
++    fstp st0
++%endmacro
++    T 4, B38    ; frndint
++%macro B39 0
++    fld1
++    fld st1
++    fscale
++    fstp st0
++    fstp st0
++%endmacro
++    T 4, B39    ; fscale
++%macro B40 0
++    fld st0
++    fsin
++    fstp st0
++%endmacro
++    T 2, B40    ; fsin
++%macro B41 0
++    fld st0
++    fcos
++    fstp st0
++%endmacro
++    T 2, B41    ; fcos
++%macro B42 0
++    fld st0
++    fsincos
++    fstp st0
++    fstp st0
++%endmacro
++    T 2, B42    ; fsincos
++%macro B43 0
++    fld st0
++    fptan
++    fstp st0
++    fstp st0
++%endmacro
++    T 2, B43    ; fptan
++%macro B44 0
++    fld st0
++    fld st0
++    fpatan
++    fstp st0
++%endmacro
++    T 2, B44    ; fpatan
++%macro B45 0
++    fld1
++    fld st1
++    fyl2x
++    fstp st0
++%endmacro
++    T 2, B45    ; fyl2x
++%macro B46 0
++    fld dword [half + BASE]
++    f2xm1
++    fstp st0
++%endmacro
++    T 2, B46    ; f2xm1
++%macro B47 0
++    fld dword [three + BASE]
++    fld st1
++    fprem
++    fstp st0
++    fstp st0
++%endmacro
++    T 2, B47    ; fprem
++%macro B48 0
++    fld st0
++    fxtract
++    fstp st0
++    fstp st0
++%endmacro
++    T 2, B48    ; fxtract
++%macro B49 0
++    fbld [bcd + BASE]
++    fbstp [obcd + BASE]
++%endmacro
++    T 2, B49    ; fbld;fbstp
++%macro B50 0
++    fwait
++%endmacro
++    T 8, B50    ; fwait
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF       ; flat 32-bit code
++    dq 0x00CF93000000FFFF       ; flat 32-bit data
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 16
++one:     dd 1.0
++mul1:    dd 1.0001
++half:    dd 0.5
++three:   dd 3.0
++onefive: dd 1.5
++i32:     dd 1000
++i16:     dw 3
++cwr:     dw 0x037F
++cw0:     dw 0
++cw1:     dw 0
++align 16
++d64:     dq 2.5
++i64:     dq 123456789
++t80:     dt 3.25
++align 16
++bcd:     dt 12345p
++align 16
++res32:     dd 0
++res64:     dq 0
++align 16
++res80:     times 16 db 0
++obcd:    times 16 db 0
+diff --git a/tests/programs/x87_ops_timing.json b/tests/programs/x87_ops_timing.json
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_ops_timing.json
+@@ -0,0 +1,20 @@
++{
++  "asm": "x87_ops_timing.asm",
++  "requires_p5": true,
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "mem_latency": 5,
++  "cycles": 3000000
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_ops_timing.names b/tests/programs/x87_ops_timing.names
+new file mode 100644
+--- /dev/null
++++ b/tests/programs/x87_ops_timing.names
+@@ -0,0 +1,257 @@
++[
++{
++"name": "empty",
++"reps": 0,
++"pentium": ""
++},
++{
++"name": "fadd st,st1 dep",
++"reps": 8,
++"pentium": "3"
++},
++{
++"name": "fmul st,st1 dep",
++"reps": 8,
++"pentium": "3"
++},
++{
++"name": "fadd m32",
++"reps": 8,
++"pentium": "3"
++},
++{
++"name": "fmul m32",
++"reps": 8,
++"pentium": "3"
++},
++{
++"name": "fdiv st,st1 dep",
++"reps": 4,
++"pentium": "39 (PC=ext)"
++},
++{
++"name": "fdiv m32",
++"reps": 4,
++"pentium": "39"
++},
++{
++"name": "fdivr m32",
++"reps": 4,
++"pentium": "2x39"
++},
++{
++"name": "fsqrt",
++"reps": 4,
++"pentium": "70"
++},
++{
++"name": "fld m32;fstp st0",
++"reps": 8,
++"pentium": "1+1"
++},
++{
++"name": "fld m64;fstp st0",
++"reps": 8,
++"pentium": "1+1"
++},
++{
++"name": "fld m80;fstp st0",
++"reps": 8,
++"pentium": "3+1"
++},
++{
++"name": "fild m16;fstp st0",
++"reps": 8,
++"pentium": "3+1"
++},
++{
++"name": "fild m32;fstp st0",
++"reps": 8,
++"pentium": "3+1"
++},
++{
++"name": "fild m64;fstp st0",
++"reps": 8,
++"pentium": "3+1"
++},
++{
++"name": "fld st;fstp m32",
++"reps": 8,
++"pentium": "1+2"
++},
++{
++"name": "fld st;fstp m64",
++"reps": 8,
++"pentium": "1+2"
++},
++{
++"name": "fld st;fstp m80",
++"reps": 8,
++"pentium": "1+3"
++},
++{
++"name": "fst m32",
++"reps": 8,
++"pentium": "2"
++},
++{
++"name": "fist m32",
++"reps": 8,
++"pentium": "6"
++},
++{
++"name": "fld st;fistp m16",
++"reps": 8,
++"pentium": "1+6"
++},
++{
++"name": "fld st;fistp m32",
++"reps": 8,
++"pentium": "1+6"
++},
++{
++"name": "fld st;fistp m64",
++"reps": 8,
++"pentium": "1+6"
++},
++{
++"name": "fcom m32;fnstsw;sahf",
++"reps": 8,
++"pentium": "1+6+2"
++},
++{
++"name": "fld st;fcomp st1",
++"reps": 8,
++"pentium": "1+1"
++},
++{
++"name": "ftst;fnstsw",
++"reps": 8,
++"pentium": "1+6"
++},
++{
++"name": "fxam;fnstsw",
++"reps": 8,
++"pentium": "17+6"
++},
++{
++"name": "fnstsw ax",
++"reps": 8,
++"pentium": "6"
++},
++{
++"name": "fnstcw m16",
++"reps": 8,
++"pentium": "2"
++},
++{
++"name": "fldcw m16",
++"reps": 8,
++"pentium": "8"
++},
++{
++"name": "_ftol (msvc)",
++"reps": 8,
++"pentium": "~20"
++},
++{
++"name": "fchs",
++"reps": 8,
++"pentium": "1"
++},
++{
++"name": "fabs",
++"reps": 8,
++"pentium": "1"
++},
++{
++"name": "fxch st1",
++"reps": 8,
++"pentium": "0-1"
++},
++{
++"name": "fldz;fstp st0",
++"reps": 8,
++"pentium": "2+1"
++},
++{
++"name": "fldpi;fstp st0",
++"reps": 8,
++"pentium": "5+1"
++},
++{
++"name": "fiadd m32",
++"reps": 8,
++"pentium": "2x7"
++},
++{
++"name": "fimul m16",
++"reps": 8,
++"pentium": "7+42"
++},
++{
++"name": "frndint",
++"reps": 4,
++"pentium": "9-20"
++},
++{
++"name": "fscale",
++"reps": 4,
++"pentium": "20-31"
++},
++{
++"name": "fsin",
++"reps": 2,
++"pentium": "16-126"
++},
++{
++"name": "fcos",
++"reps": 2,
++"pentium": "16-126"
++},
++{
++"name": "fsincos",
++"reps": 2,
++"pentium": "17-137"
++},
++{
++"name": "fptan",
++"reps": 2,
++"pentium": "17-173"
++},
++{
++"name": "fpatan",
++"reps": 2,
++"pentium": "17-173"
++},
++{
++"name": "fyl2x",
++"reps": 2,
++"pentium": "22-111"
++},
++{
++"name": "f2xm1",
++"reps": 2,
++"pentium": "13-57"
++},
++{
++"name": "fprem",
++"reps": 2,
++"pentium": "16-64"
++},
++{
++"name": "fxtract",
++"reps": 2,
++"pentium": "12-66"
++},
++{
++"name": "fbld;fbstp",
++"reps": 2,
++"pentium": "48+148"
++},
++{
++"name": "fwait",
++"reps": 8,
++"pentium": "1-3"
++}
++]
+\ No newline at end of file

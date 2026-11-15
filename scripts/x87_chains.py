@@ -10,7 +10,8 @@ programs of chains that agree are removed.
 
     scripts/x87_chains.py [-n 50] [--seed S] [--len 40] [--keep] [--extreme]
 
-The chains use masked exceptions (FNINIT's control word) and keep the stack
+The chains use masked exceptions (FNINIT's control word, with FLDCW
+choosing among the four rounding controls) and keep the stack
 depth in range most of the time, with an occasional overflow or underflow
 (a masked stack fault) on purpose. Integer instructions between them vary
 the timing, so commands meet the x87 busy at different points. --extreme
@@ -95,6 +96,8 @@ ints32:
 {ints32}
 vals80:
 {vals80}
+cws:
+    dw 0x037f, 0x077f, 0x0b7f, 0x0f7f
 out_area:
     times 32 db 0
 """
@@ -181,9 +184,16 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                         "fstp qword [out_area + BASE + %d]" % (8 * rnd.randrange(4)),
                         "fst dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fistp dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fist dword [out_area + BASE + %d]" % (4 * rnd.randrange(8)),
+                        "fist word [out_area + BASE + %d]" % (2 * rnd.randrange(16)),
+                        "fistp word [out_area + BASE + %d]" % (2 * rnd.randrange(16)),
+                        "fistp qword [out_area + BASE + %d]" % (8 * rnd.randrange(4)),
                         "fstp st%d" % rnd.randrange(max(1, depth)),
                         "fst st%d" % rnd.randrange(max(1, depth)),
                         "fchs", "fabs", "fxch st0"]
+            # the rounding control (exceptions stay masked), and its read
+            ops += ["fldcw [cws + BASE + %d]" % (2 * rnd.randrange(4)),
+                    "fnstcw [out_area + BASE + %d]" % (2 * rnd.randrange(16))]
             op = rnd.choice(ops)
             lines.append("    " + op)
             m = op.split()[0]

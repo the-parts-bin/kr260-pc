@@ -566,6 +566,40 @@ ones take the original routines. FNSAVE 266 -> 148 clocks, FRSTOR 271 ->
 FLDENV 107 -> 83. Tests x87_pf_save (a #PF in the middle of the image) and
 x87_save16; x87_chains.py saves and restores after every block.
 
+Beyond POD (2026-11-15). Test x87_ops_timing times about fifty x87
+instructions on the P5 testbench (RDTSC, warm, each block ending in FNSTSW
+AX so its commands have finished), against the Pentium's figures, to find
+what ordinary compiled code pays for. Register arithmetic was already at
+the Pentium's latency; the gaps were the float-to-integer conversion (every
+C cast: MSVC's `_ftol` is FNSTCW, FLDCW, FISTP m64, FLDCW), compares with
+FNSTSW, FRNDINT, FDIV and the transcendentals.
+
+Integer stores and the control word (patch 0052). The unit's store kind
+takes FIST/FISTP m16 and m32 and FISTP m64 too, converted in one step
+(fast_fist: the rounding as the slow engine's, C1 for a magnitude rounded
+up, PE); the unit takes a value only when its exponent alone shows the
+result fits (|x| < 2^(n-2), or below 2^(n-1) with an integer part short of
+the largest), so out-of-range values, -2^(n-1) and specials replay to the
+slow engine, which raises IE. On the CPU side FISTP m64 shares FST m64's
+overlay, and FIST/FISTP m16 and FNSTCW have overlays of their own that set
+the word width (BITS16) in a word before the write check, in either
+operand size. FLDCW reads its word as FILD m16 does (control takes it as
+its routine's data-port word); FNSTCW reads the F8 port, as FNSTSW AX.
+Neither records FIP/FDP/FOP. Clocks:
+
+| | Before | Now | Pentium |
+|---|---|---|---|
+| FIST m32 | 20 | 7 | 6 |
+| FLD ST; FISTP m16 / m32 / m64 | 39 / 25 / 45 | 11 / 11 / 14 | 1+6 |
+| FLDCW / FNSTCW | 24 / 15 | 4 / 8 | 8 / 2 |
+| `_ftol` | 113 | 35 | ~20 |
+
+Tests x87_fist (39 values, four rounding controls, every width, against a
+table from the 486 build; and a word write at a segment's limit) and
+x87_cw_fast (fixed bits, a rounding control reaching the next FIST,
+pointers, a #PF on each); x87_chains.py adds the integer stores, FLDCW
+and FNSTCW.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486
