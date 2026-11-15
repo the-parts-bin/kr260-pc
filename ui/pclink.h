@@ -8,7 +8,8 @@
 
 class PcLink {
 public:
-	static constexpr int DRIVES = 4;    // fd0, fd1, hd0, hd1
+	static constexpr int DRIVES = 5;    // fd0, fd1, hd0, hd1, cd
+	static constexpr int CD = 4;        // the (first) IDE CD-ROM drive
 
 	explicit PcLink(std::string path) : path_(std::move(path)) {}
 	~PcLink();
@@ -26,6 +27,7 @@ public:
 	int hue() const { return hue_; }
 	const std::string &image(int drive) const { return image_[drive]; }   // empty: none
 	bool read_only(int drive) const { return read_only_[drive]; }
+	bool has_cd() const { return has_cd_; }    // pc-run reported a CD-ROM drive
 	const std::string &last_error() const { return error_; }
 	void clear_error() { error_.clear(); }
 
@@ -54,5 +56,6 @@ private:
 	int saturation_ = 100, hue_ = 0;
 	std::string image_[DRIVES];
 	bool read_only_[DRIVES] = {};
+	bool has_cd_ = false;
 	std::string error_;
 };

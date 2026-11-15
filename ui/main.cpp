@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -404,6 +405,7 @@ struct PcMenu {
 	Machines machines;
 	Disks disks;
 	std::vector<std::string> floppy_images;     // paths in IMAGE_DIR
+	std::vector<std::string> cd_images;         // .iso and .cue files in IMAGE_DIR
 	bool was_open = false;
 	std::string bitstream;                      // what S80pl loaded: file, MD5, date
 	std::string os_version;                     // the image's commit and build time
@@ -428,11 +430,24 @@ struct PcMenu {
 		return slash == std::string::npos ? path : path.substr(slash + 1);
 	}
 
-	// Floppy images: the files whose size is that of a floppy format
+	static bool has_suffix(const std::string &name, const char *suffix)
+	{
+		size_t n = std::strlen(suffix);
+		if (name.size() < n)
+			return false;
+		for (size_t i = 0; i < n; i++)
+			if (std::tolower((unsigned char)name[name.size() - n + i]) != suffix[i])
+				return false;
+		return true;
+	}
+
+	// Floppy images: the files whose size is that of a floppy format; CD
+	// images: .iso files and .cue sheets
 	void scan()
 	{
 		static const long kb[] = { 160, 180, 320, 360, 720, 1200, 1440, 2880 };
 		floppy_images.clear();
+		cd_images.clear();
 		DIR *d = opendir(IMAGE_DIR);
 		if (!d)
 			return;
@@ -445,9 +460,12 @@ struct PcMenu {
 			if (std::find(std::begin(kb), std::end(kb), st.st_size / 1024) != std::end(kb) &&
 			    st.st_size % 1024 == 0 && !disks.is_shared(e->d_name))
 				floppy_images.push_back(path);
+			if (has_suffix(e->d_name, ".iso") || has_suffix(e->d_name, ".cue"))
+				cd_images.push_back(path);
 		}
 		closedir(d);
 		std::sort(floppy_images.begin(), floppy_images.end());
+		std::sort(cd_images.begin(), cd_images.end());
 	}
 
 	// Returns true when power off was confirmed
@@ -496,8 +514,31 @@ struct PcMenu {
 			ImGui::EndDisabled();
 			ImGui::PopID();
 		}
+		if (link.has_cd()) {
+			ImGui::PushID("cd");
+			ImGui::Text("CD-ROM");
+			ImGui::SameLine(label_w);
+			const std::string &cur = link.image(PcLink::CD);
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+			if (ImGui::BeginCombo("##image", cur.empty() ? "(empty)" : base_name(cur).c_str())) {
+				if (cd_images.empty())
+					ImGui::TextDisabled("no .iso or .cue files in %s", IMAGE_DIR);
+				// (choosing the disc in the drive puts it in again: the
+				// machine sees a disc change)
+				for (const std::string &img : cd_images)
+					if (ImGui::Selectable(base_name(img).c_str(), img == cur))
+						link.insert(PcLink::CD, img);
+				ImGui::EndCombo();
+			}
+			ImGui::SameLine();
+			ImGui::BeginDisabled(cur.empty());
+			if (ImGui::Button("Eject"))
+				link.eject(PcLink::CD);
+			ImGui::EndDisabled();
+			ImGui::PopID();
+		}
 		// Hard disk 0 is the machine's (Disks); any others as pc-run has them
-		for (int d = 3; d < PcLink::DRIVES; d++) {
+		for (int d = 3; d < PcLink::CD; d++) {
 			if (link.image(d).empty())
 				continue;
 			ImGui::Text("Hard disk %d", d - 2);

@@ -11,7 +11,7 @@
 
 namespace {
 
-const char *const DRIVE_NAMES[PcLink::DRIVES] = { "fd0", "fd1", "hd0", "hd1" };
+const char *const DRIVE_NAMES[PcLink::DRIVES] = { "fd0", "fd1", "hd0", "hd1", "cd" };
 
 // Words of a line; a word may be "quoted" (as pc-run quotes paths)
 std::vector<std::string> split_words(const std::string &line)
@@ -62,6 +62,7 @@ void PcLink::disconnect()
 	menu_ = false;
 	floppies_ = 0;
 	composite_ = false;
+	has_cd_ = false;
 	for (int d = 0; d < DRIVES; d++) {
 		image_[d].clear();
 		read_only_[d] = false;
@@ -125,6 +126,8 @@ void PcLink::handle(const std::string &line)
 				continue;
 			image_[d] = w.size() >= 4 ? w[3] : "";
 			read_only_[d] = w[2] == "ro";
+			if (d == CD)
+				has_cd_ = true;
 		}
 	} else if (w[0] == "error") {
 		error_ = line.substr(6);
