@@ -1,0 +1,739 @@
+issue cone: issue from no-stall views, late-select the segment command, register D2's qualifiers
+
+In the Pentium-like PCI build most of the CPU's near-critical endpoints lay
+on one chain: a stall term (the D2 flat-segment check, the segment limit
+check, the D-cache hit), uc_exec, q_flush, i_issue, and from there the
+segmentation unit, the microcode ROM's address, the VIPT and skeleton
+registers.
+
+- The issue decision (i_issue and the dead slot's pb_issue) already
+  requires no stall and no fault. Under those, uc_slot_live and uc_exec
+  reduce to registered terms (uc_slot_live_ns, uc_exec_ns: every stall_*
+  term and the data page fault are clear, and so is the memory hold, but
+  for a word whose bus request mem_op_eligible withholds while a direct
+  load waits in D2, which does not execute). The issue now takes q_flush,
+  the dead slot's execute term and the branch uStep's redirect from these
+  views. A simulation check compares them with the real terms in every
+  clock without a stall or fault.
+- The segmentation unit took one command muxed by i_issue (INIT_SEG for an
+  issue, else the microcode word's), so the descriptor cache's write
+  enables and the base, limit and selection registers decoded through that
+  mux. It now takes both views (seg_issue with the issue's target, and the
+  word's command, target and data) and i_issue only selects at the
+  registers; the descriptor cache, which an issue never writes, sees it as
+  one gate. LAR/LLIM/LBAS follow the word's target (a check: no word reads
+  one back on the edge its successor issues).
+- D2's flat-segment and readable-segment qualifiers are registers, a clock
+  behind the descriptor cache and cleared for the clock after a word that
+  may write a descriptor (which only sends an instruction down the
+  microcode path). The RET return prediction now has its own predicate
+  (any 32-bit near RET), so a qualifier changing while a RET waits in D2
+  cannot change a target already requested; only a direct-load RET owns
+  the predicted line, as before.
+
+pci-voodoo (with 0050): WNS +0.048 ns at 100.2 MHz, 104,868 LUTs (the
+committed build: +0.057, 104,686); CPU endpoints within 0.3 ns of failing
+253 -> about 50, within 0.6 ns 944 -> 588. Both suites 161/161 with the
+checks armed.
+
+diff --git a/segmentation_unit.sv b/segmentation_unit.sv
+--- a/segmentation_unit.sv
++++ b/segmentation_unit.sv
+@@ -13,14 +13,19 @@
+     input              stssaf_pulse,        // STSSAF aluop: sideband so it coexists with a busop
+     input              ctssaf_pulse,        // CTSSAF aluop: 608 pairs CTSSAF with SDEL, 74B STSSAF with IN=+
+     input              instr_done,          // Instruction completed (RNI delay slot): clears the TSS access flag
+-    input      [3:0]   seg_cmd,            // SEG_CMD_* command (computed stall-independently)
+-    input      [3:0]   seg_target,         // Target segment (SEG_ES..SEG_GDT, SEG_NONE)
++    // An issuing instruction's command is INIT_SEG on init_seg_target and
++    // has priority; otherwise the microcode word's command executes. The two
++    // views are computed side by side and seg_issue, which arrives late in
++    // the clock, only selects between them (and gates the descriptor writes,
++    // which an issue never makes).
++    input              seg_issue,          // The command is the issue's INIT_SEG
++    input      [3:0]   init_seg_target,    // Its segment
+     input      [3:0]   exec_seg_cmd,       // Microcode command, independent of issue INIT_SEG
+     input      [3:0]   exec_seg_target,    // Microcode target, independent of issue INIT_SEG
+     input              init_addr32,        // D2 instruction address size for INIT_SEG
+     input              init_stack_op,      // D2 stack operation for INIT_SEG
+     input              clear_descsw,       // DESSTK mode bit for UPDATE_SEG
+-    input      [31:0]  seg_data,           // Descriptor command payload
++    input      [31:0]  seg_data,           // Microcode command payload
+     input      [31:0]  desc_lo,            // Descriptor low DWORD (from TMPC)
+     input      [31:0]  desc_hi,            // Descriptor high DWORD (saved at PTOVRR)
+     input      [15:0]  slctr,              // SLCTR register (null selector check for SDEL)
+@@ -31,9 +36,9 @@
+     output logic [19:0] idt_limit,
+     output logic [31:0] gdt_base,
+     output logic [19:0] gdt_limit,
+-    output     [31:0]  lar_result,         // LAR combinational readback (keyed by seg_target)
+-    output logic [31:0] llim_result,       // LLIM combinational readback (keyed by seg_target)
+-    output     [31:0]  lbas_result,        // LBAS combinational readback (keyed by seg_target)
++    output     [31:0]  lar_result,         // LAR combinational readback (keyed by exec_seg_target)
++    output logic [31:0] llim_result,       // LLIM combinational readback (keyed by exec_seg_target)
++    output     [31:0]  lbas_result,        // LBAS combinational readback (keyed by exec_seg_target)
+     input              lbas_dr_sel,        // COUNTR selects DR0-3/TR6-7: LBAS reads lbas_dr_value
+     input      [31:0]  lbas_dr_value,
+ 
+@@ -182,52 +187,6 @@
+ 
+ wire [31:0] eff_offset = (addr_size || is_dtable) ? offset : {16'h0, offset[15:0]};
+ 
+-reg [31:0] seg_base_pending_c;
+-reg        addr_size_pending_c;
+-reg        is_dtable_pending_c;
+-always_comb begin
+-    seg_base_pending_c  = seg_base_r;         // hold when no command
+-    addr_size_pending_c = addr_size;
+-    is_dtable_pending_c = is_dtable;
+-    if (seg_cmd_valid) begin
+-        if (stssaf_pulse && seg_sel == SEG_SS)
+-            seg_base_pending_c = SS_base;      // (does not change addr_size/is_dtable)
+-        case (seg_cmd)
+-            SEG_CMD_INIT_SEG: begin
+-                seg_base_pending_c  = seg_base_for(seg_target, 1'b0);
+-                addr_size_pending_c = (init_stack_op && pe) ? desc_cache[SEG_SS].D_B
+-                                                            : init_addr32;
+-                is_dtable_pending_c = 1'b0;
+-            end
+-            SEG_CMD_UPDATE_SEG: begin
+-                is_dtable_pending_c = (seg_target == SEG_IDT || seg_target == SEG_GDT);
+-                if (clear_descsw) begin
+-                    seg_base_pending_c  = seg_base_for(seg_target, 1'b0);
+-                    addr_size_pending_c = pe ? desc_cache[SEG_SS].D_B : i_addr32_r;
+-                end else if (seg_target == SEG_IO) begin
+-                    // I/O is not a segmented memory offset. Preserve reserved
+-                    // 32-bit coprocessor ports; IN/OUT sources are already
+-                    // zero-extended to their architectural port width.
+-                    seg_base_pending_c  = 32'h0;
+-                    addr_size_pending_c = 1'b1;
+-                end else begin
+-                    seg_base_pending_c  = seg_base_for(seg_target, descsw_mode);
+-                    addr_size_pending_c = ((i_stack_op_r || stack_push_mode) && pe && seg_target == SEG_SS)
+-                                          ? (descsw_mode ? desc_cache[SEG_CS].D_B : desc_cache[SEG_SS].D_B)
+-                                          : i_addr32_r;
+-                end
+-            end
+-            SEG_CMD_DESCSW: begin
+-                seg_base_pending_c  = CS_base;
+-                addr_size_pending_c = pe ? desc_cache[SEG_CS].D_B : i_addr32_r;
+-                is_dtable_pending_c = 1'b0;
+-            end
+-            default: ;                         // SPCR/others: keep stssaf-or-hold
+-        endcase
+-    end
+-end
+-assign seg_base_pending = seg_base_pending_c;
+-assign eff_mask_pending = addr_size_pending_c || is_dtable_pending_c;
+ // Compute the older microcode instruction's relocation view independently of
+ // a simultaneous issue-time INIT_SEG.  This prevents D2 admission and its EA
+ // from selecting the execution address register's base/mask inputs.
+@@ -270,6 +229,14 @@
+ end
+ assign seg_base_exec = seg_base_exec_c;
+ assign eff_mask_exec = addr_size_exec_c || is_dtable_exec_c;
++// The issue's view: INIT_SEG.
++wire [31:0] seg_base_issue_c = seg_base_for(init_seg_target, 1'b0);
++wire        addr_size_issue_c = (init_stack_op && pe) ? desc_cache[SEG_SS].D_B
++                                                      : init_addr32;
++assign seg_base_pending = !seg_cmd_valid ? seg_base_r :
++                          seg_issue ? seg_base_issue_c : seg_base_exec_c;
++assign eff_mask_pending = !seg_cmd_valid ? (addr_size || is_dtable) :
++                          seg_issue ? addr_size_issue_c : eff_mask_exec;
+ 
+ assign is_stack_fault = (seg_sel == SEG_SS);
+ 
+@@ -393,18 +360,27 @@
+ // LAR/LLIM/LBAS: z486 routes these to IND in same cycle
+ seg_desc_t lar_desc;
+ wire [7:0] lar_ar_byte = {lar_desc.P, lar_desc.DPL, lar_desc.S, lar_desc.seg_type};
+-assign lar_desc = desc_for(seg_target);
++assign lar_desc = desc_for(exec_seg_target);
+ assign lar_result = {16'h0, lar_ar_byte, 8'h0};
+ always_comb begin
+-    case (seg_target)
++    case (exec_seg_target)
+         SEG_ES, SEG_CS, SEG_SS, SEG_DS, SEG_FS, SEG_GS, SEG_TR, SEG_LDT:
+-            llim_result = expand_raw_limit(raw_limit_for(seg_target, 1'b0));
++            llim_result = expand_raw_limit(raw_limit_for(exec_seg_target, 1'b0));
+         SEG_IDT: llim_result = {12'h0, idt_limit};
+         SEG_GDT: llim_result = {12'h0, gdt_limit};
+         default: llim_result = 32'h0;
+     endcase
+ end
+ assign lbas_result = lbas_dr_sel ? lbas_dr_value : lar_desc.base;
++// The readbacks follow the microcode word's target. No word reads one back
++// on the edge its successor issues (the issue's target was selected there
++// before the two views were separated).
++// synthesis translate_off
++always @(posedge clk)
++    if (reset_n && seg_issue && au_exec && (init_seg_target != exec_seg_target) &&
++        (au_ind_ctrl[3:0] >= 4'd6) && (au_ind_ctrl[3:0] <= 4'd8))
++        $fatal(1, "segment readback on an issue edge");
++// synthesis translate_on
+ 
+ // Testbench can't force unpacked array struct elements, so use individual regs
+ `ifdef VERILATOR
+@@ -428,6 +404,7 @@
+ //=============================================================================
+ // Segment descriptor cache
+ //=============================================================================
++
+ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+ `ifdef VERILATOR
+@@ -458,110 +435,113 @@
+         gdt_limit <= 20'h003FF;
+ `endif
+     end else if (seg_cmd_valid) begin
+-        case (seg_cmd)
+-            SEG_CMD_SBRM: begin
+-                // Real-mode segment register load: set base = segment × 16.
+-                // Limit and granularity are NOT reset, thus preserving "unreal mode"
+-                case (seg_target[2:0])
+-                    SEG_ES:  desc_cache[0].base <= {12'h0, seg_data[15:0], 4'h0};
+-                    SEG_CS: begin
+-                        desc_cache[1].base <= {12'h0, seg_data[15:0], 4'h0};
+-                        desc_cache[1].D_B <= 1'b0;
+-                    end
+-                    SEG_SS:  desc_cache[2].base <= {12'h0, seg_data[15:0], 4'h0};
+-                    SEG_DS:  desc_cache[3].base <= {12'h0, seg_data[15:0], 4'h0};
+-                    SEG_FS:  desc_cache[4].base <= {12'h0, seg_data[15:0], 4'h0};
+-                    SEG_GS:  desc_cache[5].base <= {12'h0, seg_data[15:0], 4'h0};
+-                    SEG_IDT: idt_base <= {12'h0, seg_data[15:0], 4'h0};
+-                    default: ;
+-                endcase
+-            end
++        // (an issue's INIT_SEG writes no descriptor)
++        if (!seg_issue) begin
++            case (exec_seg_cmd)
++                SEG_CMD_SBRM: begin
++                    // Real-mode segment register load: set base = segment × 16.
++                    // Limit and granularity are NOT reset, thus preserving "unreal mode"
++                    case (exec_seg_target[2:0])
++                        SEG_ES:  desc_cache[0].base <= {12'h0, seg_data[15:0], 4'h0};
++                        SEG_CS: begin
++                            desc_cache[1].base <= {12'h0, seg_data[15:0], 4'h0};
++                            desc_cache[1].D_B <= 1'b0;
++                        end
++                        SEG_SS:  desc_cache[2].base <= {12'h0, seg_data[15:0], 4'h0};
++                        SEG_DS:  desc_cache[3].base <= {12'h0, seg_data[15:0], 4'h0};
++                        SEG_FS:  desc_cache[4].base <= {12'h0, seg_data[15:0], 4'h0};
++                        SEG_GS:  desc_cache[5].base <= {12'h0, seg_data[15:0], 4'h0};
++                        SEG_IDT: idt_base <= {12'h0, seg_data[15:0], 4'h0};
++                        default: ;
++                    endcase
++                end
+ 
+-            SEG_CMD_SAR: begin
+-                automatic logic [3:0] sar_seg;
+-                automatic logic [2:0] sar_idx;
+-                sar_seg = effective_target(seg_target);
+-                sar_idx = desc_index(sar_seg);
+-                if (desc_target_valid(sar_seg)) begin
+-                    desc_cache[sar_idx].P        <= seg_data[15];
+-                    desc_cache[sar_idx].DPL      <= seg_data[14:13];
+-                    desc_cache[sar_idx].S        <= seg_data[12];
+-                    desc_cache[sar_idx].seg_type <= seg_data[11:8];
+-                    desc_cache[sar_idx].G        <= seg_data[7];
+-                    desc_cache[sar_idx].D_B      <= seg_data[6];
+-                    desc_cache[sar_idx].A        <= seg_data[8];
++                SEG_CMD_SAR: begin
++                    automatic logic [3:0] sar_seg;
++                    automatic logic [2:0] sar_idx;
++                    sar_seg = effective_target(exec_seg_target);
++                    sar_idx = desc_index(sar_seg);
++                    if (desc_target_valid(sar_seg)) begin
++                        desc_cache[sar_idx].P        <= seg_data[15];
++                        desc_cache[sar_idx].DPL      <= seg_data[14:13];
++                        desc_cache[sar_idx].S        <= seg_data[12];
++                        desc_cache[sar_idx].seg_type <= seg_data[11:8];
++                        desc_cache[sar_idx].G        <= seg_data[7];
++                        desc_cache[sar_idx].D_B      <= seg_data[6];
++                        desc_cache[sar_idx].A        <= seg_data[8];
++                    end
+                 end
+-            end
+ 
+-            SEG_CMD_SLIM: begin
+-                automatic logic [3:0] slim_seg;
+-                slim_seg = effective_target(seg_target);
+-                if (desc_target_valid(slim_seg))
+-                    desc_cache[desc_index(slim_seg)].limit <= seg_data[19:0];
+-            end
++                SEG_CMD_SLIM: begin
++                    automatic logic [3:0] slim_seg;
++                    slim_seg = effective_target(exec_seg_target);
++                    if (desc_target_valid(slim_seg))
++                        desc_cache[desc_index(slim_seg)].limit <= seg_data[19:0];
++                end
+ 
+-            SEG_CMD_SDEH: begin
+-                automatic logic [3:0] sdeh_seg;
+-                automatic logic [2:0] sdeh_idx;
+-                sdeh_seg = effective_target(seg_target);
+-                sdeh_idx = desc_index(sdeh_seg);
+-                if (desc_target_valid(sdeh_seg)) begin
+-                    desc_cache[sdeh_idx].base[31:24]  <= seg_data[31:24];
+-                    desc_cache[sdeh_idx].G            <= seg_data[23];
+-                    desc_cache[sdeh_idx].D_B          <= seg_data[22];
+-                    desc_cache[sdeh_idx].limit[19:16] <= seg_data[19:16];
++                SEG_CMD_SDEH: begin
++                    automatic logic [3:0] sdeh_seg;
++                    automatic logic [2:0] sdeh_idx;
++                    sdeh_seg = effective_target(exec_seg_target);
++                    sdeh_idx = desc_index(sdeh_seg);
++                    if (desc_target_valid(sdeh_seg)) begin
++                        desc_cache[sdeh_idx].base[31:24]  <= seg_data[31:24];
++                        desc_cache[sdeh_idx].G            <= seg_data[23];
++                        desc_cache[sdeh_idx].D_B          <= seg_data[22];
++                        desc_cache[sdeh_idx].limit[19:16] <= seg_data[19:16];
++                    end
+                 end
+-            end
+ 
+-            SEG_CMD_SDES: begin
+-                automatic logic [2:0] sdes_idx;
+-                sdes_idx = desc_index(desc_write_seg);
+-                desc_cache[sdes_idx].P          <= seg_data[31];
+-                desc_cache[sdes_idx].DPL        <= seg_data[30:29];
+-                desc_cache[sdes_idx].S          <= seg_data[28];
+-                desc_cache[sdes_idx].seg_type   <= seg_data[27:24];
+-                desc_cache[sdes_idx].base[23:0] <= seg_data[23:0];
+-                desc_cache[sdes_idx].A          <= seg_data[24];
+-            end
++                SEG_CMD_SDES: begin
++                    automatic logic [2:0] sdes_idx;
++                    sdes_idx = desc_index(desc_write_seg);
++                    desc_cache[sdes_idx].P          <= seg_data[31];
++                    desc_cache[sdes_idx].DPL        <= seg_data[30:29];
++                    desc_cache[sdes_idx].S          <= seg_data[28];
++                    desc_cache[sdes_idx].seg_type   <= seg_data[27:24];
++                    desc_cache[sdes_idx].base[23:0] <= seg_data[23:0];
++                    desc_cache[sdes_idx].A          <= seg_data[24];
++                end
+ 
+-            SEG_CMD_SDEL: begin
+-                if (slctr[15:2] == 14'b0) begin
+-                    automatic seg_desc_t null_desc;
+-                    null_desc = '0;
+-                    null_desc.base = 32'hFFFFFFFF;
+-                    null_desc.limit = 20'hFFFFF;
+-                    null_desc.P = 1'b1;
+-                    desc_cache[desc_index(desc_write_seg)] <= null_desc;
+-                end else begin
+-                    desc_cache[desc_index(desc_write_seg)].limit[15:0] <= seg_data[15:0];
+-                    if (desc_write_seg == SEG_TR)
+-                        desc_cache[6].seg_type[1] <= 1'b1;
++                SEG_CMD_SDEL: begin
++                    if (slctr[15:2] == 14'b0) begin
++                        automatic seg_desc_t null_desc;
++                        null_desc = '0;
++                        null_desc.base = 32'hFFFFFFFF;
++                        null_desc.limit = 20'hFFFFF;
++                        null_desc.P = 1'b1;
++                        desc_cache[desc_index(desc_write_seg)] <= null_desc;
++                    end else begin
++                        desc_cache[desc_index(desc_write_seg)].limit[15:0] <= seg_data[15:0];
++                        if (desc_write_seg == SEG_TR)
++                            desc_cache[6].seg_type[1] <= 1'b1;
++                    end
+                 end
+-            end
+ 
+-            SEG_CMD_DESC: begin
+-                automatic logic [3:0] full_seg;
+-                full_seg = effective_target(seg_target);
+-                if (desc_target_valid(full_seg))
+-                    desc_cache[desc_index(full_seg)] <= decode_descriptor(desc_lo, desc_hi);
+-            end
++                SEG_CMD_DESC: begin
++                    automatic logic [3:0] full_seg;
++                    full_seg = effective_target(exec_seg_target);
++                    if (desc_target_valid(full_seg))
++                        desc_cache[desc_index(full_seg)] <= decode_descriptor(desc_lo, desc_hi);
++                end
+ 
+-            SEG_CMD_SBAS: begin
+-                if (dt_target_idt)
+-                    idt_base <= seg_data;
+-                else
+-                    gdt_base <= seg_data;
+-            end
+ 
+-            SEG_CMD_SLIM_TABLE: begin
+-                if (dt_target_idt)
+-                    idt_limit <= {4'h0, seg_data[15:0]};
+-                else
+-                    gdt_limit <= {4'h0, seg_data[15:0]};
+-            end
++                SEG_CMD_SBAS: begin
++                    if (dt_target_idt)
++                        idt_base <= seg_data;
++                    else
++                        gdt_base <= seg_data;
++                end
++                SEG_CMD_SLIM_TABLE: begin
++                    if (dt_target_idt)
++                        idt_limit <= {4'h0, seg_data[15:0]};
++                    else
++                        gdt_limit <= {4'h0, seg_data[15:0]};
++                end
+ 
+-            default: ;
+-        endcase
++                default: ;
++            endcase
++        end
+ 
+         if (transition.copy_stack_dpl)
+             desc_cache[2].DPL <= transition.copy_dpl;
+@@ -571,19 +551,23 @@
+     end
+ end
+ 
++function automatic logic track_target(input [3:0] target);
++    track_target = target != SEG_NONE && target != SEG_IDT &&
++                   target != SEG_GDT && target != SEG_IO;
++endfunction
++
+ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+         dt_target_idt <= 1'b0;
+         desc_write_seg <= 4'd0;
+     end else if (seg_cmd_valid) begin
+-        if (seg_target == SEG_IDT)
++        if (seg_issue ? (init_seg_target == SEG_IDT) : (exec_seg_target == SEG_IDT))
+             dt_target_idt <= 1'b1;
+-        else if (seg_target == SEG_GDT)
++        else if (seg_issue ? (init_seg_target == SEG_GDT) : (exec_seg_target == SEG_GDT))
+             dt_target_idt <= 1'b0;
+ 
+-        if (seg_target != SEG_NONE &&
+-            seg_target != SEG_IDT && seg_target != SEG_GDT && seg_target != SEG_IO)
+-            desc_write_seg <= seg_target;
++        if (seg_issue ? track_target(init_seg_target) : track_target(exec_seg_target))
++            desc_write_seg <= seg_issue ? init_seg_target : exec_seg_target;
+     end
+ end
+ 
+@@ -612,13 +596,13 @@
+         if (instr_done)
+             tss_access_flag <= 1'b0;
+         if (seg_cmd_valid) begin
+-            seg_base_r <= seg_base_pending_c;
+-            addr_size  <= addr_size_pending_c;
+-            is_dtable  <= is_dtable_pending_c;
++            seg_base_r <= seg_issue ? seg_base_issue_c : seg_base_exec_c;
++            addr_size  <= seg_issue ? addr_size_issue_c : addr_size_exec_c;
++            is_dtable  <= !seg_issue && is_dtable_exec_c;
+             // STSSAF/CTSSAF arrive as aluop sidebands so the same uop's busop
+             // seg_cmd still executes (608: CTSSAF+SDEL dropped the new-stack
+             // limit, leaving a stale CS limit for the gate frame pushes).
+-            // Applied before the case so a same-cycle command wins conflicts.
++            // Applied before the command so a same-cycle command wins conflicts.
+             if (stssaf_pulse) begin
+                 stack_push_mode <= 1'b0;
+                 descsw_mode <= 1'b0;
+@@ -630,28 +614,26 @@
+             end
+             if (ctssaf_pulse)
+                 tss_access_flag <= 1'b0;
+-            case (seg_cmd)
+-                SEG_CMD_INIT_SEG: begin
+-                    seg_sel <= seg_target;
+-                    seg_is_io <= (seg_target == SEG_IO);
+-                    seg_limit_r <= seg_limit_for(seg_target, 1'b0);
+-                    {seg_expdown_r, seg_big_r} <= seg_expdown_for(seg_target, 1'b0);
+-                    i_addr32_r <= init_addr32;
+-                    i_stack_op_r <= init_stack_op;
+-                    stack_push_mode <= 1'b0;
+-                    descsw_mode <= 1'b0;
+-                end
+-
++            if (seg_issue) begin                // INIT_SEG
++                seg_sel <= init_seg_target;
++                seg_is_io <= (init_seg_target == SEG_IO);
++                seg_limit_r <= seg_limit_for(init_seg_target, 1'b0);
++                {seg_expdown_r, seg_big_r} <= seg_expdown_for(init_seg_target, 1'b0);
++                i_addr32_r <= init_addr32;
++                i_stack_op_r <= init_stack_op;
++                stack_push_mode <= 1'b0;
++                descsw_mode <= 1'b0;
++            end else case (exec_seg_cmd)
+                 SEG_CMD_UPDATE_SEG: begin
+-                    seg_sel <= seg_target;
+-                    seg_is_io <= (seg_target == SEG_IO);
++                    seg_sel <= exec_seg_target;
++                    seg_is_io <= (exec_seg_target == SEG_IO);
+                     if (clear_descsw) begin
+                         descsw_mode <= 1'b0;
+-                        seg_limit_r <= seg_limit_for(seg_target, 1'b0);
+-                        {seg_expdown_r, seg_big_r} <= seg_expdown_for(seg_target, 1'b0);
++                        seg_limit_r <= seg_limit_for(exec_seg_target, 1'b0);
++                        {seg_expdown_r, seg_big_r} <= seg_expdown_for(exec_seg_target, 1'b0);
+                     end else begin
+-                        seg_limit_r <= seg_limit_for(seg_target, descsw_mode);
+-                        {seg_expdown_r, seg_big_r} <= seg_expdown_for(seg_target, descsw_mode);
++                        seg_limit_r <= seg_limit_for(exec_seg_target, descsw_mode);
++                        {seg_expdown_r, seg_big_r} <= seg_expdown_for(exec_seg_target, descsw_mode);
+                     end
+                 end
+ 
+diff --git a/z486.sv b/z486.sv
+--- a/z486.sv
++++ b/z486.sv
+@@ -254,7 +254,6 @@
+ wire         vipt_load_slow_wait_r;
+ wire        dly_gpr_we;
+ wire        eff_mask_pending;
+-reg  [3:0]  seg_cmd;
+ wire gate_detect_cond;
+ wire [31:0] br_target;
+ reg         early_redirected;
+@@ -274,6 +273,7 @@
+ 
+ wire [31:0] desc_raw_hi;            // Raw descriptor high DWORD, owned by protection_unit
+ wire        seg_cmd_valid;          // Segmentation command executes at i_issue/uc_exec
++reg  [3:0]  uc_seg_cmd;             // The microcode word's segmentation command
+ 
+ seg_desc_t desc_cache [0:7];        // ES..GS, TR, and LDTR hidden descriptors
+ wire D = desc_cache[SEG_CS].D_B;    // Default operand size
+@@ -284,19 +284,34 @@
+ wire [31:0] CS_base = desc_cache[SEG_CS].base;
+ // Flat segments (page-granular, 4 GB limit, not expand-down): no contained
+ // access can violate their limit, so direct loads skip the limit check.
+-wire ds_flat   = desc_cache[SEG_DS].G && (&desc_cache[SEG_DS].limit) &&
+-                 (desc_cache[SEG_DS].seg_type[3] || !desc_cache[SEG_DS].seg_type[2]);
+-wire ss_flat32 = desc_cache[SEG_SS].G && desc_cache[SEG_SS].D_B && (&desc_cache[SEG_SS].limit) &&
+-                 (desc_cache[SEG_SS].seg_type[3] || !desc_cache[SEG_SS].seg_type[2]);
++function automatic logic desc_flat(input seg_desc_t d);
++    desc_flat = d.G && (&d.limit) && (d.seg_type[3] || !d.seg_type[2]);
++endfunction
+ // Segments a direct load may read without the microcode's segment check:
+ // data, or readable code (a null selector loads type 0 with S=0, which an
+ // access must #GP). Indexed as desc_cache: ES CS SS DS FS GS.
+ function automatic logic desc_readable(input seg_desc_t d);
+     desc_readable = d.S && (!d.seg_type[3] || d.seg_type[1]);
+ endfunction
+-wire [5:0] seg_readable = {desc_readable(desc_cache[SEG_GS]), desc_readable(desc_cache[SEG_FS]),
+-                           desc_readable(desc_cache[SEG_DS]), desc_readable(desc_cache[SEG_SS]),
+-                           desc_readable(desc_cache[SEG_CS]), desc_readable(desc_cache[SEG_ES])};
++// D2 reads these qualifiers at the head of the issue decision, so they are
++// registers. They follow the descriptor cache a clock late, and in the clock
++// after a word that may write a descriptor they read as not flat and not
++// readable: that only sends an instruction down the microcode path.
++reg        ds_flat, ss_flat32;
++reg  [5:0] seg_readable;
++wire       desc_may_change;
++always_ff @(posedge clk) begin
++    if (!reset_n || desc_may_change) begin
++        ds_flat <= 1'b0;
++        ss_flat32 <= 1'b0;
++        seg_readable <= 6'd0;
++    end else begin
++        ds_flat <= desc_flat(desc_cache[SEG_DS]);
++        ss_flat32 <= desc_flat(desc_cache[SEG_SS]) && desc_cache[SEG_SS].D_B;
++        for (int k = 0; k < 6; k++)
++            seg_readable[k] <= desc_readable(desc_cache[k]);
++    end
++end
+ 
+ wire       pe = CR0[0];             // Protected mode enable
+ wire       vm = EFLAGS[17];         // Virtual 8086 mode
+@@ -337,6 +352,8 @@
+ wire [4:0]  dec_pop_len;            //   (registered length from the skeleton)
+ wire       pf_full;
+ wire       q_flush;                 // Flush queue (branch/jump) - combinational for i.immediate gating
++wire       q_flush_ns;              // q_flush given no stall and no fault (the issue's view, see uc_exec_ns)
++wire       uc_exec_ns, uc_slot_live_ns;
+ wire       pe_mode_toggle_now;      // CR0.PE changed this cycle: re-decode next bytes in new mode
+ wire       uc_ctl_pref;             // Previous-cycle predecode: current uop is BUSOP_PREF
+ wire       early_redirect;
+@@ -360,6 +377,10 @@
+     dbg_dr7_written_r <= reset_n && uc_exec && (uc_dest == DEST_DR7);
+ assign q_flush = (uc_exec && uc_ctl_pref && !uc_pref_suppress_prev && !early_redirected)
+                || early_redirect || pe_mode_toggle_now || dbg_mode_flush;
++// q_flush for the issue decision (see uc_exec_ns)
++assign q_flush_ns = (uc_exec_ns && uc_ctl_pref && !uc_pref_suppress_prev && !early_redirected)
++                  || early_redirect || dbg_mode_flush ||
++                  (uc_exec_ns && (uc_dest == DEST_CR0) && (cr0_wr_bit0 != CR0[0]));
+ // synthesis translate_off
+ always @(posedge clk)
+     if (reset_n && uc_exec && (uc_dest == DEST_CR0) && (dest_value[0] !== cr0_wr_bit0))
+@@ -625,7 +646,7 @@
+ dec_entry_t d1_issue_entry;
+ // Every D2 instruction issues its first word from ROM port B.
+ wire       pb_issue_b23 = pb_valid && (i_rni_delay || ~uc_active) &&
+-                          ~halted && !q_flush && !fault_suppress_delay_slot &&
++                          ~halted && !q_flush_ns && !fault_suppress_delay_slot &&
+                           !interrupt_entry && !any_fault_issue;
+ 
+ // D2 -> EX readiness.
+@@ -670,7 +691,7 @@
+                       (!throttle_hold || throttle_atomic_chain ||
+                        throttle_release_cycle) && !any_fault_issue &&
+                       !(i_rni && tf_trap_pending && !single_step) &&
+-                      !interrupt_at_boundary && !q_flush && dbg_issue_ok &&
++                      !interrupt_at_boundary && !q_flush_ns && dbg_issue_ok &&
+                       !d2_vipt_ea_hazard;
+ assign     d2_ready = d2_ready_base &&
+                       !vipt_load_replay_r.valid && !vipt_load_slow_busy &&
+@@ -687,6 +708,11 @@
+                      (d2_vipt_load ? d2_vipt_issue_ready : d2_ready);
+ 
+ // synthesis translate_off
++always_ff @(posedge clk)
++    if (reset_n && !stall && !any_fault_issue &&
++        ((uc_exec_ns !== uc_exec) || (uc_slot_live_ns !== uc_slot_live) || (q_flush_ns !== q_flush)))
++        $fatal(1, "ISSUE-VIEW MISMATCH: exec %b/%b live %b/%b flush %b/%b uc %03x",
++               uc_exec_ns, uc_exec, uc_slot_live_ns, uc_slot_live, q_flush_ns, q_flush, uc_addr);
+ always_ff @(posedge clk) begin
+     if (reset_n && (i_issue !== i_issue_reference))
+         $fatal(1, "VIPT ISSUE READY MISMATCH: direct=%b generic=%b",
+@@ -731,6 +757,20 @@
+ // pipeline completes the load (the word's read is suppressed).
+ assign uc_exec = uc_slot_live && (!vipt_load_exec_block || (pop_direct_r && i_first));
+ wire       uc_exec_writeback = uc_exec;  // local copies for reducing fanout
++// The issue decision (i_issue, pb_issue) already requires no stall and no
++// fault. Under those, uc_slot_live and uc_exec reduce to registered terms:
++// every stall_* term and the data page fault are clear, and so is the
++// memory hold (a busy request would be stall_mem), except for a word whose
++// bus request mem_op_eligible withholds (a dead slot while a direct load
++// waits in D2), which does not execute. The issue uses these, keeping the
++// paging, stall and fault cones out of it; the checks below compare them
++// with the real terms whenever an issue is possible.
++wire       uc_hold_ns = uc_busreq && !mem_servicing && !vipt_load_exec_block &&
++                        i_rni_delay && d2_vipt_candidate;
++assign     uc_slot_live_ns = !halted && uc_active && !fault_suppress_delay_slot &&
++                             !interrupt_entry && !throttle_parked_r && !recipe_slot_stale &&
++                             !rmw_fallback_delay_r && !uc_hold_ns;
++assign     uc_exec_ns = uc_slot_live_ns && (!vipt_load_exec_block || (pop_direct_r && i_first));
+ wire       uc_exec_shift = uc_exec;
+ 
+ assign     seg_cmd_valid = i_issue || uc_exec;
+@@ -992,7 +1032,12 @@
+                           ((i_bus.opcode == 8'hFF) && (i_bus.modrm[5:3] == 3'd2)));
+ wire [31:0] call_return_sum = EIP + {27'd0, i_bus.length};
+ wire [31:0] call_return = i_bus.data32 ? call_return_sum : {16'h0, call_return_sum[15:0]};
+-wire        d2_ret_pred = d2_vipt_ret && rsb_valid[rsb_top_r];
++// The return target is predicted for any 32-bit near RET: not only one that
++// can take the direct load (d2_vipt_ret, whose flat-SS qualifier may change
++// while the RET waits in D2, which would change a target already requested).
++wire        d2_ret32 = !i_bus.has_0f && ((i_bus.opcode == 8'hC3) || (i_bus.opcode == 8'hC2)) &&
++                       i_bus.data32 && i_bus.stack_op;
++wire        d2_ret_pred = d2_ret32 && rsb_valid[rsb_top_r];
+ wire        ret_issue = vipt_issue_load && d2_vipt_ret;
+ always_ff @(posedge clk) begin
+     if (!reset_n) begin
+@@ -1053,7 +1098,7 @@
+         // redirects from microcode, unchecked against the prediction).
+         if (i_issue)
+             pf_spec_owner_r <= ((d2_spec_sent_r && !eip_write_now) || pf_spec_req) &&
+-                               (!d2_vipt_ret || d2_vipt_load);
++                               (!d2_ret32 || (d2_vipt_ret && d2_vipt_load));
+         // A RET whose prediction was wrong, or whose probe missed (its
+         // redirect waits for paging), gives up the line.
+         if (q_flush || interrupt_entry || any_fault || vipt_load_slow_busy || ret_pred_wrong)
+@@ -1198,6 +1243,9 @@
+     .uc_active(uc_active),
+     .uc_exec(uc_exec),
+     .uc_slot_live(uc_slot_live),
++    .uc_exec_ns(uc_exec_ns),
++    .uc_slot_live_ns(uc_slot_live_ns),
++    .q_flush_ns(q_flush_ns),
+     .i_rni(i_rni),
+     .i_rni_delay(i_rni_delay),
+     .uc_next_rni(uc_next[10:8] == 3'b000),
+@@ -1534,11 +1582,12 @@
+ reg d2_agu_effmask_r;
+ always_ff @(posedge clk) d2_agu_effmask_r <= eff_mask_pending;
+ // Only cache-mutating segment commands clear the sidecars.
+-wire seg_cmd_mutates = (seg_cmd != SEG_CMD_NONE) &&
+-                       (seg_cmd != SEG_CMD_INIT_SEG) &&
+-                       (seg_cmd != SEG_CMD_UPDATE_SEG) &&
+-                       (seg_cmd != SEG_CMD_SPCR);
+-wire ea_inval_all = (seg_cmd_valid && seg_cmd_mutates) ||
++// (an issue's INIT_SEG has priority over the word's command and mutates nothing)
++wire seg_cmd_mutates = (uc_seg_cmd != SEG_CMD_NONE) &&
++                       (uc_seg_cmd != SEG_CMD_UPDATE_SEG) &&
++                       (uc_seg_cmd != SEG_CMD_SPCR);
++assign desc_may_change = uc_exec && seg_cmd_mutates;
++wire ea_inval_all = (uc_exec && !i_issue && seg_cmd_mutates) ||
+                     (d2_agu_effmask_r != eff_mask_pending);
+ 
+ // Eligibility: 32-bit memory ModR/M EA, no moffs/stack, no same-cycle conflict.
+@@ -1571,9 +1620,6 @@
+ wire [31:0] seg_lar_result, seg_llim_result, seg_lbas_result;
+ 
+ // Segmentation unit command encoder
+-reg  [3:0]  seg_cmd_target;
+-reg  [31:0] seg_cmd_data;
+-reg  [3:0]  uc_seg_cmd;
+ reg  [3:0]  uc_seg_target;
+ reg  [31:0] uc_seg_data;
+ // Decoded instruction register (all fields from decoder, latched at i_issue)
+@@ -1609,14 +1655,14 @@
+     .stssaf_pulse     (uc_exec && uc_aluop == ALUJMP_STSSAF),
+     .ctssaf_pulse     (uc_exec && uc_aluop == ALUJMP_CTSSAF),
+     .instr_done       (i_rni_delay || (recipe_rni && uc_exec)),
+-    .seg_cmd          (seg_cmd),
+-    .seg_target       (seg_cmd_target),
++    .seg_issue        (i_issue),
++    .init_seg_target  (init_final_seg),
+     .exec_seg_cmd     (uc_seg_cmd),
+     .exec_seg_target  (uc_seg_target),
+     .init_addr32      (i_bus.addr32),
+     .init_stack_op    (i_bus.stack_op),
+     .clear_descsw     (uc_dest == DEST_DESSTK),
+-    .seg_data         (seg_cmd_data),
++    .seg_data         (uc_seg_data),
+     .desc_lo          (TMPC),
+     .desc_hi          (desc_raw_hi),
+     .slctr            (SLCTR[15:0]),
+@@ -1764,17 +1810,6 @@
+     end
+ end
+ 
+-always_comb begin
+-    if (i_issue) begin
+-        seg_cmd = SEG_CMD_INIT_SEG;
+-        seg_cmd_target = init_final_seg;
+-        seg_cmd_data = dest_value;
+-    end else begin
+-        seg_cmd = uc_seg_cmd;
+-        seg_cmd_target = uc_seg_target;
+-        seg_cmd_data = uc_seg_data;
+-    end
+-end
+ 
+ 
+ //=============================================================================
+diff --git a/hardwired_control.sv b/hardwired_control.sv
+--- a/hardwired_control.sv
++++ b/hardwired_control.sv
+@@ -18,6 +18,9 @@
+     input  logic        uc_active,
+     input  logic        uc_exec,
+     input  logic        uc_slot_live,        // uc_exec without a direct load's own hold
++    input  logic        uc_exec_ns,          // uc_exec, uc_slot_live and q_flush given no
++    input  logic        uc_slot_live_ns,     //   stall and no fault (z486's uc_exec_ns),
++    input  logic        q_flush_ns,          //   for the issue decision
+     input  logic        i_rni,
+     input  logic        i_rni_delay,
+     input  logic        uc_next_rni,
+@@ -380,8 +383,12 @@
+ assign pb_slot = pb_valid &&
+                  ((pb_dead_slot && pb_b1_ready) || i_rni_delay || !uc_active);
+ 
+-assign pb_issue = pb_dead_slot && pb_b1_ready && (pb_load_slot_r || load_wb_retire ? uc_slot_live : uc_exec) && pb_valid &&
+-                  !branch_redirect && !any_fault_issue && !q_flush && !stall;
++// (the no-stall views: the issue requires !stall and !any_fault_issue)
++wire branch_redirect_ns = branch_ustep_rni && uc_exec_ns &&
++                          (!branch_ustep_jcc_r || jcc_exec_taken);
++assign pb_issue = pb_dead_slot && pb_b1_ready &&
++                  (pb_load_slot_r || load_wb_retire ? uc_slot_live_ns : uc_exec_ns) && pb_valid &&
++                  !branch_redirect_ns && !any_fault_issue && !q_flush_ns && !stall;
+ 
+ 
+ //=============================================================================

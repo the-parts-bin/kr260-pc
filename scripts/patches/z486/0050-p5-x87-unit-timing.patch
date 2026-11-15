@@ -1,0 +1,167 @@
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -939,6 +939,8 @@
+ logic [10:0] p5q_fop  [4];
+ logic [31:0] p5q_lo   [4];
+ logic [31:0] p5q_hi   [4];
++logic [79:0] p5q_ldraw [4];             // the memory operand, converted
++logic        p5q_ldok [4];              // ...and whether the unit takes it
+ logic  [4:0] p5q_kind [4];
+ logic  [1:0] p5q_head;
+ logic  [2:0] p5q_count;
+@@ -1116,42 +1118,45 @@
+     else
+         p5h_cc = {1'b0, p5h_op0.sign ? !mag_lt : mag_lt};
+ end
+-// a load's value (the core's one-step conversions)
+-logic [79:0] p5h_ld_raw;
+-logic        p5h_ld_ok;
+-always_comb begin
+-    p5h_ld_raw = 80'h0;
+-    p5h_ld_ok = 1'b1;
+-    case (p5h_kind)
++// a load's value (the core's one-step conversions), converted as the operand
++// enters the queue: the head reads it converted
++logic [79:0] p5d_ld_raw;
++logic        p5d_ld_ok;
++always_comb begin
++    p5d_ld_raw = 80'h0;
++    p5d_ld_ok = 1'b1;
++    case (p5_kind_direct)
+         PK_LDM32: begin
+-            p5h_ld_ok = m32_is_normal(p5h_lo) || (p5h_lo[30:0] == 31'h0);
+-            p5h_ld_raw = (p5h_lo[30:0] == 31'h0) ? {p5h_lo[31], 79'h0} : normal_m32_to_m80(p5h_lo);
++            p5d_ld_ok = m32_is_normal(direct_m32_data) || (direct_m32_data[30:0] == 31'h0);
++            p5d_ld_raw = (direct_m32_data[30:0] == 31'h0) ? {direct_m32_data[31], 79'h0} : normal_m32_to_m80(direct_m32_data);
+         end
+         PK_LDM64: begin
+-            p5h_ld_ok = m64_is_normal({p5h_hi, p5h_lo}) || ({p5h_hi[30:0], p5h_lo} == 63'h0);
+-            p5h_ld_raw = ({p5h_hi[30:0], p5h_lo} == 63'h0) ? {p5h_hi[31], 79'h0} :
+-                         normal_m64_to_m80({p5h_hi, p5h_lo});
++            p5d_ld_ok = m64_is_normal({direct_m64_hi, direct_m32_data}) || ({direct_m64_hi[30:0], direct_m32_data} == 63'h0);
++            p5d_ld_raw = ({direct_m64_hi[30:0], direct_m32_data} == 63'h0) ? {direct_m64_hi[31], 79'h0} :
++                         normal_m64_to_m80({direct_m64_hi, direct_m32_data});
+         end
+-        PK_LDI16: p5h_ld_raw = int32_to_m80({{16{p5h_lo[15]}}, p5h_lo[15:0]});
+-        PK_LDI32: p5h_ld_raw = int32_to_m80(p5h_lo);
++        PK_LDI16: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
++        PK_LDI32: p5d_ld_raw = int32_to_m80(direct_m32_data);
+         PK_MARITH:                          // the operand, as the core converts it
+-            case (p5h_fop[10:9])
++            case (direct_m32_fop[10:9])
+                 2'b00: begin
+-                    p5h_ld_ok = m32_is_normal(p5h_lo) || (p5h_lo[30:0] == 31'h0);
+-                    p5h_ld_raw = (p5h_lo[30:0] == 31'h0) ? {p5h_lo[31], 79'h0} :
+-                                 normal_m32_to_m80(p5h_lo);
++                    p5d_ld_ok = m32_is_normal(direct_m32_data) || (direct_m32_data[30:0] == 31'h0);
++                    p5d_ld_raw = (direct_m32_data[30:0] == 31'h0) ? {direct_m32_data[31], 79'h0} :
++                                 normal_m32_to_m80(direct_m32_data);
+                 end
+-                2'b01: p5h_ld_raw = int32_to_m80(p5h_lo);          // (0 is +0)
++                2'b01: p5d_ld_raw = int32_to_m80(direct_m32_data);          // (0 is +0)
+                 2'b10: begin
+-                    p5h_ld_ok = m64_is_normal({p5h_hi, p5h_lo}) || ({p5h_hi[30:0], p5h_lo} == 63'h0);
+-                    p5h_ld_raw = ({p5h_hi[30:0], p5h_lo} == 63'h0) ? {p5h_hi[31], 79'h0} :
+-                                 normal_m64_to_m80({p5h_hi, p5h_lo});
++                    p5d_ld_ok = m64_is_normal({direct_m64_hi, direct_m32_data}) || ({direct_m64_hi[30:0], direct_m32_data} == 63'h0);
++                    p5d_ld_raw = ({direct_m64_hi[30:0], direct_m32_data} == 63'h0) ? {direct_m64_hi[31], 79'h0} :
++                                 normal_m64_to_m80({direct_m64_hi, direct_m32_data});
+                 end
+-                default: p5h_ld_raw = int32_to_m80({{16{p5h_lo[15]}}, p5h_lo[15:0]});
++                default: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
+             endcase
+         default: ;
+     endcase
+ end
++wire [79:0] p5h_ld_raw = p5q_ldraw[p5q_head];
++wire        p5h_ld_ok  = p5q_ldok[p5q_head];
+ x87_reg_t p5h_opm;                      // the memory operand
+ assign p5h_opm = x87_from_m80(p5h_ld_raw);
+ // a store's conversion (FST/FSTP m32, m64: D9 or DD), as the core's fast one
+@@ -1806,12 +1811,16 @@
+                 p5q_kind[tail] <= p5_kind_cmd;
+                 p5q_lo[tail] <= 32'h0;
+                 p5q_hi[tail] <= 32'h0;
++                p5q_ldraw[tail] <= 80'h0;
++                p5q_ldok[tail] <= 1'b1;
+             end
+             if (p5_take_direct) begin
+                 p5q_fop[tail] <= direct_m32_fop;
+                 p5q_kind[tail] <= p5_kind_direct;
+                 p5q_lo[tail] <= direct_m32_data;
+                 p5q_hi[tail] <= direct_m64_hi;
++                p5q_ldraw[tail] <= p5d_ld_raw;
++                p5q_ldok[tail] <= p5d_ld_ok;
+             end
+             // the head issues
+             if (p5_issue) begin
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -8,8 +8,8 @@
+ // multiply microprograms), but every value a later stage reads is captured
+ // in that stage's own registers, so a new operation can enter every clock:
+ //
+-//   go (E0):  operands in; align (add), partial products and limb 1 (mul)
+-//   E1:       add and normalize (add), limb 2 (mul)
++//   go (E0):  operands in; align (add), partial products (mul)
++//   E1:       add and normalize (add), limbs 1 and 2 (mul)
+ //   E2:       round and pack, into the output registers
+ //   out:      valid three clocks after go, in order, with its tag
+ //
+@@ -112,11 +112,10 @@
+     end
+ end
+ 
+-// multiply: partial products and the first limb
++// multiply: partial products
+ logic [53:0] p00;
+ logic [55:0] p01, p10;
+ logic [57:0] p11;
+-logic [28:0] limb1;
+ always_comb begin
+     logic [52:0] p01_core, p10_core;
+     logic [51:0] p11_core;
+@@ -134,7 +133,6 @@
+     p01 = {3'd0, p01_core} + {p01_tail, 26'd0};
+     p10 = {3'd0, p10_core} + {p10_tail, 26'd0};
+     p11 = {6'd0, p11_core} + {2'd0, p11_cross, 26'd0} + {p11_top, 52'd0};
+-    limb1 = {2'b0, p00[53:27]} + {2'b0, p01[26:0]} + {2'b0, p10[26:0]};
+ end
+ 
+ // ---------------------------------------------------------------------
+@@ -147,10 +145,9 @@
+ logic   [55:0] e1_big, e1_small;
+ logic   [14:0] e1_exp;
+ logic          e1_sign, e1_sub;
+-logic   [26:0] e1_p00_lo;
++logic   [26:0] e1_p00_lo, e1_p00_hi, e1_p01_lo, e1_p10_lo;
+ logic   [28:0] e1_p01_hi, e1_p10_hi;
+ logic   [57:0] e1_p11;
+-logic   [28:0] e1_limb1;
+ 
+ // add: sum and normalize
+ logic [56:0] e1_sum;
+@@ -175,7 +172,9 @@
+     end
+ end
+ 
+-// multiply: the second limb
++// multiply: the first and second limbs
++logic [28:0] e1_limb1;
++assign e1_limb1 = {2'b0, e1_p00_hi} + {2'b0, e1_p01_lo} + {2'b0, e1_p10_lo};
+ logic [30:0] e1_limb2;
+ assign e1_limb2 = {2'b0, e1_p01_hi} + {2'b0, e1_p10_hi} +
+                   {4'b0, e1_p11[26:0]} + {29'b0, e1_limb1[28:27]};
+@@ -312,7 +311,9 @@
+     e1_p01_hi <= p01[55:27];
+     e1_p10_hi <= p10[55:27];
+     e1_p11 <= p11;
+-    e1_limb1 <= limb1;
++    e1_p00_hi <= p00[53:27];
++    e1_p01_lo <= p01[26:0];
++    e1_p10_lo <= p10[26:0];
+ 
+     // E1 -> E2
+     e2_mul <= e1_mul;
