@@ -1,0 +1,2963 @@
+p5 x87: stores handed to the unit at once; the P5's own decode ROMs
+
+A value store (FST/FSTP m32/m64, FIST/FISTP m16/m32/m64) no longer posts
+its FOP through the bridge with FAST: the unit hands it to control's queue
+through the direct interface the cycle after issue, as a load's operand
+(behind every older command, not in a cancel's clock), and control issues
+it as before (PK_STM). The store's first result word now enters the
+transfer queue in its issue cycle rather than a clock later. The result
+then reaches the store word three clocks after issue instead of five.
+
+FNSTCW takes control's control word as FNSTSW AX takes the status word:
+no command, no read, once nothing is in flight (it has no side effects).
+
+The m16 store and FNSTCW overlays (the Pentium-like CPU's alone) lose
+their write check, as the m64 store overlay has none: the x87 commits a
+store's pop only when the next instruction issues, and a faulting write
+drops the transfer and restores the status word.
+
+The m32 store overlay (9D3) is the 486's too, whose unit posts the command
+after that check. So the decode ROMs get a P5 twin: OverlayRecipe.p5 marks
+an overlay the Pentium-like CPU takes before the shared one of the same
+source entry; recipe_effective_entry takes a p5 input; gen_recipe_rom.py
+evaluates both CPUs, assigns one set of recipe IDs and writes
+pla_entry_rom_p5.hex and pla_group_entry_p5.hex beside the 486's (which
+are unchanged); decoder.sv reads them when P5 is set; gen_pb_b1_class.py
+proves its table holds for both. The P5's m32 store overlay (B10-B14) has
+no write check.
+
+Pentium-like CPU, warm clocks: FST m32 and FIST m32 7 -> 5, FLD ST + FSTP
+m32 or FISTP m16/m32 10.9 -> 9.9, FLD ST + FSTP m64 or FISTP m64 13.9 ->
+12.9, FNSTCW 8 -> 6, MSVC's _ftol 35 -> 32. The 486 is unchanged.
+
+--- a/decoder.sv
++++ b/decoder.sv
+@@ -170,7 +170,8 @@
+ wire [9:0] entry_rom_addr = {k1q_early[7:0],
+                              prefix_rep_early, prefix_0f_early};
+ `Z486_BLOCK_RAM reg [4*ENTRY_SLOT_BITS-1:0] entry_rom [0:1023];
+-initial $readmemh("pla_entry_rom.hex", entry_rom);
++// (the Pentium-like CPU's images carry its own overlays: gen_recipe_rom.py)
++initial $readmemh(P5 ? "pla_entry_rom_p5.hex" : "pla_entry_rom.hex", entry_rom);
+ reg [4*ENTRY_SLOT_BITS-1:0] entry_rom_q;
+ always_ff @(posedge clk)
+     entry_rom_q <= entry_rom[entry_rom_addr];
+@@ -184,7 +185,7 @@
+ wire [9:0] group_rom_addr = {group_early[5:0], k1q_early[13:11],
+                              (k1q_early[15:14] != 2'b11)};
+ `Z486_BLOCK_RAM reg [4*ENTRY_SLOT_BITS-1:0] group_entry_rom [0:1023];
+-initial $readmemh("pla_group_entry.hex", group_entry_rom);
++initial $readmemh(P5 ? "pla_group_entry_p5.hex" : "pla_group_entry.hex", group_entry_rom);
+ reg [4*ENTRY_SLOT_BITS-1:0] group_rom_q;
+ always_ff @(posedge clk)
+     group_rom_q <= group_entry_rom[group_rom_addr];
+@@ -985,7 +986,7 @@
+     pla_entry_lookup({data32, opcode, prefix_rep, pe_enable, 1'b1, prefix_0f});
+ // The preread group entry is the direct lookup of the D1 window.
+ reg [4*ENTRY_SLOT_BITS-1:0] group_rom_ref [0:1023];
+-initial $readmemh("pla_group_entry.hex", group_rom_ref);
++initial $readmemh(P5 ? "pla_group_entry_p5.hex" : "pla_group_entry.hex", group_rom_ref);
+ wire [6:0]  group_row_now = pla_group_lookup({1'b0, opcode, 1'b1, prefix_0f});
+ wire [6:0]  group_dec_now = pla_group_lookup({data32, opcode, pe_enable, prefix_0f});
+ wire [11:0] group_ctl_now = pla_control_opcode_lookup(prefix_0f, opcode);
+@@ -1008,7 +1009,7 @@
+         ((entry_rom_sel[15:12] !== pla_entry_now[15:12]) ||
+          ((entry_rom_sel[11:0] !== pla_entry_now[11:0]) &&
+           (entry_rom_sel[11:0] !==
+-           recipe_effective_entry(pla_entry_now[11:0], opcode, 8'h00)))))
++           recipe_effective_entry(pla_entry_now[11:0], opcode, 8'h00, P5)))))
+         $fatal(1, "entry ROM mismatch: op=%02x rom=%04x pla=%04x",
+                opcode, entry_rom_sel[15:0], pla_entry_now);
+ end
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+--- a/scripts/gen_pb_b1_class.py
++++ b/scripts/gen_pb_b1_class.py
+@@ -69,6 +69,7 @@
+     fo = $fopen("cls.txt", "w");
+     for (int f = 0; f < 2; f++)
+     for (int op = 0; op < 256; op++)
++    for (int p = 0; p < 2; p++)
+     for (int d = 0; d < 2; d++)
+     for (int pe = 0; pe < 2; pe++)
+     for (int m = 0; m < 256; m++) begin
+@@ -96,7 +97,9 @@
+         else if (f && (op[7:1] == 7'b1011000))
+             e.entry_point = (m[7:6] == 2'b11) ? UADDR_CMPXCHG_R : UADDR_CMPXCHG_M;
+         else if (f && (op[7:1] == 7'b0000100)) e.entry_point = UADDR_INVD;
+-        e.entry_point = recipe_effective_entry(e.entry_point, e.opcode, e.modrm);
++        // (the Pentium-like CPU's overlays too: the class may not depend on
++        // the CPU, which the check below proves as for d and pe)
++        e.entry_point = recipe_effective_entry(e.entry_point, e.opcode, e.modrm, p[0]);
+         r = recipe_metadata(e);
+         $fwrite(fo, "%0d %0d %0d %0d %0d %0d%0d%0d%0d\n", f, op, d, pe, m,
+                 pb_b1_type(e, r), r.reads_flags, r.uses_ea, r.jcc);
+--- a/scripts/gen_recipe_rom.py
++++ b/scripts/gen_recipe_rom.py
+@@ -27,7 +27,8 @@
+ group ROM (gen_pla_group.py) or the recipe inventory (ucode_optimize.py):
+ 
+     ./gen_recipe_rom.py            # writes ../pla_entry_rom.hex,
+-                                   # ../pla_group_entry.hex, ../recipe_rom.svh
++                                   # ../pla_group_entry.hex, their _p5
++                                   # twins, ../recipe_rom.svh
+     ./gen_recipe_rom.py --check    # fail if they are stale
+ """
+ 
+@@ -47,6 +48,11 @@
+ GROUP_BASE = CORE / "pla_group_base.hex"
+ ENTRY_ROM = CORE / "pla_entry_rom.hex"
+ GROUP_ROM = CORE / "pla_group_entry.hex"
++# The Pentium-like CPU's images: as the 486's, but with its own overlays
++# (OverlayRecipe.p5 in ucode_optimize.py) where it has them; the decoder
++# reads them when P5 is set.
++ENTRY_ROM_P5 = CORE / "pla_entry_rom_p5.hex"
++GROUP_ROM_P5 = CORE / "pla_group_entry_p5.hex"
+ SVH = CORE / "recipe_rom.svh"
+ 
+ ID_BITS = 6
+@@ -96,6 +102,7 @@
+     $readmemh("pla_entry_base.hex", entry_rom);
+     $readmemh("pla_group_base.hex", group_rom);
+     fo = $fopen("cases.txt", "w");
++    for (int p = 0; p < 2; p++)
+     for (int f = 0; f < 2; f++)
+     for (int op = 0; op < 256; op++)
+     for (int rep = 0; rep < 2; rep++)
+@@ -133,7 +140,7 @@
+         e.has_modrm = has_modrm; e.modrm = has_modrm ? m[7:0] : 8'h00;
+         // Prefix-independent ROM contents; D1 clears the metadata for REP.
+         e.rep_lock = PREFIX_NOREPLOCK;
+-        eff = recipe_effective_entry(arch, e.opcode, e.modrm);
++        eff = recipe_effective_entry(arch, e.opcode, e.modrm, p[0]);
+         e.entry_point = eff;
+         r = recipe_metadata(e);
+         // As decode_instruction_alu_op for the ALU opcodes: ADC or SBB.
+@@ -141,8 +148,8 @@
+         carry = (alu == 3'd2) || (alu == 3'd3);
+         if (is_group && !grp0[6])
+             $fatal(1, "group opcode %02x (0f=%0d) is not a group in the preread mode", op, f);
+-        $fwrite(fo, "%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\n",
+-                is_group, is_group ? addr0 : addr, d, pe, f, op, m, rep, final_e,
++        $fwrite(fo, "%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\n",
++                p, is_group, is_group ? addr0 : addr, d, pe, f, op, m, rep, final_e,
+                 eff, ovr486, r, recipe_early_kind(eff), recipe_action(eff), carry);
+     end
+     $fclose(fo);
+@@ -173,9 +180,9 @@
+ def build(lines: list[str]):
+     cases = []
+     for line in lines:
+-        (is_group, addr, d, pe, f, op, m, rep, final_e, eff, ovr486, meta,
++        (p5, is_group, addr, d, pe, f, op, m, rep, final_e, eff, ovr486, meta,
+          early, action, carry) = map(int, line.split())
+-        cases.append(dict(is_group=is_group, addr=addr, d=d, pe=pe, f=f,
++        cases.append(dict(p5=p5, is_group=is_group, addr=addr, d=d, pe=pe, f=f,
+                           op=op, m=m, rep=rep, final=final_e, eff=eff,
+                           ovr486=ovr486, meta=meta, early=early,
+                           action=action, carry=carry))
+@@ -206,10 +213,11 @@
+         return (meta, reads_carry, c["early"], c["action"])
+ 
+     zero = (0, 0, 0, 0)
++    # one set of ROM contents a CPU (the key's first field: 1 for the P5's)
+     slots: dict[tuple, set] = collections.defaultdict(set)
+     base_hi: dict[tuple, int] = {}
+     for c in cases:
+-        key = ("g" if c["is_group"] else "f", c["addr"], c["d"], c["pe"])
++        key = (c["p5"], "g" if c["is_group"] else "f", c["addr"], c["d"], c["pe"])
+         recipe = recipe_of(c)
+         if c["ovr486"]:
+             # D1 substitutes the 486 entry; the ROM keeps the PLA entry.
+@@ -242,7 +250,7 @@
+     return slots, base_hi, ids, users
+ 
+ 
+-def render_entry_rom(slots, base_hi, ids) -> str:
++def render_entry_rom(slots, base_hi, ids, p5) -> str:
+     base = [int(line, 16) for line in ENTRY_BASE.read_text().split()]
+     words = []
+     for addr, word in enumerate(base):
+@@ -251,7 +259,7 @@
+             for pe in (0, 1):
+                 lane = (d << 1) | pe
+                 old = (word >> (16 * lane)) & 0xFFFF
+-                key = ("f", addr, d, pe)
++                key = (p5, "f", addr, d, pe)
+                 if key in slots:
+                     (entry, recipe), = slots[key]
+                     value = (ids[recipe] << 16) | (base_hi[key] << 12) | entry
+@@ -263,14 +271,14 @@
+     return "".join(f"{word:0{digits}x}\n" for word in words)
+ 
+ 
+-def render_group_rom(slots, base_hi, ids) -> str:
++def render_group_rom(slots, base_hi, ids, p5) -> str:
+     """{mode-0 group row, ModR/M.reg, memory} -> four {data32, PE} lanes."""
+     words = []
+     for addr in range(1024):
+         out = 0
+         for d in (0, 1):
+             for pe in (0, 1):
+-                key = ("g", addr, d, pe)
++                key = (p5, "g", addr, d, pe)
+                 if key in slots:
+                     (entry, recipe), = slots[key]
+                     value = (ids[recipe] << 16) | (base_hi[key] << 12) | entry
+@@ -335,8 +343,10 @@
+         lines = evaluate(Path(tmp))
+     slots, base_hi, ids, users = build(lines)
+     outputs = {
+-        ENTRY_ROM: render_entry_rom(slots, base_hi, ids),
+-        GROUP_ROM: render_group_rom(slots, base_hi, ids),
++        ENTRY_ROM: render_entry_rom(slots, base_hi, ids, 0),
++        GROUP_ROM: render_group_rom(slots, base_hi, ids, 0),
++        ENTRY_ROM_P5: render_entry_rom(slots, base_hi, ids, 1),
++        GROUP_ROM_P5: render_group_rom(slots, base_hi, ids, 1),
+         SVH: render_svh(ids, users),
+     }
+     if args.check:
+@@ -348,9 +358,9 @@
+         return 0
+     for path, text in outputs.items():
+         path.write_text(text)
+-    print(f"{len(slots)} decode-ROM addresses, {len(ids) - 1} recipe IDs "
++    print(f"{len(slots) // 2} decode-ROM addresses, {len(ids) - 1} recipe IDs "
+           f"(of {(1 << ID_BITS) - 1}); wrote {ENTRY_ROM.name}, {GROUP_ROM.name}, "
+-          f"{SVH.name}")
++          f"{ENTRY_ROM_P5.name}, {GROUP_ROM_P5.name}, {SVH.name}")
+     return 0
+ 
+ 
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -144,6 +144,9 @@
+     hazards: tuple[str, ...] = ()
+     retire_in_delay: bool = False
+     routine: bool = False               # a whole routine (calls, loops): targets are its first words
++    p5: bool = False                    # the Pentium-like CPU's alone: its decode ROMs (the
++                                        # *_p5.hex images) take it before an overlay of the
++                                        # same source entry, the 486's never
+ 
+ 
+ PATCHES = [
+@@ -324,6 +327,23 @@
+     Patch(0x9D8, "x87 m32 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
++    # FST/FSTP/FIST/FISTP m32 (53C), the Pentium-like CPU's own overlay (its
++    # decode ROMs take it before 9D3): no write check first, as the m64
++    # store overlay (the x87 commits the store's pop only when the next
++    # instruction issues, and a faulting write drops the transfer and
++    # restores the status word; the unit hands the store to control at
++    # once, without a command). Falls back to 53C when not taken.
++    Patch(0xB10, "x87 m32 store overlay (P5): fallback point",
++          copy_from=0x20E),
++    Patch(0xB11, "x87 m32 store overlay (P5): fallback delay slot",
++          copy_from=0x20E),
++    Patch(0xB12, "x87 m32 store overlay (P5): result read into OPR_R",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xB13, "x87 m32 store overlay (P5): write the result back and retire",
++          copy_from=0x0AE, fields=dict(op=0)),
++    Patch(0xB14, "x87 m32 store overlay (P5): RNI delay slot waits for the write",
++          copy_from=0x047),
++
+     # FST/FSTP m64 and FISTP m64 (540) in 32-bit code, the Pentium-like CPU's: the FOP
+     # posted and the low dword read into OPR_R and written, then the high
+     # dword read (no second command) and written at EA+4. No write check
+@@ -349,24 +369,24 @@
+     Patch(0xA07, "x87 m64 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+-    # FIST/FISTP m16 (544), the Pentium-like CPU's: as the m32 store overlay,
+-    # after BITS16 (a word of its own, as 544's 54A: a word's bus operation
+-    # takes the width set before it, and the fallback words run on the
+-    # fallback path too), so the write check and the write are word-sized
+-    # in either operand size. Falls back to 544 when not taken.
++    # FIST/FISTP m16 (544), the Pentium-like CPU's: after BITS16 (a word of
++    # its own, as 544's 54A: a word's bus operation takes the width set
++    # before it, and the fallback words run on the fallback path too), so
++    # the write is word-sized in either operand size. No write check first,
++    # as the m64 store overlay: the x87 commits the store's pop only when
++    # the next instruction issues, and a faulting write drops the transfer
++    # and restores the status word. Falls back to 544 when not taken.
+     Patch(0xA08, "x87 m16 store overlay: fallback point",
+           copy_from=0x20E),
+     Patch(0xA09, "x87 m16 store overlay: fallback delay slot",
+           copy_from=0x20E),
+     Patch(0xA0A, "x87 m16 store overlay: BITS16 (54A)",
+           copy_from=0x54A),
+-    Patch(0xA0B, "x87 m16 store overlay: check the destination for writing",
+-          copy_from=0x030, fields=dict(bus=0x0A)),
+-    Patch(0xA0C, "x87 m16 store overlay: after the check (DLY), command and result read into OPR_R",
++    Patch(0xA0B, "x87 m16 store overlay: result read into OPR_R",
+           copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
+-    Patch(0xA0D, "x87 m16 store overlay: write the result back and retire",
++    Patch(0xA0C, "x87 m16 store overlay: write the result back and retire",
+           copy_from=0x0AE, fields=dict(op=0)),
+-    Patch(0xA0E, "x87 m16 store overlay: RNI delay slot waits for the write",
++    Patch(0xA0D, "x87 m16 store overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+     # FNSTCW m16 (3D9), the Pentium-like CPU's: the m16 store overlay's
+@@ -379,13 +399,11 @@
+           copy_from=0x20E),
+     Patch(0xA1A, "x87 FNSTCW overlay: BITS16 (54A)",
+           copy_from=0x54A),
+-    Patch(0xA1B, "x87 FNSTCW overlay: check the destination for writing",
+-          copy_from=0x030, fields=dict(bus=0x0A)),
+-    Patch(0xA1C, "x87 FNSTCW overlay: after the check (DLY), command and control word read into OPR_R",
++    Patch(0xA1B, "x87 FNSTCW overlay: command and control word read into OPR_R",
+           copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
+-    Patch(0xA1D, "x87 FNSTCW overlay: write it and retire",
++    Patch(0xA1C, "x87 FNSTCW overlay: write it and retire",
+           copy_from=0x0AE, fields=dict(op=0)),
+-    Patch(0xA1E, "x87 FNSTCW overlay: RNI delay slot waits for the write",
++    Patch(0xA1D, "x87 FNSTCW overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+     # FLD m64, FILD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+@@ -905,6 +923,10 @@
+                   (0x9D3, 0x9D4, 0x9D5, 0x9D6, 0x9D7, 0x9D8), OverlayQualifier.X87_ST_M32,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
++    OverlayRecipe("x87-st-m32-p5", 0x53C, 0xB10, EarlyKind.SEQ,
++                  tuple(range(0xB10, 0xB15)), OverlayQualifier.X87_ST_M32,
++                  RecipeAction.X87_OVERLAY, "x87-direct-store",
++                  ("ea", "paging", "x87-order"), True, p5=True),
+     OverlayRecipe("x87-ld-m64", 0x4DB, 0xA10, EarlyKind.SEQ,
+                   tuple(range(0xA10, 0xA18)), OverlayQualifier.X87_LD_M64,
+                   RecipeAction.X87_OVERLAY, "x87-direct-load64",
+@@ -922,7 +944,7 @@
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
+     OverlayRecipe("x87-fnstcw", 0x3D9, 0xA18, EarlyKind.SEQ,
+-                  tuple(range(0xA18, 0xA1F)), OverlayQualifier.X87_FNSTCW,
++                  tuple(range(0xA18, 0xA1E)), OverlayQualifier.X87_FNSTCW,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
+     OverlayRecipe("x87-fldcw", 0x4DF, 0xA25, EarlyKind.LOAD,
+@@ -930,7 +952,7 @@
+                   RecipeAction.X87_OVERLAY, "x87-direct-m32",
+                   ("ea", "paging", "x87-order")),
+     OverlayRecipe("x87-st-m16", 0x544, 0xA08, EarlyKind.SEQ,
+-                  tuple(range(0xA08, 0xA0F)), OverlayQualifier.X87_ST_M16,
++                  tuple(range(0xA08, 0xA0E)), OverlayQualifier.X87_ST_M16,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True),
+     # (FNSAVE's entry 3F0 is its protection test, which redirects to 449:
+@@ -1239,18 +1261,27 @@
+         "function automatic logic [11:0] recipe_effective_entry(",
+         "    input logic [11:0] entry,",
+         "    input logic [7:0] opcode,",
+-        "    input logic [7:0] modrm",
++        "    input logic [7:0] modrm,",
++        "    input logic p5",
+         ");",
+         "    recipe_effective_entry = entry;",
+         "    unique case (entry)",
+     ]
++    by_source: dict[int, list[OverlayRecipe]] = {}
+     for recipe in OVERLAY_RECIPES:
+-        lines += [
+-            f"        12'h{recipe.source_entry:03X}: begin",
+-            f"            if ({overlay_qualifier_expr(recipe)})",
+-            f"                recipe_effective_entry = 12'h{recipe.entry:03X};",
+-            "        end",
+-        ]
++        by_source.setdefault(recipe.source_entry, []).append(recipe)
++    for source, group in by_source.items():
++        if sum(1 for r in group if not r.p5) > 1 or sum(1 for r in group if r.p5) > 1:
++            raise ValueError(f"overlays of 0x{source:03X}: more than one per CPU")
++        lines.append(f"        12'h{source:03X}: begin")
++        for i, recipe in enumerate(sorted(group, key=lambda r: not r.p5)):
++            cond = overlay_qualifier_expr(recipe)
++            cond = f"p5 && ({cond})" if recipe.p5 else f"({cond})"
++            lines += [
++                f"            {'if' if i == 0 else 'else if'} ({cond})",
++                f"                recipe_effective_entry = 12'h{recipe.entry:03X};",
++            ]
++        lines.append("        end")
+     lines += [
+         "        12'h0B6: begin",
+         "            if (opcode == 8'h90)",
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2569,11 +2569,11 @@
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFD2FFF
+-1FFFFFFFCA
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+ 1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFFFFD6
+@@ -2585,11 +2585,11 @@
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFD2FFF
+-1FFFFFFFCA
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+ 1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FF1FFFF3F
+@@ -2830,11 +2830,11 @@
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2576,10 +2576,10 @@
+     A08 : 1FFFFFFF3F;
+     A09 : 1FFFFFFF3F;
+     A0A : 1FFFFD2FFF;
+-    A0B : 1FFFFFFFCA;
+-    A0C : 1FF1FFFF3F;
+-    A0D : 1FFFFFF8DA;
+-    A0E : 1FFFFFFF3F;
++    A0B : 1FF1FFFF3F;
++    A0C : 1FFFFFF8DA;
++    A0D : 1FFFFFFF3F;
++    A0E : 1FFFFFFFFF;
+     A0F : 1FFFFFFFFF;
+     A10 : 1FFFFFFF3F;
+     A11 : 1FFFFFFF3F;
+@@ -2592,10 +2592,10 @@
+     A18 : 1FFFFFFF3F;
+     A19 : 1FFFFFFF3F;
+     A1A : 1FFFFD2FFF;
+-    A1B : 1FFFFFFFCA;
+-    A1C : 1FF1FFFF3F;
+-    A1D : 1FFFFFF8DA;
+-    A1E : 1FFFFFFF3F;
++    A1B : 1FF1FFFF3F;
++    A1C : 1FFFFFF8DA;
++    A1D : 1FFFFFFF3F;
++    A1E : 1FFFFFFFFF;
+     A1F : 1FFFFFFFFF;
+     A20 : 1FFFFFFF3F;
+     A21 : 1FFFFFFF3F;
+@@ -2837,11 +2837,11 @@
+     B0D : 1FFFFFF8FF;
+     B0E : 1FFFFFFFFF;
+     B0F : 1FFFFFFFFF;
+-    B10 : 1FFFFFFFFF;
+-    B11 : 1FFFFFFFFF;
+-    B12 : 1FFFFFFFFF;
+-    B13 : 1FFFFFFFFF;
+-    B14 : 1FFFFFFFFF;
++    B10 : 1FFFFFFF3F;
++    B11 : 1FFFFFFF3F;
++    B12 : 1FF1FFFF3F;
++    B13 : 1FFFFFF8DA;
++    B14 : 1FFFFFFF3F;
+     B15 : 1FFFFFFFFF;
+     B16 : 1FFFFFFFFF;
+     B17 : 1FFFFFFFFF;
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -54,13 +54,14 @@
+ | `x87-m16-load` | `4E0` | `A2A` | `X87_OVERLAY` | `A2A A2B` | ea, paging, x87-order |
+ | `x87-reg` | `4C1` | `9D1` | `X87_OVERLAY` | `9D1 9D2` | x87-order |
+ | `x87-st-m32` | `53C` | `9D3` | `X87_OVERLAY` | `9D3 9D4 9D5 9D6 9D7 9D8` | ea, paging, x87-order |
++| `x87-st-m32-p5` | `53C` | `B10` | `X87_OVERLAY` | `B10 B11 B12 B13 B14` | ea, paging, x87-order |
+ | `x87-ld-m64` | `4DB` | `A10` | `X87_OVERLAY` | `A10 A11 A12 A13 A14 A15 A16 A17` | ea, paging, x87-order |
+ | `x87-fnstsw-ax` | `3DA` | `A20` | `X87_OVERLAY` | `A20 A21 A22 A23 A24` | x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+-| `x87-fnstcw` | `3D9` | `A18` | `X87_OVERLAY` | `A18 A19 A1A A1B A1C A1D A1E` | ea, paging, x87-order |
++| `x87-fnstcw` | `3D9` | `A18` | `X87_OVERLAY` | `A18 A19 A1A A1B A1C A1D` | ea, paging, x87-order |
+ | `x87-fldcw` | `4DF` | `A25` | `X87_OVERLAY` | `A25 A26` | ea, paging, x87-order |
+-| `x87-st-m16` | `544` | `A08` | `X87_OVERLAY` | `A08 A09 A0A A0B A0C A0D A0E` | ea, paging, x87-order |
++| `x87-st-m16` | `544` | `A08` | `X87_OVERLAY` | `A08 A09 A0A A0B A0C A0D` | ea, paging, x87-order |
+ | `x87-fnsave` | `3F0` | `A3E` | `X87_OVERLAY` | `A3E A3F A40` | ea, paging, x87-order |
+ | `x87-frstor` | `45C` | `AAE` | `X87_OVERLAY` | `AAE AAF AB0` | ea, paging, x87-order |
+ | `x87-fnstenv` | `3ED` | `A30` | `X87_OVERLAY` | `A30 A31 A32` | ea, paging, x87-order |
+@@ -68,4 +69,4 @@
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 17.
++Qualified overlays: 18.
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -17,76 +17,79 @@
+ function automatic logic [11:0] recipe_effective_entry(
+     input logic [11:0] entry,
+     input logic [7:0] opcode,
+-    input logic [7:0] modrm
++    input logic [7:0] modrm,
++    input logic p5
+ );
+     recipe_effective_entry = entry;
+     unique case (entry)
+         12'h4D7: begin
+-            if ((opcode == 8'hD8) || ((opcode == 8'hD9) && (modrm[5:3] == 3'd0)) || (opcode == 8'hDA) || ((opcode == 8'hDB) && (modrm[5:3] == 3'd0)))
++            if (((opcode == 8'hD8) || ((opcode == 8'hD9) && (modrm[5:3] == 3'd0)) || (opcode == 8'hDA) || ((opcode == 8'hDB) && (modrm[5:3] == 3'd0))))
+                 recipe_effective_entry = 12'h9C5;
+         end
+         12'h4E0: begin
+-            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDE) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd0))))
++            if (((modrm[7:6] != 2'b11) && ((opcode == 8'hDE) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd0)))))
+                 recipe_effective_entry = 12'hA2A;
+         end
+         12'h4C1: begin
+-            if (modrm[7:6] == 2'b11)
++            if ((modrm[7:6] == 2'b11))
+                 recipe_effective_entry = 12'h9D1;
+         end
+         12'h53C: begin
+-            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
++            if (p5 && ((modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
++                recipe_effective_entry = 12'hB10;
++            else if (((modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
+                 recipe_effective_entry = 12'h9D3;
+         end
+         12'h4DB: begin
+-            if ((modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || ((opcode == 8'hDD) && (modrm[5:3] == 3'd0)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd5))))
++            if (((modrm[7:6] != 2'b11) && ((opcode == 8'hDC) || ((opcode == 8'hDD) && (modrm[5:3] == 3'd0)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd5)))))
+                 recipe_effective_entry = 12'hA10;
+         end
+         12'h3DA: begin
+-            if ((opcode == 8'hDF) && (modrm[7:3] == 5'b11100))
++            if (((opcode == 8'hDF) && (modrm[7:3] == 5'b11100)))
+                 recipe_effective_entry = 12'hA20;
+         end
+         12'h3BD: begin
+-            if (opcode == 8'h9B)
++            if ((opcode == 8'h9B))
+                 recipe_effective_entry = 12'hA28;
+         end
+         12'h540: begin
+-            if ((modrm[7:6] != 2'b11) && (((opcode == 8'hDD) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd7))))
++            if (((modrm[7:6] != 2'b11) && (((opcode == 8'hDD) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd7)))))
+                 recipe_effective_entry = 12'hA00;
+         end
+         12'h3D9: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)))
+                 recipe_effective_entry = 12'hA18;
+         end
+         12'h4DF: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5)))
+                 recipe_effective_entry = 12'hA25;
+         end
+         12'h544: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3)))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
+                 recipe_effective_entry = 12'hA08;
+         end
+         12'h3F0: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6)))
+                 recipe_effective_entry = 12'hA3E;
+         end
+         12'h45C: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
+                 recipe_effective_entry = 12'hAAE;
+         end
+         12'h3ED: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
+                 recipe_effective_entry = 12'hA30;
+         end
+         12'h459: begin
+-            if ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4))
++            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
+                 recipe_effective_entry = 12'hAA9;
+         end
+         12'h04A: begin
+-            if (modrm[7:6] != 2'b11)
++            if ((modrm[7:6] != 2'b11))
+                 recipe_effective_entry = 12'h9CB;
+         end
+         12'h04E: begin
+-            if ((modrm[7:6] != 2'b11) && ((((opcode == 8'hF6) || (opcode == 8'hF7)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || (((opcode == 8'hFE) || (opcode == 8'hFF)) && ((modrm[5:3] == 3'd0) || (modrm[5:3] == 3'd1)))))
++            if (((modrm[7:6] != 2'b11) && ((((opcode == 8'hF6) || (opcode == 8'hF7)) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))) || (((opcode == 8'hFE) || (opcode == 8'hFF)) && ((modrm[5:3] == 3'd0) || (modrm[5:3] == 3'd1))))))
+                 recipe_effective_entry = 12'h9CE;
+         end
+         12'h0B6: begin
+@@ -103,6 +106,7 @@
+         12'hA2A: recipe_fallback_entry = 12'h4E0;
+         12'h9D1: recipe_fallback_entry = 12'h4C1;
+         12'h9D3: recipe_fallback_entry = 12'h53C;
++        12'hB10: recipe_fallback_entry = 12'h53C;
+         12'hA10: recipe_fallback_entry = 12'h4DB;
+         12'hA20: recipe_fallback_entry = 12'h3DA;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+@@ -126,6 +130,7 @@
+         12'hA2A: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D1: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'h9D3: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB10: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA10: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA20: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -428,6 +433,10 @@
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hB10: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA10: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -38,6 +38,7 @@
+     output logic [31:0] read_now_data,          // ...with this (read_resp follows as usual).
+     output logic        status_now_valid,       // FAST: nothing in flight, status_now is final...
+     output logic [15:0] status_now,             // ...the status word (FNSTSW AX without a command).
++    output logic [15:0] cw_now,                 // ...and the control word (FNSTCW).
+ 
+     input  logic        tx_abort,               // The CPU's store faulted: drop the transfer.
+     input  logic        tx_commit,              // The CPU issued its next instruction.
+@@ -1064,6 +1065,10 @@
+ function automatic logic [4:0] p5_kind_mem(input logic [10:0] fop);
+     if (fop[7:6] == 2'b11)
+         return PK_NONE;
++    // a value store the unit hands over without a command (no operand)
++    if ((((fop[10:8] == 3'b001) || (fop[10:8] == 3'b101)) &&
++         ((fop[5:3] == 3'd2) || (fop[5:3] == 3'd3))) || p5_fop_int_store(fop))
++        return PK_STM;
+     // FADD/FMUL/FSUB/FSUBR with an m32 (D8), i32 (DA), m64 (DC) or i16 (DE)
+     if ((fop[8] == 1'b0) &&
+         ((fop[5:3] == 3'd0) || (fop[5:3] == 3'd1) || (fop[5:3] >= 3'd4)))
+@@ -1414,10 +1419,12 @@
+                           !cmd_valid && !stack_write_a && !stack_write_b &&
+                           !fxch_q_valid;
+ assign status_now = status_word;
++assign cw_now = control_word;
+ assign p5_head_c = FAST && (p5q_count != 3'd0) && !p5_replay_valid && !p5_dreplay &&
+                    core_quiet && !stack_write_a && !stack_write_b && !fxch_q_valid;
+ wire p5_head   = p5_head_c;
+ wire p5_issue  = p5_head && !p5h_wait && p5h_can;
++wire p5_st_push = FAST && p5_issue && (p5h_kind == PK_STM);
+ wire p5_replay = p5_head && !p5h_wait && !p5h_can && !p5_inflight;
+ 
+ // synthesis translate_off
+@@ -1631,6 +1638,12 @@
+     end else if (direct_hi_pending) begin
+         transfer_push_valid = 1'b1;
+         transfer_push_data = {4'hf, direct_m64_hi_r};
++    end else if (p5_st_push) begin
++        // (a store's first word enters the queue as it issues; the core is
++        // quiet, so the queue is empty)
++        transfer_push_valid = 1'b1;
++        transfer_push_data = {(!p5h_st2 && p5h_sti && (p5h_stw == 2'd0)) ? 4'h3 : 4'hf,
++                              p5h_st[31:0]};
+     end else begin
+         transfer_push_valid = (rx_kind != RX_NONE)
+                             ? word_in_valid : tx_produce_valid;
+@@ -2212,12 +2225,14 @@
+                         // status word for a fault as the core has them)
+                         store_status_save <= status_flags;
+                         store_status_saved <= 1'b1;
+-                        tx_state_shift <= {96'h0, p5h_st[63:0]};
++                        // (the first word is in the transfer queue now;
++                        // an m64's second follows as usual)
++                        tx_state_shift <= {128'h0, p5h_st[63:32]};
+                         tx_count <= p5h_st2 ? 2'd2 : 2'd1;
+                         tx_last_be <= (p5h_sti && (p5h_stw == 2'd0)) ? 4'h3 : 4'hf;
+-                        tx_index <= 5'd0;
++                        tx_index <= p5h_st2 ? 5'd1 : 5'd0;
+                         tx_kind <= TX_VALUE;
+-                        tx_generation_done <= 1'b0;
++                        tx_generation_done <= !p5h_st2;
+                         status_flags[9] <= p5h_st[65];
+                         if (p5h_st[64])
+                             status_flags[5] <= 1'b1;
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -118,7 +118,15 @@
+ logic        st_status_r;          // ...FNSTSW AX: the status port, no pointers recorded.
+ // FAST: FNSTSW AX takes control's status word once nothing is in flight
+ // (status_now_valid, the bridge drained), with no command or bridge read.
+-logic        st_sw_r;
++logic        st_sw_r;              // (FNSTCW too, with FAST:)
++logic        st_cw_r;              // ...its control word, not the status word
++logic [15:0] ctl_cw_now;
++// FAST: a value store (FST/FSTP, FIST/FISTP, m16/m32/m64) goes to control's
++// queue through the direct interface, as a load does, without a bridge
++// command; its result is then read as before.
++logic        st_hand_r;
++logic        st_hand_done_r;
++wire         st_hand_valid;
+ logic        ctl_status_now_valid;
+ logic [15:0] ctl_status_now;
+ wire         sw_hit;
+@@ -144,7 +152,7 @@
+ // x87 as it was. The m32 command and result read then overlap the write
+ // check instead of following it.
+ wire         st_early = FAST;
+-wire         st_cmd = direct_st_r && !st_sw_r && (store_go || st_early) && !cancel && !st_word2_r &&
++wire         st_cmd = direct_st_r && !st_sw_r && !st_hand_r && (store_go || st_early) && !cancel && !st_word2_r &&
+                       !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         st_read_req = (st_state == ST_READ);
+ logic        st_read_issued_r;     // The bridge accepted the result read.
+@@ -155,6 +163,9 @@
+ logic        pf_issued_r;          // The bridge accepted the second word's read.
+ logic [31:0] pf_data_r;
+ wire         pf_read_req = (pf_state == PF_READ);
++// (behind every older command, as a direct operand; not in a cancel's clock,
++// as st_cmd)
++assign       st_hand_valid = FAST && st_hand_r && !st_hand_done_r && bridge_drained && !cancel;
+ // (registered state and the store word only, as pf_hit)
+ assign       sw_hit = FAST && direct_st_r && st_sw_r && store_word && (st_state == ST_IDLE) &&
+                       ctl_status_now_valid && bridge_drained;
+@@ -174,7 +185,7 @@
+ // write owns it for its whole store word.)
+ // (st_sel: st_cmd's registered terms and the ROM word, without its cancel
+ // and store_go, which depend on the stall)
+-wire         st_sel = direct_st_r && !st_sw_r && (store_word || st_early) && !st_word2_r &&
++wire         st_sel = direct_st_r && !st_sw_r && !st_hand_r && (store_word || st_early) && !st_word2_r &&
+                       !st_cmd_done_r && (st_state == ST_IDLE || st_state == ST_CMD);
+ wire         dcmd_sel = dcmd_pending_r || st_sel || st_read_req || pf_read_req ||
+                         (direct_rs_r && store_word && !rs_done_r);
+@@ -212,6 +223,15 @@
+ assign direct_cmd_free = !dcmd_pending_r || br_take_cmd;
+ assign direct_save_taken = direct_sv_r;
+ assign direct_restore_taken = direct_rs_r;
++wire   st_go = ENABLE_X87 && direct_candidate && direct_store &&
++               (direct_data32 || direct_status) &&
++               direct_allowed && error_n && (busy_n || queue_safe) &&
++               // (FAST: behind a posted command the store's own
++               // command waits for the bridge in ST_CMD, as a
++               // register form's does; a register form now ends
++               // in a clock, so its command is often still posted)
++               (FAST || !posted_pending) && !dcmd_pending_r &&
++               (st_state == ST_IDLE);
+ wire   rs_go = FAST && ENABLE_X87 && direct_candidate && direct_restore && direct_allowed && direct_data32 &&
+                (st_state == ST_IDLE) && !dcmd_pending_r;
+ // FNSAVE's stream: only the FAST unit, and the 32-bit formats (a stream
+@@ -261,7 +281,8 @@
+     assign req_read_complete = br_read_complete && !dcmd_sel;
+     assign req_rdata = br_rdata;
+     assign store_opr_commit = (st_read_req && br_read_complete) || pf_hit || pf_hit_now || sw_hit;
+-    assign store_opr_data = sw_hit ? {16'h0, ctl_status_now} : pf_hit ? pf_data_r : br_rdata;
++    assign store_opr_data = sw_hit ? {16'h0, st_cw_r ? ctl_cw_now : ctl_status_now} :
++                            pf_hit ? pf_data_r : br_rdata;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+         .req_valid(own_cmd || own_read || own_dwr || (!dcmd_sel && req_valid)),
+@@ -292,7 +313,7 @@
+     x87_control #(.FAST(FAST)) control (
+         .clk(clk), .reset(!reset_n), .tx_abort(tx_abort), .tx_commit(direct_launch),
+         .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+-        .direct_m32_valid(direct_valid || ld64_valid), .direct_m32_fop(direct_fop),
++        .direct_m32_valid(direct_valid || ld64_valid || st_hand_valid), .direct_m32_fop(direct_fop),
+         .direct_m32_data(ld64_valid ? ld64_lo_r : direct_data_r), .direct_m32_ready(direct_ready),
+         .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),
+         .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+@@ -303,6 +324,7 @@
+         .read_resp_data(read_resp_data),
+         .read_now_valid(read_now_valid), .read_now_data(read_now_data),
+         .status_now_valid(ctl_status_now_valid), .status_now(ctl_status_now),
++        .cw_now(ctl_cw_now),
+         .busy_n(ctl_busy_n), .pereq(ctl_pereq), .error_n(error_n),
+         .queue_safe(queue_safe), .debug_state(debug_state), .debug_cw(debug_cw)
+     );
+@@ -327,6 +349,7 @@
+     assign direct_ready = 1'b0;
+     assign ctl_status_now_valid = 1'b0;
+     assign ctl_status_now = 16'h0;
++    assign ctl_cw_now = 16'h0;
+     assign debug_state = 32'h8000_0000;
+     assign debug_cw = 16'hffff;
+ end
+@@ -337,6 +360,9 @@
+         direct_st_r         <= 1'b0;
+         st_status_r         <= 1'b0;
+         st_sw_r             <= 1'b0;
++        st_cw_r             <= 1'b0;
++        st_hand_r           <= 1'b0;
++        st_hand_done_r      <= 1'b0;
+         direct_wait_r       <= 1'b0;
+         direct_ld_r         <= 1'b0;
+         direct_ld64_r       <= 1'b0;
+@@ -382,7 +408,11 @@
+             st_word_seen_r <= 1'b1;
+         case (st_state)
+             ST_IDLE: if (sw_hit) begin
+-                         st_state <= ST_DONE;   // FNSTSW AX's status word
++                         st_state <= ST_DONE;   // FNSTSW AX's status word, FNSTCW's control word
++                     end else if (st_hand_valid && direct_ready) begin
++                         st_state <= ST_READ;   // in control's queue: read the result
++                         st_cmd_done_r <= 1'b1;
++                         st_hand_done_r <= 1'b1;
+                      end else if (st_cmd) begin
+                          st_state <= br_accepted ? ST_READ : ST_CMD;
+                          st_cmd_done_r <= br_accepted;
+@@ -451,20 +481,17 @@
+             st_word_seen_r      <= 1'b0;
+             pf_state            <= PF_IDLE;
+             st_status_r         <= direct_status;
+-            st_sw_r             <= FAST && direct_sw;
++            // (FNSTCW, the other direct_status form, likewise: the control
++            // word once nothing is in flight; it has no side effects)
++            st_sw_r             <= FAST && direct_status;
++            st_cw_r             <= FAST && direct_status && !direct_sw;
++            st_hand_r           <= FAST && st_go && !direct_status && queue_safe;
++            st_hand_done_r      <= 1'b0;
+             // busy_n covers a posted command (see gen_x87); a register form's
+             // is accepted before its instruction retires
+             direct_wait_r       <= ENABLE_X87 && direct_candidate && direct_wait &&
+                                  direct_allowed && error_n && busy_n && !dcmd_pending_r;
+-            direct_st_r         <= sv_go || ENABLE_X87 && direct_candidate && direct_store &&
+-                                 (direct_data32 || direct_status) &&
+-                                 direct_allowed && error_n && (busy_n || queue_safe) &&
+-                                 // (FAST: behind a posted command the store's own
+-                                 // command waits for the bridge in ST_CMD, as a
+-                                 // register form's does; a register form now ends
+-                                 // in a clock, so its command is often still posted)
+-                                 (FAST || !posted_pending) && !dcmd_pending_r &&
+-                                 (st_state == ST_IDLE);
++            direct_st_r         <= sv_go || st_go;
+             direct_reg_r        <= direct_reg_go;
+             dcmd_pending_r      <= direct_reg_go;
+             direct_issued_r     <= 1'b0;
+@@ -496,6 +523,7 @@
+ 
+         if (cancel) begin
+             direct_st_r         <= 1'b0;
++            st_hand_r           <= 1'b0;
+             direct_wait_r       <= 1'b0;
+             direct_ld_r         <= 1'b0;
+             direct_ld64_r       <= 1'b0;
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2569,11 +2569,11 @@
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFD2FFF
+-1FFFFFFFCA
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+ 1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFFFFD6
+@@ -2585,11 +2585,11 @@
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FFFFD2FFF
+-1FFFFFFFCA
+ 1FF1FFFF3F
+ 1FFFFFF8DA
+ 1FFFFFFF3F
+ 1FFFFFFFFF
++1FFFFFFFFF
+ 1FFFFFFF3F
+ 1FFFFFFF3F
+ 1FF1FFFF3F
+@@ -2830,11 +2830,11 @@
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FFFFFFF3F
++1FF1FFFF3F
++1FFFFFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/pla_entry_rom_p5.hex b/pla_entry_rom_p5.hex
+new file mode 100644
+--- /dev/null
++++ b/pla_entry_rom_p5.hex
+@@ -0,0 +1,1024 @@
++0000000000000000000000
++0000800001f0000800001f
++0000000000000000000000
++0000800001f0000800001f
++0000000000000000000000
++0000840002100008400021
++0000000000000000000000
++0000840002100008400021
++0000040000100000400001
++0000880001f0000880001f
++0000040000100000400001
++0000880001f0000880001f
++0000040000100000400001
++00008c0001f00008c0001f
++0000040000100000400001
++00008c0001f00008c0001f
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++000370000dc000370000dc
++58826d6209b58826d6209b
++000370000dc000370000dc
++00c29c030a700c29c030a7
++0020ac0082b0020ac0082b
++00c29c030a700c29c030a7
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0000280000a0000280000a
++0000000000000000000000
++0000280000a0000280000a
++0000000000000000000000
++0000280000a0000280000a
++0000000000000000000000
++0000280000a0000280000a
++0000040000100000400001
++00002c0000b00002c0000b
++0000040000100000400001
++00002c0000b00002c0000b
++0000040000100000400001
++00002c0000b00002c0000b
++0000040000100000400001
++00002c0000b00002c0000b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++00c288030a200c288030a2
++0020ac0082b0020ac0082b
++00c288030a200c288030a2
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++58826d6209b58826d6209b
++0020ac0082b0020ac0082b
++00c29c030a700c29c030a7
++0020ac0082b0020ac0082b
++00c29c030a700c29c030a7
++0020ac0082b0020ac0082b
++0000000000000000000000
++0000cc000330000cc00033
++0000000000000000000000
++0000cc000330000cc00033
++0000000000000000000000
++0000d4000350000d400035
++0000000000000000000000
++0000d4000350000d400035
++0000040000100000400001
++0000c8000320000c800032
++0000040000100000400001
++0000c8000320000c800032
++0000040000100000400001
++0000d0000340000d000034
++0000040000100000400001
++0000d0000340000d000034
++50008d4002350008d40023
++00005c0001700005c00017
++50008d4002350008d40023
++00005c0001700005c00017
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++0000000000000000000000
++0000480001200004800012
++0000000000000000000000
++0000480001200004800012
++00062c0018b00062c0018b
++0020ac0082b0020ac0082b
++00062c0018b00062c0018b
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++00062c0018b00062c0018b
++0020ac0082b0020ac0082b
++00062c0018b00062c0018b
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++0000040000100000400001
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++50008d4002350008d40023
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++00061c0018700061c00187
++0020ac0082b0020ac0082b
++00061c0018700061c00187
++0020ac0082b0020ac0082b
++0000100000400001000004
++0020ac0082b0020ac0082b
++0000100000400001000004
++0020ac0082b0020ac0082b
++0000100000400001000004
++0020ac0082b0020ac0082b
++0000100000400001000004
++0020ac0082b0020ac0082b
++0000140000500001400005
++0020ac0082b0020ac0082b
++0000140000500001400005
++0020ac0082b0020ac0082b
++0000140000500001400005
++0020ac0082b0020ac0082b
++0000140000500001400005
++0020ac0082b0020ac0082b
++300094c0025300094c0025
++0020ac0082b0020ac0082b
++300094c0025300094c0025
++0020ac0082b0020ac0082b
++300094c0025300094c0025
++0020ac0082b0020ac0082b
++300094c0025300094c0025
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++00061c0018700061c00187
++0020ac0082b0020ac0082b
++00061c0018700061c00187
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++5c8219720865c821972086
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++90c27e4309f90c27e4309f
++0020ac0082b0020ac0082b
++0002200008800022000088
++0020ac0082b0020ac0082b
++0002200008800022000088
++0020ac0082b0020ac0082b
++00c25c0309700c24403091
++0020ac0082b0020ac0082b
++00c25c0309700c24403091
++0020ac0082b0020ac0082b
++0000ec0003b0000ec0003b
++0020ac0082b0020ac0082b
++0000ec0003b0000ec0003b
++0020ac0082b0020ac0082b
++00004c0001f00004c0001f
++0020ac0082b0020ac0082b
++00004c0001f00004c0001f
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++5882756209d5882756209d
++0020ac0082b0020ac0082b
++5882756209d5882756209d
++0020ac0082b0020ac0082b
++0000240000900002400009
++0020ac0082b0020ac0082b
++0000240000900002400009
++0020ac0082b0020ac0082b
++5882756209d5882756209d
++0020ac0082b0020ac0082b
++5882756209d5882756209d
++0020ac0082b0020ac0082b
++0000240000900002400009
++0020ac0082b0020ac0082b
++0000240000900002400009
++0020ac0082b0020ac0082b
++0009fc002810009fc00281
++0020ac0082b0020ac0082b
++000a280028b000a280028b
++0020ac0082b0020ac0082b
++0009fc002810009fc00281
++0020ac0082b0020ac0082b
++000a280028b000a280028b
++0020ac0082b0020ac0082b
++000a9c002a9000a9c002a9
++0020ac0082b0020ac0082b
++000ac4002b2000ac4002b2
++0020ac0082b0020ac0082b
++000a9c002a9000a9c002a9
++0020ac0082b0020ac0082b
++000ac4002b2000ac4002b2
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++700195c0065700195c0065
++0020ac0082b0020ac0082b
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++0000180000600001800006
++700195c0065700195c0065
++00001c0000700001c00007
++700195c0065700195c0065
++00001c0000700001c00007
++700195c0065700195c0065
++00001c0000700001c00007
++700195c0065700195c0065
++00001c0000700001c00007
++700195c0065700195c0065
++0000200000800002000008
++700195c0065700195c0065
++0000200000800002000008
++700195c0065700195c0065
++0000200000800002000008
++700195c0065700195c0065
++0000200000800002000008
++700195c0065700195c0065
++0000280000a0000280000a
++700195c0065700195c0065
++0000280000a0000280000a
++700195c0065700195c0065
++0000280000a0000280000a
++700195c0065700195c0065
++0000280000a0000280000a
++700195c0065700195c0065
++00002c0000b00002c0000b
++700195c0065700195c0065
++00002c0000b00002c0000b
++700195c0065700195c0065
++00002c0000b00002c0000b
++700195c0065700195c0065
++00002c0000b00002c0000b
++700195c0065700195c0065
++0000340000d0000340000d
++700195c0065700195c0065
++0000340000d0000340000d
++700195c0065700195c0065
++0000e0000380000e000038
++700195c0065700195c0065
++0000e0000380000e000038
++700195c0065700195c0065
++0000380000c0000380000c
++700195c0065700195c0065
++0000380000c0000380000c
++700195c0065700195c0065
++0000400001000004000010
++700195c0065700195c0065
++0000400001000004000010
++700195c0065700195c0065
++2c2724b09c92c2724b09c9
++0000b40002d0000b40002d
++2c2724b09c92c2724b09c9
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++0002d8000b60002d8000b6
++0000b40002d0000b40002d
++9407c2501f09407a2501e8
++0000b40002d0000b40002d
++9407c2501f09407a2501e8
++0000b40002d0000b40002d
++000798001e6000798001e6
++0000b40002d0000b40002d
++000798001e6000798001e6
++0000b40002d0000b40002d
++008b58022d6008b58022d6
++0000b40002d0000b40002d
++008b58022d6008b58022d6
++0000b40002d0000b40002d
++2428a090a282428a090a28
++0000b40002d0000b40002d
++2428a090a282428a090a28
++0000b40002d0000b40002d
++009fc8027f9009fc8027f9
++0000b40002d0000b40002d
++009fc8027f9009fc8027f9
++0000b40002d0000b40002d
++00e00c037fb00e00c037fb
++0000b40002d0000b40002d
++00e00c037fb00e00c037fb
++0000b40002d0000b40002d
++000364000d9000364000d9
++0000b40002d0000b40002d
++000364000d9000364000d9
++0000b40002d0000b40002d
++00035c000d700035c000d7
++0000b40002d0000b40002d
++00035c000d700035c000d7
++0000b40002d0000b40002d
++8c4066310198c406631019
++14826c5209b14826c5209b
++8c4066310198c406631019
++14826c5209b14826c5209b
++8c4066310198c406631019
++00c29c030a700c29c030a7
++8c4066310198c406631019
++00c29c030a700c29c030a7
++40404d0101340404d01013
++0020ac0082b0020ac0082b
++40404d0101340404d01013
++0020ac0082b0020ac0082b
++40404d0101340404d01013
++00006c0001b00006c0001b
++40404d0101340404d01013
++00006c0001b00006c0001b
++0008440021100084400211
++0000980002600009800026
++0007e0001f80007e0001f8
++0000980002600009800026
++0008440021100084400211
++00009c0002700009c00027
++0007e0001f80007e0001f8
++00009c0002700009c00027
++0008ac0022b0008ac0022b
++0000940002500009400025
++0008600021800086000218
++0000940002500009400025
++0008ac0022b0008ac0022b
++0000900002400009000024
++0008600021800086000218
++0000900002400009000024
++300094c0025300094c0025
++14826c5209b14826c5209b
++300094c0025300094c0025
++14826c5209b14826c5209b
++300094c0025300094c0025
++00c29c030a700c29c030a7
++300094c0025300094c0025
++00c29c030a700c29c030a7
++0009b80026e0009b80026e
++0020ac0082b0020ac0082b
++00098c0026300098c00263
++0020ac0082b0020ac0082b
++0009b80026e0009b80026e
++0000740001d0000740001d
++00098c0026300098c00263
++0000740001d0000740001d
++0009680025a0009680025a
++0000980002600009800026
++0009380024e0009380024e
++0000980002600009800026
++0009680025a0009680025a
++00009c0002700009c00027
++0009380024e0009380024e
++00009c0002700009c00027
++00091c0024700091c00247
++0020ac0082b0020ac0082b
++0008d4002350008d400235
++0020ac0082b0020ac0082b
++00091c0024700091c00247
++00000c0000300000c00003
++0008d4002350008d400235
++00000c0000300000c00003
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0000f00003c0000f00003c
++4400151000544001510005
++0000f00003c0000f00003c
++4400151000544001510005
++0000740001d0000740001d
++4400151000544001510005
++0000740001d0000740001d
++4400151000544001510005
++0000780001e0000780001e
++4400151000544001510005
++0000780001e0000780001e
++4400151000544001510005
++0000780001e0000780001e
++4400151000544001510005
++0000780001e0000780001e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0020ac0082b0020ac0082b
++4400151000544001510005
++0000700001c0000700001c
++4400151000544001510005
++0000700001c0000700001c
++4400151000544001510005
++0000740001d0000740001d
++4400151000544001510005
++0000740001d0000740001d
++4400151000544001510005
++0000c0000300000c000030
++4400151000544001510005
++0000c0000300000c000030
++4400151000544001510005
++0000c4000310000c400031
++4400151000544001510005
++0000c4000310000c400031
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++4400151000544001510005
++0000bc0002f0000b80002e
++0000600001800006000018
++0020ac0082b0020ac0082b
++0000600001800006000018
++0020ac0082b0020ac0082b
++0000600001800006000018
++0020ac0082b0020ac0082b
++0000600001800006000018
++0020ac0082b0020ac0082b
++64c1c99307264c1c993072
++0020ac0082b0020ac0082b
++64c1c99307264c1c993072
++0020ac0082b0020ac0082b
++64c1c99307264c1c993072
++0020ac0082b0020ac0082b
++64c1c99307264c1c993072
++0020ac0082b0020ac0082b
++0000e4000390000e400039
++0020ac0082b0020ac0082b
++0000e4000390000e400039
++0020ac0082b0020ac0082b
++0000e80003a0000e80003a
++0020ac0082b0020ac0082b
++0000e80003a0000e80003a
++0020ac0082b0020ac0082b
++0000440001100004400011
++0020ac0082b0020ac0082b
++0000440001100004400011
++0020ac0082b0020ac0082b
++0000440001100004400011
++0020ac0082b0020ac0082b
++0000440001100004400011
++0020ac0082b0020ac0082b
++008c2002308008c1002304
++0020ac0082b0020ac0082b
++008c2002308008c1002304
++0020ac0082b0020ac0082b
++000c8c00323000c7c0031f
++0020ac0082b0020ac0082b
++000c8c00323000c7c0031f
++0020ac0082b0020ac0082b
++00cbf0032fc00cbf0032fc
++0020ac0082b0020ac0082b
++00cbf0032fc00cbf0032fc
++0020ac0082b0020ac0082b
++00cbf0032fc00cbf0032fc
++0020ac0082b0020ac0082b
++00cbf0032fc00cbf0032fc
++0020ac0082b0020ac0082b
++0020580081600205800816
++0020ac0082b0020ac0082b
++0020580081600205800816
++0020ac0082b0020ac0082b
++002020007fd002020007fd
++0020ac0082b0020ac0082b
++002020007fd002020007fd
++0020ac0082b0020ac0082b
++00209c0082700209c00827
++0020ac0082b0020ac0082b
++00209c0082700209c00827
++0020ac0082b0020ac0082b
++00d9cc037ff00d9cc037ff
++0020ac0082b0020ac0082b
++00d9cc037ff00d9cc037ff
++0020ac0082b0020ac0082b
++0000640001900006400019
++0020ac0082b0020ac0082b
++0000640001900006400019
++0020ac0082b0020ac0082b
++0000640001900006400019
++0020ac0082b0020ac0082b
++0000640001900006400019
++0020ac0082b0020ac0082b
++0000680001a0000680001a
++0020ac0082b0020ac0082b
++0000680001a0000680001a
++0020ac0082b0020ac0082b
++0000680001a0000680001a
++0020ac0082b0020ac0082b
++0000680001a0000680001a
++0020ac0082b0020ac0082b
++00063c0018f00063c0018f
++0020ac0082b0020ac0082b
++00063c0018f00063c0018f
++0020ac0082b0020ac0082b
++0006640019900066400199
++0020ac0082b0020ac0082b
++0006640019900066400199
++0020ac0082b0020ac0082b
++000384000e1000384000e1
++0020ac0082b0020ac0082b
++000384000e1000384000e1
++0020ac0082b0020ac0082b
++00097c0025f00097c0025f
++0020ac0082b0020ac0082b
++00097c0025f00097c0025f
++0020ac0082b0020ac0082b
++0000a0000280000a000028
++0020ac0082b0020ac0082b
++0000a0000280000a000028
++0020ac0082b0020ac0082b
++0000ac0002b0000ac0002b
++0020ac0082b0020ac0082b
++0000ac0002b0000ac0002b
++0020ac0082b0020ac0082b
++0000a0000280000a000028
++0020ac0082b0020ac0082b
++0000a0000280000a000028
++0020ac0082b0020ac0082b
++0000dc000370000dc00037
++0020ac0082b0020ac0082b
++0000dc000370000dc00037
++0020ac0082b0020ac0082b
++0000d8000360000d800036
++0020ac0082b0020ac0082b
++0000d8000360000d800036
++0020ac0082b0020ac0082b
++0000a80002a0000a80002a
++0020ac0082b0020ac0082b
++0000a80002a0000a80002a
++0020ac0082b0020ac0082b
++0000a4000290000a400029
++0020ac0082b0020ac0082b
++0000a4000290000a400029
++0020ac0082b0020ac0082b
++0000b00002c0000b00002c
++0020ac0082b0020ac0082b
++0000b00002c0000b00002c
++0020ac0082b0020ac0082b
++00017c0005f00017c0005f
++0020ac0082b0020ac0082b
++00017c0005f00017c0005f
++0020ac0082b0020ac0082b
++00017c0005f00017c0005f
++0020ac0082b0020ac0082b
++00017c0005f00017c0005f
++0020ac0082b0020ac0082b
++00015c0005700015c00057
++0020ac0082b0020ac0082b
++00015c0005700015c00057
++0020ac0082b0020ac0082b
++0001440005100014400051
++0020ac0082b0020ac0082b
++0001440005100014400051
++0020ac0082b0020ac0082b
++0009c8002720009c800272
++0020ac0082b0020ac0082b
++0009c8002720009c800272
++0020ac0082b0020ac0082b
++0009c8002720009c800272
++0020ac0082b0020ac0082b
++0009c8002720009c800272
++0020ac0082b0020ac0082b
++000a6c0029b000a6c0029b
++0020ac0082b0020ac0082b
++000a6c0029b000a6c0029b
++0020ac0082b0020ac0082b
++000a6c0029b000a6c0029b
++0020ac0082b0020ac0082b
++000a6c0029b000a6c0029b
++0020ac0082b0020ac0082b
++9c81d6720756881d5a2075
++0020ac0082b0020ac0082b
++9c81d6720756881d5a2075
++0020ac0082b0020ac0082b
++6001a98006a6001a98006a
++0020ac0082b0020ac0082b
++6001a98006a6001a98006a
++0020ac0082b0020ac0082b
++000b94002e5000b94002e5
++0020ac0082b0020ac0082b
++000b94002e5000b94002e5
++0020ac0082b0020ac0082b
++6001a98006a6001a98006a
++0020ac0082b0020ac0082b
++6001a98006a6001a98006a
++0020ac0082b0020ac0082b
++0009e4002790009e400279
++0020ac0082b0020ac0082b
++0009e4002790009e400279
++0020ac0082b0020ac0082b
++0009e4002790009e400279
++0020ac0082b0020ac0082b
++0009e4002790009e400279
++0020ac0082b0020ac0082b
++000a84002a1000a84002a1
++0020ac0082b0020ac0082b
++000a84002a1000a84002a1
++0020ac0082b0020ac0082b
++000a84002a1000a84002a1
++0020ac0082b0020ac0082b
++000a84002a1000a84002a1
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0024f00093c0024f00093c
++0020ac0082b0020ac0082b
++0024f00093c0024f00093c
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++0000000000000000000000
++0020ac0082b0020ac0082b
++000c9c00327000c9c00327
++0020ac0082b0020ac0082b
++000c9c00327000c9c00327
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++0000580001600005800016
++0020ac0082b0020ac0082b
++0000580001600005800016
++0020ac0082b0020ac0082b
++0000580001600005800016
++0020ac0082b0020ac0082b
++0000580001600005800016
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fdc007f7001fdc007f7
++0020ac0082b0020ac0082b
++001fdc007f7001fdc007f7
++0020ac0082b0020ac0082b
++001fdc007f7001fdc007f7
++0020ac0082b0020ac0082b
++001fdc007f7001fdc007f7
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++001fbc007ef001fbc007ef
++0020ac0082b0020ac0082b
++0000500001400005000014
++0020ac0082b0020ac0082b
++0000500001400005000014
++0020ac0082b0020ac0082b
++0000540001500005400015
++0020ac0082b0020ac0082b
++0000540001500005400015
++0020ac0082b0020ac0082b
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+new file mode 100644
+--- /dev/null
++++ b/pla_group_entry_p5.hex
+@@ -0,0 +1,1024 @@
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++1a672c699cb1a672c699cb
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++5400755001d5400755001d
++78409de102778409de1027
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++0006cc001b30006cc001b3
++0046f4011bd0046f4011bd
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++34007cd001f34007cd001f
++6c40b1b102c6c40b1b102c
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++50008d4002350008d40023
++7640e5d90397640e5d9039
++300094c0025300094c0025
++6c40c5b10316c40c5b1031
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++34007cd001f34007cd001f
++6c40d5b10356c40d5b1035
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++0002d8000b60002d8000b6
++0242c4090b10242c4090b1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++000710001c4000710001c4
++004704011c1004704011c1
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++40404d0101340404d01013
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++48000d2000348000d20003
++8c4066310198c406631019
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++00001c0000700001c00007
++00405c0101700405c01017
++00001c0000700001c00007
++00405c0101700405c01017
++00001c0000700001c00007
++00405c0101700405c01017
++00001c0000700001c00007
++00405c0101700405c01017
++00001c0000700001c00007
++00405c0101700405c01017
++00001c0000700001c00007
++00405c0101700405c01017
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0016000000900160000009
++00403c0100f00403c0100f
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0016140000900161400009
++00402c0100b00402c0100b
++0016000000900160000009
++00403c0100f00403c0100f
++0016000000900160000009
++00403c0100f00403c0100f
++0016000000900160000009
++00403c0100f00403c0100f
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++14c27c5309f14c27c5309f
++00c2b0030ac00c2b0030ac
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++4400151000544001510005
++3c4054f10153c4054f1015
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++000e4400391000e4400391
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++001ad80082b001ad80082b
++005aa80082b005aa80082b
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++0081e4020790081e402079
++0041f00107c0041f00107c
++0020ac0082b0020ac0082b
++004b68012da004b68012da
++0001b40006d0001b40006d
++0041bc0106f0041bc0106f
++0020ac0082b0020ac0082b
++004bd4012f5004bd4012f5
++1482185208614821852086
++0042040108100420401081
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++300094c0025300094c0025
++6c40c5b10316c40c5b1031
++0800942002508009420025
++0c40c4310310c40c431031
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++4c0085300214c008530021
++1a6738699ce1a6738699ce
++000694001a5000694001a5
++0046bc011af0046bc011af
++000694001a5000694001a5
++0046bc011af0046bc011af
++00071c001c700071c001c7
++00473c011cf00473c011cf
++00074c001d300074c001d3
++004784011e1004784011e1
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++000ed8003b6000ed8003b6
++7c03e5f00f97c03e5f00f9
++0044780111e0044780111e
++7c03e5f00f97c03e5f00f9
++0044780111e0044780111e
++000394000e5000394000e5
++0044200110800442001108
++000394000e5000394000e5
++0044200110800442001108
++7c03e5f00f97c03e5f00f9
++0044780111e0044780111e
++7c03e5f00f97c03e5f00f9
++0044780111e0044780111e
++0803e4200f90803e4200f9
++0044780111e0044780111e
++7c03e5f00f97c03e5f00f9
++0044780111e0044780111e
++7c0415f01057c0415f0105
++0044a80112a0044a80112a
++7c0415f01057c0415f0105
++0044a80112a0044a80112a
++0804142010508041420105
++0044a80112a0044a80112a
++0804142010508041420105
++0044a80112a0044a80112a
++7c0415f01057c0415f0105
++0044a80112a0044a80112a
++7c0415f01057c0415f0105
++0044a80112a0044a80112a
++0804142010508041420105
++0044a80112a0044a80112a
++7c0415f01057c0415f0105
++0044a80112a0044a80112a
++8003fe000ff8003fe000ff
++0044b40112d0044b40112d
++8003fe000ff8003fe000ff
++0044b40112d0044b40112d
++0003a4000e90003a4000e9
++0044300110c0044300110c
++0003a4000e90003a4000e9
++0044300110c0044300110c
++8003fe000ff8003fe000ff
++0044b40112d0044b40112d
++8003fe000ff8003fe000ff
++0044b40112d0044b40112d
++0803fc200ff0803fc200ff
++0044b40112d0044b40112d
++8003fe000ff8003fe000ff
++0044b40112d0044b40112d
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0004c4001310004c400131
++0044d0011340044d001134
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0004fc0013f0004fc0013f
++0045080114200450801142
++0005680015a0005680015a
++0245800916002458009160
++0005680015a0005680015a
++0245800916002458009160
++0005680015a0005680015a
++0245800916002458009160
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++00051c0014700051c00147
++0245340914d0245340914d
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0020ac0082b0020ac0082b
++004340010d0004340010d0
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++001b880082b001b880082b
++005b800082b005b800082b
++001b3c0082b001b3c0082b
++005b340082b005b340082b
++001b580082b001b580082b
++005b440082b005b440082b
++001b0c0082b001b0c0082b
++005af80082b005af80082b
++001c0c0082b001c0c0082b
++005c000082b005c000082b
++001c240082b001c240082b
++005c180082b005c180082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000d0000340000d0000340
++0020ac0082b0020ac0082b
++000cf40033d000cf40033d
++0020ac0082b0020ac0082b
++004cc801332004cc801332
++0020ac0082b0020ac0082b
++004cb80132e004cb80132e
++000d6000358000d6000358
++004d680135a004d680135a
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000d380034e000d380034e
++004d2401349004d2401349
++0020ac0082b0020ac0082b
++04271c109c704271c109c7
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001b9c0082b001b9c0082b
++005b900082b005b900082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++001bb00082b001bb00082b
++005ba80082b005ba80082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++8403f2100fc8403f2100fc
++0044900112400449001124
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++88040a2010288040a20102
++0044bc0112f0044bc0112f
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++001304004c1001304004c1
++1c2744709d11c2744709d1
++20680081a0020680081a00
++1c2744709d11c2744709d1
++20680081a0020680081a00
++1c2744709d11c2744709d1
++206ab881aae206ab881aae
++1c2744709d11c2744709d1
++001304004c1001304004c1
++1c2744709d11c2744709d1
++2068f881a3e2068f881a3e
++1c2744709d11c2744709d1
++000f64003d9000f64003d9
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++001304004c1001304004c1
++1c2744709d11c2744709d1
++206c4081b10206c4081b10
++1c2744709d11c2744709d1
++206c4081b10206c4081b10
++1c2744709d11c2744709d1
++206aa481aa9206aa481aa9
++1c2744709d11c2744709d1
++286894a1a25286894a1a25
++1c2744709d11c2744709d1
++2068c081a302068c081a30
++1c2744709d11c2744709d1
++20286080a1820286080a18
++1c2744709d11c2744709d1
++2868a8a1a2a2868a8a1a2a
++1c2744709d11c2744709d1
++001304004c1001304004c1
++1c2744709d11c2744709d1
++20682081a0820682081a08
++1c2744709d11c2744709d1
++20682081a0820682081a08
++20288080a2020288080a20
++00534c014d300534c014d3
++000f68003da000f68003da
++20684081a1020684081a10
++000f68003da000f68003da
++0054e0015380054e001538
++000f68003da000f68003da
++20680081a0020680081a00
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++0000f40003d0000f40003d
++00410c0104300410c01043
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++9407c2501f09407a2501e8
++9847ce611f39847ae611eb
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0000000000000000000000
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005a0001680005a000168
++0045dc011770045dc01177
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++0005e80017a0005e80017a
++0046100118400461001184
++000d700035c000d700035c
++000d700035c000d700035c
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000da000368000da000368
++000da000368000da000368
++000db00036c000db00036c
++000db00036c000db00036c
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000dc400371000dc400371
++000dc400371000dc400371
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000ddc00377000ddc00377
++000ddc00377000ddc00377
++000de400379000de400379
++000de400379000de400379
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++0020ac0082b0020ac0082b
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000e280038a000e280038a
++000dec0037b000dec0037b
++000dec0037b000dec0037b
++000dfc0037f000dfc0037f
++000dfc0037f000dfc0037f
++000dec0037b000dec0037b
++000dec0037b000dec0037b
++000dfc0037f000dfc0037f
++000dfc0037f000dfc0037f
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000eb8003ae000eb8003ae
++000e98003a6000e98003a6
++000e98003a6000e98003a6
++000ea8003aa000ea8003aa
++000ea8003aa000ea8003aa
++000e98003a6000e98003a6
++000e98003a6000e98003a6
++000ea8003aa000ea8003aa
++000ea8003aa000ea8003aa
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++1c2744709d11c2744709d1
++20684081a1020684081a10
++000f34003cd000f34003cd
++286714a19c5286714a19c5
++000f34003cd000f34003cd
++001304004c1001304004c1
++000f34003cd000f34003cd
++206c4081b10206c4081b10
++000f34003cd000f34003cd
++206c4081b10206c4081b10
++000f34003cd000f34003cd
++001304004c1001304004c1
++000f34003cd000f34003cd
++00534c014d300534c014d3
++000f34003cd000f34003cd
++0000000000000000000000
++000f34003cd000f34003cd
++0054e0015380054e001538
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++3842e4e10b93842e4e10b9
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++004308010c2004308010c2
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0042ec010bb0042ec010bb
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++0060600181800606001818
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++0020ac0082b0020ac0082b
++004324010c9004324010c9
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++08008c2002308008c20023
++1240e4490391240e449039
++0800942002508009420025
++0c40c4310310c40c431031
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++48000d2000348000d20003
++0c4064310190c406431019
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5
++1c2744709d11c2744709d1
++286714a19c5286714a19c5

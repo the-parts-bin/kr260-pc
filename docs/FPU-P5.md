@@ -668,6 +668,45 @@ restores, depend on that), then its result goes back through a bridge
 read; taking it straight from the unit, as FNSTSW AX now does, is the
 remaining step.
 
+Stores handed to the unit, and the P5's own decode ROMs (patches 0057,
+0058). A value store no longer posts its FOP through the bridge: the unit
+hands it to control's queue through the direct interface the cycle after
+issue, as a load's operand. Its first result word enters the transfer
+queue as it issues, so the result reaches the store word three clocks
+after issue instead of five. FNSTCW takes the control word without a
+command, as FNSTSW AX takes the status word. The m16 store and FNSTCW
+overlays lose their write check, as the m64 one had: a store's pop
+commits at the next issue, and a faulting write drops the transfer.
+
+The m32 store overlay is shared with the 486, whose unit posts the command
+after that check. So the decode ROMs now have a P5 twin
+(pla_entry_rom_p5.hex, pla_group_entry_p5.hex): an overlay marked p5 in
+ucode_optimize.py wins over the shared one for its source entry in the
+P5's images only, and decoder.sv reads them when P5 is set. The P5's m32
+store overlay (B10-B14) has no write check. The 486's images are
+unchanged.
+
+| Instruction | Before | After |
+|---|---|---|
+| FST m32, FIST m32 | 7 | 5 |
+| FLD ST + FSTP m32 / FISTP m16, m32 | 10.9 | 9.9 |
+| FLD ST + FSTP m64 / FISTP m64 | 13.9 | 12.9 |
+| FNSTCW | 8 | 6 |
+| _ftol (MSVC) | 35 | 32 |
+
+A store behind a load or copy still waits for that writeback: the unit
+issues a store only when nothing is in flight (its C1, PE and the status a
+faulting write restores are in order that way). Moving the store's flag
+update into the delay line would lift that. Loads stay at about four
+clocks: the operand is registered a clock before the retire, and taking
+it straight from the data cache would put its hit logic in the core's
+stall path.
+
+Patch 0057 keeps the bridge's take_cmd as a net of its own: synthesis had
+mapped direct_stall's term onto a LUT shared with the acceptance of a
+store's command, which has the cancel in it, a combinational loop the
+logic does not have (LUTLP-1 after 0053).
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486

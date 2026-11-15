@@ -703,7 +703,8 @@ at386: obj/at386/Vtb_at $(FONT) $(VGABIOS)
 Z486     := $(CACHE)/z486
 Z486_RTL = $(addprefix $(Z486)/,$(filter-out boards/%,$(shell cat $(Z486)/boards/common/rtl_sources.f 2>/dev/null))) \
 	$(ROOT)/machines/at/z386_atbus.sv
-Z486_ROMS = $(Z486)/ucode.hex $(Z486)/pla_entry_rom.hex $(Z486)/pla_group_entry.hex $(Z486)/x87/x87_ucode.mem
+Z486_ROMS = $(Z486)/ucode.hex $(Z486)/pla_entry_rom.hex $(Z486)/pla_group_entry.hex \
+	    $(Z486)/pla_entry_rom_p5.hex $(Z486)/pla_group_entry_p5.hex $(Z486)/x87/x87_ucode.mem
 AT486_BIOS ?= $(abspath $(ROOT)/roms/pc/at-phoenix-a286-101.rom)
 AT486_MS ?= 20000
 $(Z486)/boards/common/rtl_sources.f:

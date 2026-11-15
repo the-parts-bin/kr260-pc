@@ -1,0 +1,26 @@
+x87: keep the bridge's take_cmd out of shared logic
+
+The pci-voodoo build after patch 0053 failed with a combinational loop
+(LUTLP-1): synthesis computed direct_stall's (dcmd_pending_r &&
+!br_take_cmd) from a LUT it shared with the bridge's acceptance of
+own_cmd = dcmd_pending_r | st_cmd. st_cmd has the cancel in it, and the
+cancel depends on the stall (q_flush, uc_exec_writeback, the fast store),
+so the netlist had a loop that the logic has not: with dcmd_pending_r set,
+own_cmd is 1 whatever the cancel. Patch 0053's st_sw_r filled st_cmd's
+LUT6 and changed the mapping. A keep attribute on br_take_cmd makes it a
+net of its own, from the bridge's registered state only. Verilator sees
+no loop either way, and simulation is unchanged.
+
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -94,6 +94,10 @@
+ assign       bridge_drained = !posted_pending && !dcmd_pending_r;
+ logic        br_accepted, br_complete;
+ logic        br_idle;              // Registered: a request now is accepted now.
++// (kept: the bridge's registered state only; unkept, synthesis shared its
++// LUT with the acceptance of st_cmd, which has the cancel in it, and that
++// made a structural loop through direct_stall and the cancel)
++(* keep = "true" *)
+ logic        br_take_cmd;          // ...or a direct command (FAST: chained behind a dispatching write).
+ logic        br_read_complete;
+ logic [31:0] br_rdata;
