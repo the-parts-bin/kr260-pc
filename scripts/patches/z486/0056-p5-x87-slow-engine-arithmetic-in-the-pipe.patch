@@ -1,0 +1,176 @@
+p5 x87: the slow engine's adds and multiplies in the unit's pipe
+
+Patch 0041 turned off the executor's own FAST add and multiply pipelines
+(the unit had its pipe; they were the build's worst path), which also
+slowed everything the slow engine builds from them: the transcendental
+programs, FPREM, FSCALE. The executor's start now hands an add, subtract
+or multiply to x87_p5_pipe when the pipe can take it (two operands normal
+or zero, a result in range: p5_pipe_class, p5_range_ok), with the
+precision and rounding the executor would get (the programs' internal 53
+bits, round to nearest). The pipe computes what those pipelines computed,
+and is idle whenever control's core runs a command (the unit issues only
+while the core is quiet); its operations are tagged (tag_in 1) to tell
+them from the unit's. The result returns as the executor's would: done
+three clocks after the start, commit REPLACE_ST0, PE and C1, no other
+flag (the executor's outputs are exe_*, and v2_exec_* the mux).
+
+Clocks (x87_ops_timing): FSIN 690 -> 491, FCOS 698 -> 499, FPTAN 757 ->
+558, FPATAN 412 -> 389. The rest of a transcendental's time is its
+program's sequencing (decode, two operand reads, issue and a wait for each
+of about 48 dependent operations); interleaving the independent sine and
+cosine polynomials in the pipe would be the next step.
+
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -320,6 +320,17 @@
+ logic                logexp_normal_sticky;
+ x87_reg_t             logexp_result;
+ logic   [7:0] v2_exec_uaddr;
++// the executor's own outputs (v2_exec_* add the P5 pipe's, for the shim below)
++logic         exe_busy, exe_done, exe_invalid, exe_inexact, exe_divide_by_zero, exe_overflow;
++logic         exe_underflow, exe_denormal_operand, exe_range_incomplete, exe_rounded_up;
++logic         exe_compare_unordered, exe_compare_less, exe_compare_equal;
++logic   [2:0] exe_commit;
++x87_reg_t     exe_result;
++logic         shim_take, shim_busy, shim_last;
++logic   [1:0] shim_op, shim_pc, shim_rc;
++x87_reg_t     p5_shim_result;
++logic         p5_shim_inexact, p5_shim_rup;
++logic         p5_pipe_tag;
+ 
+ wire [15:0] status_word = {status_flags[15:14], top, status_flags[10:0]};
+ assign debug_cw = control_word;
+@@ -1442,15 +1453,18 @@
+ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .clk(clk),
+     .reset(reset),
+-    .go(p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv),
+-    .op(p5h_op),
+-    .a((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+-    .b((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
+-    .precision_control(control_word[9:8]),
+-    .rounding_mode(control_word[11:10]),
+-    .tag_in(1'b0),
++    // (the unit's arithmetic, or the slow engine's through the shim, tagged 1)
++    .go((p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv) || shim_take),
++    .op(shim_take ? shim_op : p5h_op),
++    .a(shim_take ? arith_operand_a :
++       (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
++    .b(shim_take ? arith_operand_b :
++       (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
++    .precision_control(shim_take ? shim_pc : control_word[9:8]),
++    .rounding_mode(shim_take ? shim_rc : control_word[11:10]),
++    .tag_in(shim_take),
+     .valid(p5_pipe_valid),
+-    .tag_out(),
++    .tag_out(p5_pipe_tag),
+     .result(p5_pipe_result),
+     .inexact(p5_pipe_inexact),
+     .rounded_up(p5_pipe_rup)
+@@ -1781,12 +1795,14 @@
+     poly_internal                ? 2'b00 :
+     (fprem_phase == FPREM_ROUND) ? (fprem_nearest ? 2'b00 : 2'b11)
+                                  : control_word[11:10];
++assign shim_rc = executor_rounding_mode;
++assign shim_pc = poly_internal ? 2'b11 : control_word[9:8];
+ 
+ // (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
+ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+     .clk(clk),
+     .reset(reset),
+-    .start(v2_exec_start),
++    .start(v2_exec_start && !shim_take),
+     .exec_op(v2_exec_op_port),
+     .integer_size(v2_exec_size),
+     .precision_control(poly_internal ? 2'b11 : control_word[9:8]),
+@@ -1797,24 +1813,75 @@
+     .operand(arith_operand_a),
+     .operand_b(arith_operand_b),
+     .transfer_in(v2_exec_transfer),
+-    .busy(v2_exec_busy),
+-    .done(v2_exec_done),
+-    .commit_action(v2_exec_commit),
+-    .result(v2_exec_result),
++    .busy(exe_busy),
++    .done(exe_done),
++    .commit_action(exe_commit),
++    .result(exe_result),
+     .transfer_out(v2_exec_transfer_out),
+-    .invalid(v2_exec_invalid),
+-    .inexact(v2_exec_inexact),
+-    .divide_by_zero(v2_exec_divide_by_zero),
+-    .overflow(v2_exec_overflow),
+-    .underflow(v2_exec_underflow),
+-    .denormal_operand(v2_exec_denormal_operand),
+-    .range_incomplete(v2_exec_range_incomplete),
+-    .rounded_up(v2_exec_rounded_up),
+-    .compare_unordered(v2_compare_unordered),
+-    .compare_less(v2_compare_less),
+-    .compare_equal(v2_compare_equal),
++    .invalid(exe_invalid),
++    .inexact(exe_inexact),
++    .divide_by_zero(exe_divide_by_zero),
++    .overflow(exe_overflow),
++    .underflow(exe_underflow),
++    .denormal_operand(exe_denormal_operand),
++    .range_incomplete(exe_range_incomplete),
++    .rounded_up(exe_rounded_up),
++    .compare_unordered(exe_compare_unordered),
++    .compare_less(exe_compare_less),
++    .compare_equal(exe_compare_equal),
+     .debug_uaddr(v2_exec_uaddr)
+ );
++// The slow engine's adds, subtracts and multiplies (the transcendental
++// programs', FPREM's and the rest) run in the P5 unit's pipe when it can
++// take them (two operands normal or zero, a result in range), as the
++// executor's own FAST pipelines did before patch 0041 removed them: the
++// pipe computes what they computed, and is idle whenever the core runs a
++// command (the unit issues only while the core is quiet). The result comes
++// back as the executor's: done three clocks after the start, REPLACE_ST0,
++// PE and C1, no other flag.
++assign shim_take = FAST && v2_exec_start &&
++                   ((v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
++                    (v2_exec_op_port == X87_ARITH_MUL)) &&
++                   p5_pipe_class(arith_operand_a) && p5_pipe_class(arith_operand_b) &&
++                   p5_range_ok(shim_op, arith_operand_a, arith_operand_b);
++assign shim_op = (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
++                 (v2_exec_op_port == X87_ARITH_SUB) ? 2'd1 : 2'd0;
++wire   shim_done = FAST && p5_pipe_valid && p5_pipe_tag;
++always_ff @(posedge clk)
++    if (reset || !FAST) begin
++        shim_busy <= 1'b0;
++        shim_last <= 1'b0;
++    end else begin
++        if (shim_take) begin
++            shim_busy <= 1'b1;
++            shim_last <= 1'b1;
++        end else if (shim_done)
++            shim_busy <= 1'b0;
++        if (v2_exec_start && !shim_take)
++            shim_last <= 1'b0;
++    end
++assign v2_exec_busy = exe_busy || shim_busy;
++assign v2_exec_done = exe_done || shim_done;
++assign v2_exec_commit = shim_last ? X87_COMMIT_REPLACE_ST0 : exe_commit;
++assign v2_exec_result = !shim_last ? exe_result : shim_done ? p5_pipe_result : p5_shim_result;
++assign v2_exec_inexact = !shim_last ? exe_inexact : shim_done ? p5_pipe_inexact : p5_shim_inexact;
++assign v2_exec_rounded_up = !shim_last ? exe_rounded_up : shim_done ? p5_pipe_rup : p5_shim_rup;
++assign v2_exec_invalid = !shim_last && exe_invalid;
++assign v2_exec_divide_by_zero = !shim_last && exe_divide_by_zero;
++assign v2_exec_overflow = !shim_last && exe_overflow;
++assign v2_exec_underflow = !shim_last && exe_underflow;
++assign v2_exec_denormal_operand = !shim_last && exe_denormal_operand;
++assign v2_exec_range_incomplete = !shim_last && exe_range_incomplete;
++assign v2_compare_unordered = !shim_last && exe_compare_unordered;
++assign v2_compare_less = !shim_last && exe_compare_less;
++assign v2_compare_equal = !shim_last && exe_compare_equal;
++// (the pipe's outputs change with the unit's next result: keep the shim's)
++always_ff @(posedge clk)
++    if (shim_done) begin
++        p5_shim_result <= p5_pipe_result;
++        p5_shim_inexact <= p5_pipe_inexact;
++        p5_shim_rup <= p5_pipe_rup;
++    end
+ 
+ always_ff @(posedge clk) begin
+     tag_full_we = 1'b0;

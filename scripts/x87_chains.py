@@ -200,7 +200,14 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                         "ficomp word [ints32 + BASE + %d]" % (4 * rnd.randrange(8)),
                         "fstp st%d" % rnd.randrange(max(1, depth)),
                         "fst st%d" % rnd.randrange(max(1, depth)),
-                        "fchs", "fabs", "fxch st0", "frndint"]
+                        "fchs", "fabs", "fxch st0", "frndint",
+                        # the slow engine's programs (the P5 build runs their
+                        # adds and multiplies in the unit's pipe)
+                        "fsin", "fcos", "f2xm1", "fsqrt"]
+                if depth < 7:
+                    ops += ["fsincos", "fptan"]
+                if depth >= 2:
+                    ops += ["fpatan", "fyl2x", "fscale", "fprem", "fprem1"]
             # the rounding control (exceptions stay masked), and its read
             ops += ["fldcw [cws + BASE + %d]" % (2 * rnd.randrange(4)),
                     "fnstcw [out_area + BASE + %d]" % (2 * rnd.randrange(16))]
@@ -214,6 +221,10 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                 depth = max(0, depth - 1)
             elif m in ("fcompp", "fucompp"):
                 depth = max(0, depth - 2)
+            elif m in ("fsincos", "fptan"):
+                depth = min(8, depth + 1)
+            elif m in ("fpatan", "fyl2x"):
+                depth = max(0, depth - 1)
         lines.append(DUMP.format(n=b))
     return lines
 

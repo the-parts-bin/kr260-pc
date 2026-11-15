@@ -644,6 +644,30 @@ bits (longer ones replay). FILD m64, FSTP ST 27 -> 10.4 clocks. The slow
 engine truncates longer integers to 53 bits with no rounding and no PE (a
 real x87 loads them exactly), another place the 53-bit significand shows.
 
+The slow engine's arithmetic in the pipe (patch 0056). Removing the
+executor's own FAST pipelines (0041) had also slowed the transcendental
+programs, FPREM and FSCALE, which are built from its adds and multiplies.
+The executor's start now hands those to the unit's pipe when it can take
+them (it is idle whenever control's core runs a command), the result
+returning as the executor's. FSIN 690 -> 491, FPTAN 757 -> 558, FPATAN 412
+-> 389. The rest is the program's sequencing: about 48 dependent
+operations at five clocks of decode, operand reads, issue and wait each,
+around the pipe's three. Interleaving the independent sine and cosine
+polynomials, with the next word read during the wait, would roughly halve
+it; a Pentium is at 16-126 clocks. The chains now include FSIN, FCOS,
+F2XM1, FSQRT, FSINCOS, FPTAN, FPATAN, FYL2X, FSCALE, FPREM and FPREM1.
+
+Tried and dropped: a bypass from the delay line's first two stages for
+values known at issue (loads, FLD ST(i)), so a load would feed the next
+instruction a clock after its issue. POD's loop stayed at 694 clocks and
+the micro tests moved by a clock or none (memory operands already fold
+into the arithmetic), not worth the head's operand path. Stores still
+cost 7 clocks (FST m32) against a Pentium's 2: a unit store waits until
+nothing is in flight (its C1 and PE, and the status word a faulting write
+restores, depend on that), then its result goes back through a bridge
+read; taking it straight from the unit, as FNSTSW AX now does, is the
+remaining step.
+
 ## 7a. Open questions as first posed
 
 1. **Precision.** Keep the 53-bit internal significand (bit-exact with the 486
