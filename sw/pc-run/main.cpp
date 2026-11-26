@@ -8,7 +8,7 @@
 //          [--cd ISO] [--ide SLOT=hd:IMG|cd[:ISO]]...
 //          [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]
 //          [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]
-//          [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]
+//          [--control SOCKET] [--cmos FILE] [--cmos-disks] [--memory KB] [--debug FILE]
 //          [--net TAP[@BRIDGE]|loopback] [--rtc local|utc] [--pnp]
 //   pc-run [--control SOCKET] --send COMMAND
 //
@@ -30,7 +30,9 @@
 // the composite output, whose saturation (default 100) and hue (default 0)
 // can be turned like a TV's. --cmos FILE keeps an AT's CMOS RAM in FILE as
 // its battery would (cmos.h): loaded at start, with the time from Linux,
-// saved when its settings change and on exit. --memory KB sets an AT's
+// saved when its settings change and on exit. --cmos-disks sets its hard disk
+// types from the primary channel's disks (for SeaBIOS, which has no setup to
+// set them in; Windows 9x looks at them). --memory KB sets an AT's
 // installed RAM (640K base memory, the first 384K above it lost to the
 // adapter space as on IBM's, the rest extended memory) up to what its
 // bitstream has (16 MB on the AT boards, 64 MB on the PCI board), and the
@@ -253,7 +255,7 @@ void usage()
 		"              [--cd ISO] [--ide pm|ps|sm|ss=hd:IMG|cd[:ISO]]...\n"
 		"              [--keyboard xt|set1|set2] [--mouse serial|ps2|none] [--grab]\n"
 		"              [--monitor rgb|composite] [--saturation PERCENT] [--hue DEGREES]\n"
-		"              [--control SOCKET] [--cmos FILE] [--memory KB] [--debug FILE]\n"
+		"              [--control SOCKET] [--cmos FILE] [--cmos-disks] [--memory KB] [--debug FILE]\n"
 		"              [--net TAP[@BRIDGE]|loopback] [--rtc local|utc] [--pnp]\n"
 		"       pc-run [--control SOCKET] --send COMMAND\n");
 }
@@ -374,6 +376,7 @@ int main(int argc, char **argv)
 	std::string font, mdafont, control_path = "/run/pc-run.sock", cmos_path, debug_path, send, net_if;
 	uint32_t sw1 = 0x2c;    // XT: no 8087, 640K, CGA 80x25, no floppy drives
 	int floppies = -1;
+	bool cmos_disks = false;
 	int ext_kb = -1;        // AT: extended memory (-1: the bitstream's)
 	bool rtc_utc = false;   // AT: the clock in UTC (else local time)
 	bool pnp = false;       // the 486's Plug and Play cards
@@ -449,6 +452,8 @@ int main(int argc, char **argv)
 			hue = atoi(argv[++i]);
 		} else if (a == "--control" && has_arg) {
 			control_path = argv[++i];
+		} else if (a == "--cmos-disks") {
+			cmos_disks = true;
 		} else if (a == "--cmos" && has_arg) {
 			cmos_path = argv[++i];
 		} else if (a == "--pnp") {
@@ -495,9 +500,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	std::unique_ptr<CmosKeeper> cmos;
-	if (!cmos_path.empty())
-		cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies, rtc_utc);
+	std::unique_ptr<CmosKeeper> cmos;       // (made once the drives are known)
 	// MACH_CFG0: the XT's switches and monitor, the AT's mouse port (bit 9:
 	// PS/2) and extended memory (0: all the bitstream has)
 	auto cfg0 = [&] {
@@ -604,7 +607,11 @@ int main(int argc, char **argv)
 		shell.write(reg::MACH_CFG2, media[0]);
 		shell.write(reg::MACH_CFG3, media[1]);
 		shell.write(reg::MACH_CFG4, cfg4);
-		if (cmos) {
+		if (!cmos_path.empty()) {
+			int disks = -1;
+			if (cmos_disks)
+				disks = (ide.kind(0) == IdeKind::Disk) | (ide.kind(1) == IdeKind::Disk) << 1;
+			cmos = std::make_unique<CmosKeeper>(cmos_path, ext_kb, floppies, rtc_utc, disks);
 			cmos->start(shell);
 		} else if (ext_kb >= 0) {
 			std::vector<uint8_t> c = cmos_read(shell);

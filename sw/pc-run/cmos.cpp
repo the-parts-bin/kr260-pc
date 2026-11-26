@@ -101,6 +101,14 @@ void cmos_set_floppies(std::vector<uint8_t> &cmos, unsigned floppies)
 	set_checksum(cmos);
 }
 
+void cmos_set_disks(std::vector<uint8_t> &cmos, unsigned disks)
+{
+	cmos[0x12] = uint8_t((disks & 1 ? 0xf0 : 0) | (disks & 2 ? 0x0f : 0));
+	cmos[0x19] = disks & 1 ? 47 : 0;        // (type 15: the type's here)
+	cmos[0x1a] = disks & 2 ? 47 : 0;
+	set_checksum(cmos);
+}
+
 bool cmos_settings_differ(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
 {
 	if (a.size() != b.size())
@@ -129,6 +137,8 @@ void CmosKeeper::start(Regs &regs)
 		cmos_set_memory(cmos, unsigned(ext_kb_));
 	if (floppies_ >= 0)
 		cmos_set_floppies(cmos, unsigned(floppies_));
+	if (disks_ >= 0)
+		cmos_set_disks(cmos, unsigned(disks_));
 	cmos_write(regs, cmos);
 	saved_ = cmos;
 }

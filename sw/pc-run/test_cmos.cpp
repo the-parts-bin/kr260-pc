@@ -132,6 +132,29 @@ int main()
 	}
 	unlink(path);
 
+	// The hard disk types, and the keeper setting them at each start
+	std::vector<uint8_t> h(CMOS_BYTES, 0);
+	cmos_set_disks(h, 1);
+	assert(h[0x12] == 0xf0 && h[0x19] == 0x2f && h[0x1a] == 0);
+	assert(h[0x2e] == 0x01 && h[0x2f] == 0x1f);
+	cmos_set_disks(h, 3);
+	assert(h[0x12] == 0xff && h[0x19] == 0x2f && h[0x1a] == 0x2f);
+	cmos_set_disks(h, 0);
+	assert(h[0x12] == 0 && h[0x19] == 0 && h[0x1a] == 0 && h[0x2e] == 0 && h[0x2f] == 0);
+	{
+		FakeShell shell;
+		CmosKeeper k(path, -1, -1, false, 1);
+		k.start(shell);
+		assert(shell.ram[0x12] == 0xf0 && shell.ram[0x19] == 0x2f);
+	}
+	{
+		FakeShell shell;
+		shell.ram[0x12] = 0x20;         // a type set in the BIOS's setup stays
+		CmosKeeper k(path);
+		k.start(shell);
+		assert(shell.ram[0x12] == 0x20);
+	}
+
 	// Local time or UTC (--rtc): two hours apart in a zone at UTC+2 (binary,
 	// 24-hour; the two reads a second apart at most)
 	setenv("TZ", "XXX-2", 1);
