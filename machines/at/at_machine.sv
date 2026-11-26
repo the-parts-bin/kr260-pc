@@ -1786,7 +1786,7 @@ module at_machine #(
         pci_chipset #(.MEM_MB((DDR_KB + 1024) / 1024), .SLOT_ON(S3), .SLOT2_ON(VOODOO)) chipset (
             .clk(clk), .rst(rst),
             .port(port), .dword(is_io && bus_be == 4'hf), .wr(io_wr && !io_wr_d), .wdata(wr_byte),
-            .sel(pci_sel), .q(pci_q),
+            .sel(pci_sel), .q(pci_q), .ide_irq({cd_irq, ata_irq}),
             .pam(pam), .ide_en(ide_en), .elcr(), .a20(a20_pci), .reset_cpu(pci_reset),
             .slot_wr(slot_wr), .slot_a(slot_a), .slot_wdata(slot_wdata), .slot_q(slot_q),
             .slot2_wr(slot2_wr), .slot2_q(slot2_q)

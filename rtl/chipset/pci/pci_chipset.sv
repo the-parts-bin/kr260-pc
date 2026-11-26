@@ -17,6 +17,14 @@
 // enables (IDETIM 40h/42h bit 15). The rest is storage for the BIOS and
 // drivers (the DRAM row boundaries, the PIRQ routes, XBCS, ...).
 //
+// The IDE function's bus master registers at BMIBA (16 ports, with its I/O
+// space enabled), per channel at +0 and +8: command (bits 0 and 3 kept),
+// status (never active, never simplex; error and interrupt cleared by
+// writing 1, interrupt set as the channel's IRQ rises; the drives' DMA
+// capable bits kept), the PRD table address. There is no DMA behind them:
+// they make a sane controller for drivers (Windows 98's ESDI_506 left the
+// primary channel to the BIOS when they read FFh: simplex, active, error).
+//
 // A card's function at device SLOT (with SLOT_ON): its configuration
 // accesses go out (slot_wr a pulse per byte written, slot_a the register),
 // its byte comes back in slot_q. A second card the same at SLOT2 (with
@@ -44,6 +52,7 @@ module pci_chipset #(
     input  wire   [7:0] wdata,
     output logic        sel,            // the port is the chipset's
     output logic  [7:0] q,
+    input  wire   [1:0] ide_irq,        // the IDE channels' interrupts (primary, secondary)
 
     output logic  [1:0] pam [0:12],     // C0000-EFFFF by 16K (0-11), F0000-FFFFF
                                         // (12): bit 0 reads, bit 1 writes to RAM
@@ -69,6 +78,9 @@ module pci_chipset #(
     logic  [7:0] host_lat;
     logic [31:0] ide_bmiba;
     logic  [7:0] rc, p92;
+    logic  [7:0] bm_cmd [2], bm_sts [2];
+    logic [31:0] bm_prd [2];
+    logic  [1:0] ide_irq_d;
     logic        hard;                  // a hard reset (CF9h) pending its pulse
 
     // The function CONFIG_ADDRESS names (bus 0)
@@ -87,7 +99,9 @@ module pci_chipset #(
     wire p_rc   = port == 16'h0cf9 && !dword;
     wire p_92   = port == 16'h0092;
     wire p_elcr = port[15:1] == 15'h0268;               // 4D0-4D1
-    assign sel = p_addr || p_data || p_rc || p_92 || p_elcr;
+    wire p_bm   = ide_cmd[0] && ide_bmiba[15:4] != 0 && port[15:4] == ide_bmiba[15:4];
+    wire bm_ch  = port[3];
+    assign sel = p_addr || p_data || p_rc || p_92 || p_elcr || p_bm;
 
     // The common header: ID, command/status, class, header type
     function automatic logic [7:0] header(input logic [7:0] r, input logic [15:0] did,
@@ -145,6 +159,13 @@ module pci_chipset #(
         else if (p_rc)   q = rc;
         else if (p_92)   q = p92;
         else if (p_elcr) q = elcr[8 * port[0] +: 8];
+        else if (p_bm)
+            case (port[2:0])
+            3'd0: q = bm_cmd[bm_ch];
+            3'd2: q = bm_sts[bm_ch];
+            3'd4, 3'd5, 3'd6, 3'd7: q = bm_prd[bm_ch][8 * port[1:0] +: 8];
+            default: q = 8'h00;
+            endcase
     end
 
     // The registers' defaults (the 430HX's and the PIIX3's datasheets)
@@ -173,6 +194,11 @@ module pci_chipset #(
         host_lat <= 0;
         ide_bmiba <= 0;
         elcr <= 0;
+        for (int c = 0; c < 2; c++) begin
+            bm_cmd[c] <= 0;
+            bm_sts[c] <= 0;
+            bm_prd[c] <= 0;
+        end
     endtask
 
     always_ff @(posedge clk) begin
@@ -225,10 +251,28 @@ module pci_chipset #(
                 if (wdata[0] && !p92[0])
                     reset_cpu <= 1;
             end
+            if (p_bm)
+                case (port[2:0])
+                3'd0: bm_cmd[bm_ch] <= wdata & 8'h09;
+                3'd2: bm_sts[bm_ch] <= {1'b0, wdata[6:5], 2'b00,
+                                        bm_sts[bm_ch][2:1] & ~wdata[2:1], 1'b0};
+                3'd4: bm_prd[bm_ch][7:0] <= wdata & 8'hfc;
+                3'd5: bm_prd[bm_ch][15:8] <= wdata;
+                3'd6: bm_prd[bm_ch][23:16] <= wdata;
+                3'd7: bm_prd[bm_ch][31:24] <= wdata;
+                default: ;
+                endcase
             if (p_elcr)
                 // IRQ0-2, 8 and 13 are always edge triggered
                 elcr[8 * port[0] +: 8] <= wdata & (port[0] ? 8'hde : 8'hf8);
         end
+        // A channel's interrupt sets its status bit 2 (after a clear by
+        // the same cycle's write: the edge wins)
+        ide_irq_d <= ide_irq;
+        if (!rst && !hard)
+            for (int c = 0; c < 2; c++)
+                if (ide_irq[c] && !ide_irq_d[c])
+                    bm_sts[c][2] <= 1'b1;
     end
 
     // The PAM registers: 59h F0000-FFFFF (bits 5:4), 5Ah-5Fh two 16K segments

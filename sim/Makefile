@@ -646,6 +646,19 @@ obj/x87p5/Vtb_x87_p5_pipe: x87p5/tb_x87_p5_pipe.sv $(X87P5_SRC) | $(VERILATOR_NE
 x87p5-pipe: obj/x87p5/Vtb_x87_p5_pipe
 	cd obj/x87p5 && ./Vtb_x87_p5_pipe
 
+# Two IDE channels on one disk mailbox (rtl/storage/ide_chan.sv, blk_arb,
+# blk_mailbox) with a scripted Linux side: neither channel's data phase may
+# hold up the other's commands (sim/ide/tb_ide_pair.sv)
+IDE_PAIR_SRC := $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/io/blk_mailbox.sv $(ROOT)/rtl/io/blk_arb.sv \
+	$(ROOT)/rtl/storage/ide_chan.sv
+obj/ide-pair/Vtb_ide_pair: ide/tb_ide_pair.sv $(IDE_PAIR_SRC) | $(VERILATOR_NEW)
+	mkdir -p obj/ide-pair
+	$(VERILATOR_NEW) --binary --timing -j 0 -O2 -Wno-fatal -Wno-lint -Wno-style \
+		--top-module tb_ide_pair -Mdir obj/ide-pair $(IDE_PAIR_SRC) ide/tb_ide_pair.sv -o Vtb_ide_pair
+
+ide-pair: obj/ide-pair/Vtb_ide_pair
+	obj/ide-pair/Vtb_ide_pair
+
 # z386's microcode ROM and decoder synthesised out of context (as in the
 # whole core, the ROM is block RAM, the decoder's PLA logic), each against
 # its RTL (renamed *_ref)
