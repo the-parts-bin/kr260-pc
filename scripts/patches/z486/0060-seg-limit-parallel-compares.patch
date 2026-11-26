@@ -1,0 +1,103 @@
+Segment limit check: compares side by side, no subtract on the path
+
+The longest paths of the pci-voodoo builds (address unit to the data
+cache's replacement bits, the prefetcher and the TLB, 32-36 logic levels)
+all began with the limit check: limit - offset as a 33-bit subtract, then
+a zero test of its 29 high bits and a 3-bit compare with access_size, and
+only then the fault into the store acceptance and the issue logic. The
+limit less 1 and less 3 are now registered with the limit (with their
+borrow), and the offset is compared with all three at once; access_size,
+which comes late, chooses among the results at the end. As before,
+limit - offset modulo 2^32 < access_size: with a borrow the range wraps
+to the top of the space (real mode reads size_fault on its own). Checked
+against the old formulas over 310,000 limits, offsets and sizes (edges
+and limits below the size), and the protected-mode suite on both CPUs.
+
+--- a/segmentation_unit.sv
++++ b/segmentation_unit.sv
+@@ -125,6 +125,10 @@
+ reg         addr_size;          // 1=32-bit, 0=16-bit effective address
+ reg [31:0]  seg_base_r;         // Registered segment base
+ reg [31:0]  seg_limit_r;        // Registered segment limit
++// The limit less 1 and 3 (a word's and a doubleword's last start), with
++// their borrow: loaded with seg_limit_r, so the limit check compares the
++// offset with all three at once and needs no subtract of its own
++reg [32:0]  seg_limit_m1_r, seg_limit_m3_r;
+ reg         seg_expdown_r;      // Registered segment is expand-down data
+ reg         seg_big_r;          // and its B bit (upper bound 4 GB, else 64 KB)
+ 
+@@ -240,12 +244,18 @@
+ 
+ assign is_stack_fault = (seg_sel == SEG_SS);
+ 
+-// Split into subtractor + size comparison to keep access_size off the 32-bit critical path
+-wire [32:0] base_diff = {1'b0, seg_limit_r} - {1'b0, eff_offset};
+-wire start_out_of_bounds = base_diff[32];
+-// access_size encoding (0=byte,1=word,3=dword) == bytes-1, so check remaining < access_size
+-wire [31:0] diff_res = base_diff[31:0];
+-wire size_fault = (diff_res[31:3] == 29'd0) && (diff_res[2:0] < access_size);
++// The offset against the limit, and against the limit less the access's
++// size (0=byte, 1=word, 3=dword: bytes-1): compares side by side,
++// access_size choosing among them at the end (it comes late). As
++// limit - offset modulo 2^32 < access_size was: the last byte at or below
++// the limit counting around from its start (with a borrow, the range
++// below limit - k wraps to the top of the space).
++wire start_out_of_bounds = eff_offset > seg_limit_r;
++wire past_m1 = eff_offset > seg_limit_m1_r[31:0];
++wire past_m3 = eff_offset > seg_limit_m3_r[31:0];
++wire size_m1 = seg_limit_m1_r[32] ? (past_m1 || !start_out_of_bounds) : (past_m1 && !start_out_of_bounds);
++wire size_m3 = seg_limit_m3_r[32] ? (past_m3 || !start_out_of_bounds) : (past_m3 && !start_out_of_bounds);
++wire size_fault = access_size[1] ? size_m3 : access_size[0] ? size_m1 : 1'b0;
+ // Expand-down data segments allow offsets limit+1 .. 0xFFFF (B=0) or
+ // 0xFFFFFFFF (B=1); the access faults if it starts at or below the limit or
+ // its last byte passes the upper bound.
+@@ -582,6 +592,8 @@
+         addr_size <= 1'b0;
+         seg_base_r <= 32'h0;  // DS_base at reset
+         seg_limit_r <= 32'hFFFF;
++        seg_limit_m1_r <= {1'b0, 32'(32'hFFFF)} - 33'd1;
++        seg_limit_m3_r <= {1'b0, 32'(32'hFFFF)} - 33'd3;
+         {seg_expdown_r, seg_big_r} <= 2'b00;
+         stack_push_mode <= 1'b0;
+         descsw_mode <= 1'b0;
+@@ -609,6 +621,8 @@
+                 tss_access_flag <= 1'b1;
+                 if (seg_sel == SEG_SS) begin
+                     seg_limit_r <= seg_limit_for(SEG_SS, 1'b0);
++                    seg_limit_m1_r <= {1'b0, 32'(seg_limit_for(SEG_SS, 1'b0))} - 33'd1;
++                    seg_limit_m3_r <= {1'b0, 32'(seg_limit_for(SEG_SS, 1'b0))} - 33'd3;
+                     {seg_expdown_r, seg_big_r} <= seg_expdown_for(SEG_SS, 1'b0);
+                 end
+             end
+@@ -618,6 +632,8 @@
+                 seg_sel <= init_seg_target;
+                 seg_is_io <= (init_seg_target == SEG_IO);
+                 seg_limit_r <= seg_limit_for(init_seg_target, 1'b0);
++                seg_limit_m1_r <= {1'b0, 32'(seg_limit_for(init_seg_target, 1'b0))} - 33'd1;
++                seg_limit_m3_r <= {1'b0, 32'(seg_limit_for(init_seg_target, 1'b0))} - 33'd3;
+                 {seg_expdown_r, seg_big_r} <= seg_expdown_for(init_seg_target, 1'b0);
+                 i_addr32_r <= init_addr32;
+                 i_stack_op_r <= init_stack_op;
+@@ -630,9 +646,13 @@
+                     if (clear_descsw) begin
+                         descsw_mode <= 1'b0;
+                         seg_limit_r <= seg_limit_for(exec_seg_target, 1'b0);
++                        seg_limit_m1_r <= {1'b0, 32'(seg_limit_for(exec_seg_target, 1'b0))} - 33'd1;
++                        seg_limit_m3_r <= {1'b0, 32'(seg_limit_for(exec_seg_target, 1'b0))} - 33'd3;
+                         {seg_expdown_r, seg_big_r} <= seg_expdown_for(exec_seg_target, 1'b0);
+                     end else begin
+                         seg_limit_r <= seg_limit_for(exec_seg_target, descsw_mode);
++                        seg_limit_m1_r <= {1'b0, 32'(seg_limit_for(exec_seg_target, descsw_mode))} - 33'd1;
++                        seg_limit_m3_r <= {1'b0, 32'(seg_limit_for(exec_seg_target, descsw_mode))} - 33'd3;
+                         {seg_expdown_r, seg_big_r} <= seg_expdown_for(exec_seg_target, descsw_mode);
+                     end
+                 end
+@@ -647,6 +667,8 @@
+                     seg_is_io <= 1'b0;
+                     descsw_mode <= 1'b1;
+                     seg_limit_r <= seg_limit_for(SEG_CS, 1'b0);
++                    seg_limit_m1_r <= {1'b0, 32'(seg_limit_for(SEG_CS, 1'b0))} - 33'd1;
++                    seg_limit_m3_r <= {1'b0, 32'(seg_limit_for(SEG_CS, 1'b0))} - 33'd3;
+                     {seg_expdown_r, seg_big_r} <= seg_expdown_for(SEG_SS, 1'b1);
+                 end
+ 

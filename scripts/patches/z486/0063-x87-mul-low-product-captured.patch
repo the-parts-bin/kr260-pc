@@ -1,0 +1,75 @@
+x87 executor: the low product captured, not multiplied again at rounding
+
+The slow engine's multiply rounding (PREP_ROUND_MUL, and the FAST path's
+fm2 stage) read mul_product, whose low 27 bits were mul_p00 straight from
+the DSP cascade: DSP, cascade, limb add, sticky, rounding and work_r in
+one clock (29 levels, 17 failing paths in the p61 build). The prepare
+step (and fast_mul_go) already captures limb 1 from the same product;
+the low 27 bits are now captured with it. The operands are unchanged at
+the rounding step (the existing reconstruction check, now also on the
+FAST path's fm2, compares the product with them), so the result is the
+same with the DSP off the rounding path. 27 flip-flops.
+
+Suite 170/170 on the 486 and P5 x87 builds; test-x87-executor and
+test-x87-core pass; x87_chains.py 200 chains (seed 63) and 100 with
+--extreme (seed 64): no differences.
+
+--- a/x87/x87_executor.sv	2026-11-18 11:51:34.950664838 +0100
++++ b/x87/x87_executor.sv	2026-11-18 11:56:06.578274467 +0100
+@@ -108,6 +108,7 @@
+ logic [5:0] mul_p11_top;
+ logic [57:0] mul_p11_r;
+ logic [28:0] mul_limb1_r;
++logic [26:0] mul_p00_lo_r;   // the low product, captured with limb 1
+ logic [30:0] mul_limb2_r;
+ logic [28:0] mul_limb1_sum;
+ logic [30:0] mul_limb2_sum;
+@@ -264,10 +265,13 @@
+                        {{29{1'b0}}, mul_limb1_r[28:27]};
+ assign mul_top_sum = {1'b0, mul_p11_r[57:27]} +
+                      {{28{1'b0}}, mul_limb2_r[30:27]};
++// (the low 27 bits too come from the capture, not from the multiplier
++// again at the rounding step: the operands are the same then, and the DSP
++// stays off the rounding path)
+ assign mul_product = {mul_top_sum[30:0],
+                       mul_limb2_r[26:0],
+                       mul_limb1_r[26:0],
+-                      mul_p00[26:0]};
++                      mul_p00_lo_r};
+ 
+ assign divsqrt_iterate = (uop.engine == X87_ENGINE_DIV_ITERATE) ||
+                          (uop.engine == X87_ENGINE_SQRT_ITERATE);
+@@ -1761,6 +1765,7 @@
+     if (reset) begin
+         mul_p11_r <= 58'd0;
+         mul_limb1_r <= 29'h0;
++        mul_p00_lo_r <= 27'h0;
+         mul_limb2_r <= 31'h0;
+         mul_exp_r <= 17'sd0;
+         mul_result_sign_r <= 1'b0;
+@@ -1771,6 +1776,7 @@
+           mul_p11_r <= mul_p11;
+           mul_exp_r <= {2'b00, operand.exp} + {2'b00, operand_b.exp} - 17'sh3fff;
+           mul_limb1_r <= mul_limb1_sum;
++          mul_p00_lo_r <= mul_p00[26:0];
+       end
+       if (fm1_valid)
+           mul_limb2_r <= mul_limb2_sum;
+@@ -1794,6 +1800,7 @@
+             mul_p11_r <= mul_p11;
+             mul_exp_r <= {2'b00, operand.exp} + {2'b00, operand_b.exp} - 17'sh3fff;
+             mul_limb1_r <= mul_limb1_sum;
++            mul_p00_lo_r <= mul_p00[26:0];
+         end
+       end
+     end
+@@ -1805,6 +1812,9 @@
+         if (mul_product !== (112'(mul_sig_a) * 112'(mul_sig_b)))
+             $fatal(1, "x87 partial-product reconstruction mismatch");
+     end
++always @(posedge clk)
++    if (!reset && FAST && fm2_valid && (mul_product !== (112'(mul_sig_a) * 112'(mul_sig_b))))
++        $fatal(1, "x87 fast multiply: product reconstruction mismatch");
+ // synthesis translate_on
+ 
+ // One denormalizer for the add and multiply rounding micro-ops (never in

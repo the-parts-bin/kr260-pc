@@ -381,6 +381,16 @@ module at_machine #(
     logic        bus_wide, bus_next, wide_ack;
     logic  [3:0] bus_be;
     logic [31:0] data_out32, din32;
+    // ... and a whole cache line (the bridge's LINE: the Pentium-like CPU's
+    // line fills from DDR in one cycle, as soon as the L2 has the line)
+    logic        bus_line, line_ack;
+    logic [127:0] din128;
+    // A posted write to DDR (the Pentium-like CPU's: READY at once, the
+    // write done behind it; the next DDR cycle, and the DMA's bus, wait)
+    logic        pw_req;
+    logic [25:4] pw_line;
+    logic [15:0] pw_wbe;
+    logic [127:0] pw_wdata;
     logic  [3:0] bus_status;
     logic        intr;
     logic  [3:0] queue_count;
@@ -437,10 +447,13 @@ module at_machine #(
         wire [15:0] z_cs;
         wire [31:0] z_eip;
         wire        z_pe, z_vm;
-        // Lines come as bursts of words (no whole-line responses)
+        // Lines come as bursts of words (with P5, a line from DDR in one
+        // cycle, its words then on consecutive clocks)
         // (C0000-FFFFF: on the AT board ROM, the CPU drops writes there
         // itself; on the PCI board the PAM registers decide)
-        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(P5)) cpu (
+        // (16 KB first-level caches for the Pentium-like CPU)
+        z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(P5),
+               .DCACHE_SET_BITS(P5 ? 8 : 7), .ICACHE_SET_BITS(P5 ? 8 : 7)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
@@ -466,16 +479,17 @@ module at_machine #(
                          z_cs, z_eip, z_pe, z_vm, z_valid, z_ready, {z_addr, 2'b00}, z_be, z_io, z_write, z_inta, z_burst);
         end
         // synthesis translate_on
-        z386_atbus #(.WIDE(LOCAL_BUS)) bridge (
+        z386_atbus #(.WIDE(LOCAL_BUS), .LINE(LOCAL_BUS && P5)) bridge (
             .clk(clk), .rst(cpu_rst),
             .z_addr(z_addr), .z_be(z_be), .z_burstcount(z_burst), .z_dout(z_dout),
             .z_valid(z_valid), .z_write(z_write), .z_io(z_io), .z_inta(z_inta),
             .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
             .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
             .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
-            .hold_request(dma_hrq), .hlda(dma_hlda),
+            .hold_request(dma_hrq && !pw_req), .hlda(dma_hlda),
             .bus_wide(bus_wide), .bus_be(bus_be), .data_out32(data_out32), .bus_next(bus_next),
-            .wide_ack(wide_ack), .din32(din32)
+            .wide_ack(wide_ack), .din32(din32),
+            .bus_line(bus_line), .line_ack(line_ack), .din128(din128)
         );
         assign halted = 0;
         assign dbg_cs = z_cs;
@@ -522,7 +536,8 @@ module at_machine #(
             .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
             .hold_request(dma_hrq), .hlda(dma_hlda),
             .bus_wide(bus_wide), .bus_be(bus_be), .data_out32(data_out32), .bus_next(bus_next),
-            .wide_ack(wide_ack), .din32(din32)
+            .wide_ack(wide_ack), .din32(din32),
+            .bus_line(bus_line), .line_ack(1'b0), .din128(128'd0)
         );
         assign halted = 0;
         assign dbg_cs = z_cs;
@@ -539,6 +554,7 @@ module at_machine #(
         assign bus_be = 0;
         assign data_out32 = 0;
         assign bus_next = 0;
+        assign bus_line = 0;
         spk286_profiled cpu (
             .clk(clk), .reset(cpu_rst), .ready(ready), .data_in(din),
             .historical_enable(1'b1), .cpu_boundary(cpu_tick), .timing_read_wait_event(stall_tick),
@@ -694,13 +710,15 @@ module at_machine #(
     logic  [7:0] dma_ddr_wbyte;
     logic [15:0] dma_ddr_wword;
     logic        dma_ddr_word;
-    assign c_ddr_req = bus_ddr_req || dma_ddr_req;
-    assign c_ddr_we = dma_hlda ? dma_ddr_we : bus_write;
-    assign c_ddr_line = dma_hlda ? dma_ddr_off[25:4] : ddr_off[25:4];
+    assign c_ddr_req = bus_ddr_req || dma_ddr_req || pw_req;
+    assign c_ddr_we = dma_hlda ? dma_ddr_we : pw_req || bus_write;
+    assign c_ddr_line = dma_hlda ? dma_ddr_off[25:4] : pw_req ? pw_line : ddr_off[25:4];
     assign c_ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
+                     pw_req ? pw_wbe :
                      wide ? 16'(bus_be) << {ddr_off[3:2], 2'b00} :
                      16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
     assign c_ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
+                       pw_req ? pw_wdata :
                        wide ? {4{data_out32}} : {8{data_out}};
 
     // =====================================================================
@@ -739,6 +757,7 @@ module at_machine #(
     logic        wr_now;                // a memory write happens now
     logic  [1:0] w_cnt;                 // B_W's clock
     logic  [3:0] lb_left;               // its local bus clocks left
+    logic        line_r;                // the cycle is a whole line from DDR (bus_line)
 
     // The local bus clock (LB_MHZ)
     localparam logic [31:0] LB_INC = 32'(longint'(LB_MHZ * 1e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
@@ -791,7 +810,9 @@ module at_machine #(
             stall_ticks <= 0;
             bus8_r <= 0;
         end else if (start) begin
-            bus_ticks <= ws + 5'd2;
+            // (the Pentium-like CPU's I/O and ISA cycles: no bus time of
+            // their own, only the sub-cycle's clocks)
+            bus_ticks <= P5 ? 5'd0 : ws + 5'd2;
             bus8_r <= bus8;
             stall_ticks <= bus_status == ST_CODE ? (queue_count == 0 ? ws + 5'd2 : 5'd0) :
                            a_read ? ws : 5'd0;
@@ -805,7 +826,10 @@ module at_machine #(
     always_ff @(posedge clk) begin
         ready <= 0;
         wide_ack <= 0;
+        line_ack <= 0;
         dbg_cyc <= 0;
+        if (pw_req && c_ddr_done && !bus_ddr_req && !dma_ddr_req)
+            pw_req <= 0;
         wr_now <= 0;
         ram_ev <= 0;
         if (lb_clk && lb_left != 0)
@@ -820,10 +844,11 @@ module at_machine #(
             m8_wr <= 0;
             bus_ddr_req <= 0;
             card_req <= 0;
+            pw_req <= 0;
         end else
             case (bs)
             B_IDLE:
-                if (bus_valid && bus_status != ST_HALT) begin
+                if (bus_valid && bus_status != ST_HALT && !(pw_req && sel_ddr)) begin
                     ram_ev <= sel_ram;
                     ram_ev_a <= maddr[19:4];
                     second <= 0;
@@ -833,34 +858,53 @@ module at_machine #(
                     w16_ne <= io16_ne;
                     mem8 <= sel_vga;
                     wide <= 0;
+                    line_r <= 0;
                     if (LOCAL_BUS && bus_wide && (sel_ram || sel_ddr || sel_card)) begin
                         // The 386's or 486's own memory: the doubleword
                         // whole, in the local bus's time
                         wide <= 1;
                         lb_card <= sel_card;
-                        lb_left <= sel_card ? 4'(bus_write ? CARD_WRITE : bus_next ? CARD_NEXT : CARD_FIRST) :
-                                              4'(bus_write ? LB_WRITE : bus_next ? LB_NEXT : LB_FIRST);
+                        // (the Pentium-like CPU's memory and PCI cards: no
+                        // bus time of their own, as fast as they answer)
+                        lb_left <= P5 ? 4'd0 :
+                                   sel_card ? 4'(bus_write ? CARD_WRITE : bus_next ? CARD_NEXT : CARD_FIRST) :
+                                   4'(bus_write ? LB_WRITE : bus_next ? LB_NEXT : LB_FIRST);
                         w_cnt <= 0;
                         if (sel_ram) begin
                             bs <= B_W;
                         end else if (sel_card) begin
                             bs <= B_CARD;
                             card_req <= 1;
+                        end else if (P5 && bus_write) begin
+                            // Posted: done for the CPU now
+                            pw_req <= 1;
+                            pw_line <= ddr_off[25:4];
+                            pw_wbe <= 16'(bus_be) << {ddr_off[3:2], 2'b00};
+                            pw_wdata <= {4{data_out32}};
+                            bs <= B_DONE;
+                            ready <= 1;
+                            wide_ack <= 1;
                         end else begin
                             bs <= B_DDR;
                             bus_ddr_req <= 1;
+                            // A whole line (the CPU's line fill): the
+                            // burst's four doublewords' time, at once
+                            if (bus_line && !bus_write) begin
+                                line_r <= 1;
+                                lb_left <= P5 ? 4'd0 : 4'(LB_FIRST + 3 * LB_NEXT);
+                            end
                         end
                     end else if (sel_card) begin
                         bs <= B_CARD;
                         card_req <= 1;
                     end else if (sel_vga) begin
                         bs <= B_SUB;
-                        cnt <= 5'd12;
+                        cnt <= P5 ? 5'd8 : 5'd12;
                         m8_rd <= !bus_write;
                         m8_wr <= bus_write;
                     end else if (is_io || is_inta) begin
                         bs <= B_SUB;
-                        cnt <= 5'd12;
+                        cnt <= P5 ? 5'd8 : 5'd12;
                         io_rd <= bus_status == ST_IOR;
                         io_wr <= bus_status == ST_IOW;
                         io_we_n <= bus_status != ST_IOW;
@@ -886,6 +930,7 @@ module at_machine #(
                     bus_ddr_req <= 0;
                     rd_word <= c_ddr_rdata[16 * ddr_off[3:1] +: 16];
                     din32 <= c_ddr_rdata[32 * ddr_off[3:2] +: 32];
+                    din128 <= c_ddr_rdata;
                     bs <= wide ? B_WT : B_TIME;
                 end
             // The doubleword: written a word a clock, read whole two clocks
@@ -902,6 +947,7 @@ module at_machine #(
                     bs <= B_DONE;
                     ready <= 1;
                     wide_ack <= 1;
+                    line_ack <= line_r;
                 end
             B_MEM:
                 if (cnt != 0)
@@ -932,7 +978,7 @@ module at_machine #(
                 if (cnt == 0) begin
                     if (two && !second) begin
                         second <= 1;
-                        cnt <= 5'd12;
+                        cnt <= P5 ? 5'd8 : 5'd12;
                         if (mem8) begin
                             m8_rd <= !bus_write;
                             m8_wr <= bus_write;

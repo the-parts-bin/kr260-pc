@@ -20,10 +20,18 @@
 // read in din32), as a 386DX or 486 board's own memory does on the local
 // bus; if it does not (an 8- or 16-bit card's memory, a ROM), the halves go
 // as 16-bit cycles as before.
+//
+// With LINE, a cache-line read (a burst of four) also offers the whole line
+// (bus_line, on its first doubleword): the board may answer it at once
+// (line_ack with wide_ack and ready, the line in din128), and the CPU gets its
+// four doublewords on the next four clocks (S_BEATS: the CPU's own burst
+// response, so its whole-line path stays unused); if it does not, the
+// doublewords follow as before.
 `default_nettype none
 
 module z386_atbus #(
-    parameter bit WIDE = 0
+    parameter bit WIDE = 0,
+    parameter bit LINE = 0
 ) (
     input  wire         clk,
     input  wire         rst,
@@ -59,13 +67,19 @@ module z386_atbus #(
     output logic [31:0] data_out32,
     output logic        bus_next,
     input  wire         wide_ack,
-    input  wire  [31:0] din32
+    input  wire  [31:0] din32,
+    // The whole line (LINE)
+    output logic        bus_line,
+    input  wire         line_ack,
+    input  wire [127:0] din128
 );
     localparam logic [3:0] ST_INTA = 4'h0, ST_MEMR = 4'h5, ST_MEMW = 4'h6,
                            ST_IOR = 4'h9, ST_IOW = 4'ha;
 
-    typedef enum logic [1:0] { S_IDLE, S_ACCEPT, S_CYCLE, S_NEXT } state_t;
+    typedef enum logic [2:0] { S_IDLE, S_ACCEPT, S_CYCLE, S_NEXT, S_BEATS } state_t;
     state_t      st;
+    logic [127:0] line_q;               // the line (LINE), its doublewords out in turn
+    logic  [1:0] beat;
     logic [31:2] a;
     logic  [3:0] be;
     logic  [7:0] left;                  // doublewords still to do
@@ -103,6 +117,7 @@ module z386_atbus #(
             st <= S_IDLE;
             bus_valid <= 0;
             bus_wide <= 0;
+            bus_line <= 0;
             hlda <= 0;
         end else
             case (st)
@@ -136,6 +151,7 @@ module z386_atbus #(
                         bus_be <= z_be;
                         data_out32 <= z_dout;
                         bus_next <= 0;
+                        bus_line <= LINE && !z_write && z_burstcount == 8'd4;
                         st <= S_CYCLE;
                     end
                 end
@@ -148,7 +164,16 @@ module z386_atbus #(
                 st <= S_CYCLE;
             end
             S_CYCLE:
-                if (ready && bus_wide && wide_ack && !wr && left > 1) begin
+                if (LINE && ready && bus_wide && wide_ack && line_ack) begin
+                    // The board did the whole line: back as one response
+                    bus_valid <= 0;
+                    bus_wide <= 0;
+                    bus_line <= 0;
+                    line_q <= din128;
+                    beat <= a[3:2];
+                    left <= 8'd4;
+                    st <= S_BEATS;
+                end else if (ready && bus_wide && wide_ack && !wr && left > 1) begin
                     // The board did the whole doubleword of a burst: its
                     // data back, and the next one on the bus at once
                     z_resp_valid <= 1;
@@ -163,6 +188,7 @@ module z386_atbus #(
                     bus_wide <= 1;
                     bus_be <= 4'hf;
                     bus_next <= 1;
+                    bus_line <= 0;
                 end else if (ready && bus_wide && wide_ack) begin
                     // The board did the whole doubleword, the last: its
                     // data back, ready for the next request
@@ -176,6 +202,7 @@ module z386_atbus #(
                 end else if (ready) begin
                     bus_valid <= 0;
                     bus_wide <= 0;
+                    bus_line <= 0;
                     if (half)
                         rdata[31:16] <= din;
                     else
@@ -185,6 +212,15 @@ module z386_atbus #(
                     else
                         st <= S_NEXT;
                 end
+            S_BEATS: begin
+                // The line's doublewords, one a clock, from the one asked for
+                z_resp_valid <= 1;
+                z_din <= line_q[32 * beat +: 32];
+                beat <= beat + 1'b1;
+                left <= left - 1'b1;
+                if (left == 8'd1)
+                    st <= S_IDLE;
+            end
             S_NEXT: begin
                 // The doubleword is done: its data back, then the next one
                 if (!wr || inta) begin

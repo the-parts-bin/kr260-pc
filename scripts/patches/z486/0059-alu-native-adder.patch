@@ -1,0 +1,114 @@
+ALU: the slices as a native adder and a logic table
+
+Timing reports of the pci-voodoo builds showed the ALU's 32-bit carry as a
+ripple through LUTs (GEN_ALU_SLICES[k].carry_in, about seven LUT levels)
+on a path from the data unit through the microcode ROM's count to ESP:
+each slice computed carry_out = gen | (prop & carry_in) from the op's
+control word, and synthesis could not prove gen and prop exclusive, so it
+could not use the carry chain. Every control word is either the adder's
+(generate a&b, propagate a^b) or a logic function with no generate and a
+carry in of 0, whose carries are all zero. So the slices are now a native
+add for the former and the table for the latter, with the flags' carries
+taken from the adder. Bit for bit the same: 4,000,000 random operations
+(all ops, sizes and flags, edge values) against the old ALU, and the
+protected-mode suite on both CPUs.
+
+--- a/alu.sv
++++ b/alu.sv
+@@ -19,48 +19,6 @@
+     output        zsp_update
+ );
+ 
+-// -----------------------------------------------------------------------------
+-// Per-bit ALU slice
+-// -----------------------------------------------------------------------------
+-function [1:0] alu_slice_fn;
+-    input arg1;
+-    input arg2;
+-    input carry_in;
+-    input ctrl_c0;
+-    input ctrl_c1;
+-    input ctrl_00;
+-    input ctrl_01;
+-    input ctrl_10;
+-    input ctrl_11;
+-
+-    reg carry_gen;
+-    reg carry_prop;
+-begin
+-    // Select terms based on {arg1,arg2}
+-    case ({arg1, arg2})
+-        2'b00: begin
+-            carry_gen  = 1'b0;
+-            carry_prop = ctrl_00;
+-        end
+-        2'b01: begin
+-            carry_gen  = 1'b0;
+-            carry_prop = ctrl_01;
+-        end
+-        2'b10: begin
+-            carry_gen  = ctrl_c0;
+-            carry_prop = ctrl_10;
+-        end
+-        2'b11: begin
+-            carry_gen  = ctrl_c1;
+-            carry_prop = ctrl_11;
+-        end
+-    endcase
+-
+-    // {carry_out, result}
+-    alu_slice_fn[1] = carry_gen | (carry_prop & carry_in);
+-    alu_slice_fn[0] = carry_prop ^ carry_in;
+-end
+-endfunction
+ 
+ // ----------------------------------------------------------------
+ // Control signals common to all slices for this op
+@@ -239,30 +197,28 @@
+ end
+ 
+ // ----------------------------------------------------------------
+-// 32 slices with ripple carry (FPGA maps to dedicated carry chain)
++// The slices' function, as an adder and a logic table
+ // ----------------------------------------------------------------
+-wire [31:0] slice_result;
+-wire [31:0] slice_carry;
+-
++// Every control word is either the adder's (c0=0, c1=1, 00=0, 01=1, 10=1,
++// 11=0: generate a&b, propagate a^b) or a logic function (c0=c1=0, carry in
++// 0), whose carries are all zero. So the slices are a native add for the
++// former (the FPGA's carry chain; a ripple of generate/propagate terms it
++// cannot prove exclusive went through LUTs instead) and the table for the
++// latter, bit for bit the same.
++wire        arith_ctrl = {ctrl_c0, ctrl_c1, ctrl_00, ctrl_01, ctrl_10, ctrl_11} == 6'b010110;
++wire [32:0] add_sum = {1'b0, arg1_bus} + {1'b0, arg2_bus} + {32'd0, carry_in0};
++// the carry into each bit, and out of the top
++wire [31:0] add_cin = add_sum[31:0] ^ arg1_bus ^ arg2_bus;
++wire [31:0] add_cout = {add_sum[32], add_cin[31:1]};
++wire [31:0] logic_result;
+ genvar i;
+ generate
+-    for (i = 0; i < 32; i = i + 1) begin : GEN_ALU_SLICES
+-        wire cin_i = (i == 0) ? carry_in0 : slice_carry[i-1];
+-        wire [1:0] fo = alu_slice_fn(
+-            arg1_bus[i],
+-            arg2_bus[i],
+-            cin_i,
+-            ctrl_c0,
+-            ctrl_c1,
+-            ctrl_00,
+-            ctrl_01,
+-            ctrl_10,
+-            ctrl_11
+-        );
+-        assign slice_result[i] = fo[0];
+-        assign slice_carry[i]  = fo[1];
++    for (i = 0; i < 32; i = i + 1) begin : GEN_ALU_LOGIC
++        assign logic_result[i] = {ctrl_11, ctrl_10, ctrl_01, ctrl_00}[{arg1_bus[i], arg2_bus[i]}];
+     end
+ endgenerate
++wire [31:0] slice_result = arith_ctrl ? add_sum[31:0] : logic_result;
++wire [31:0] slice_carry = arith_ctrl ? add_cout : 32'd0;
+ 
+ wire [31:0] alu_raw = use_override ? result_override : slice_result;
+ wire [31:0] alu_post = (op == ALU_AAA || op == ALU_AAS) ? {alu_raw[31:8], 4'h0, alu_raw[3:0]} :

@@ -1,0 +1,38 @@
+RMW store stall without the direct-store path behind it
+
+After 0060 the failing address-unit paths (145 of the 300 worst in the
+p61 build) all ran limit check -> gp_fault_trigger -> st_take ->
+fast_store_valid -> fast_store_accepted -> stall_fast_store, and from the
+stall into the micro-op writeback, branch redirect, queue flush and
+d2_ready. But st_route_pre excludes rmw_store_valid, so whenever the RMW
+store stall matters st_take is 0 and the L1 sees only that store; its
+acceptance is the L1's registered cpu_wr_ready. stall_fast_store and
+rmw_store_accepted now use dcache_wr_ready directly, which takes st_take
+and the limit check off that chain. A simulation check asserts the
+equivalence. Suite 170/170 on the 486 and P5 x87 builds.
+
+--- a/data_access.sv	2026-11-18 11:43:37.992651654 +0100
++++ b/data_access.sv	2026-11-18 11:43:37.993736104 +0100
+@@ -238,11 +238,20 @@
+ wire [3:0] st_be;
+ wire [31:0] st_wdata;
+ wire       rmw_store_valid = rmw_fast_active_r && i_rni_delay;
+-wire       rmw_store_accepted = rmw_store_valid && fast_store_accepted;
++// st_route_pre excludes rmw_store_valid, so while an RMW store is presented
++// st_take is 0 and the L1 sees only that store; its acceptance is then just
++// the registered write-ready. Using that keeps st_take (and the segment limit
++// check behind it) out of the stall and acceptance terms.
++wire       rmw_store_accepted = rmw_store_valid && dcache_wr_ready;
+ assign fast_store_valid = rmw_store_valid || st_take;
+ assign fast_store_be = st_take ? st_be : calc_be(rmw_fast_size_r, rmw_fast_lane_r);
+ assign fast_store_wdata = st_take ? st_wdata : (SIGMA << {rmw_fast_lane_r, 3'b000});
+-assign stall_fast_store = rmw_store_valid && !fast_store_accepted;
++assign stall_fast_store = rmw_store_valid && !dcache_wr_ready;
++// synthesis translate_off
++always_ff @(posedge clk)
++    if (reset_n && rmw_store_valid && (st_take || (fast_store_accepted != dcache_wr_ready)))
++        $fatal(1, "RMW store acceptance no longer equals dcache_wr_ready");
++// synthesis translate_on
+ // A qualified RMW whose D2 preread was denied (for example by an older store
+ // still in L1 lookup in the same set) holds its overlay entry uStep and
+ // replays the preread from the registered linear address, instead of taking

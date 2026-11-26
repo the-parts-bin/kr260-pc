@@ -1,0 +1,131 @@
+P5 x87 unit: alignment, operand class and store rounding off the bypass
+
+Three exact changes for the P5 unit's longest paths in the p61 build:
+
+- x87_p5_pipe E0 aligned the smaller operand after choosing it: the
+  exponent and 56-bit magnitude compare, the swap, the exponent
+  difference, then the 56-bit shift with its sticky bit. Both alignments
+  (b to a's exponent, a to b's) are now made at once from the inputs and
+  the compare only chooses between them. 3.5M random operations (equal,
+  near and far exponents, zeros, all rounding and precision modes)
+  against the old module: no difference.
+- The head's operands were decoded (x87_from_m80) after the bypass
+  choice; each source (the register file's two ports, the writeback) is
+  now decoded on its own and the decoded values chosen, so the class and
+  range checks that decide the issue run beside the bypass compare.
+- A store (PK_STM) waits for !p5_inflight, which covers the writeback's
+  stage, so it never takes the bypass: its rounding (fast_fst/fast_fist)
+  now reads the register file port directly. A simulation check asserts
+  that the bypass is never live for a store that can issue or replay.
+
+Suite 170/170 on the 486 and P5 x87 builds; x87_chains.py 200 chains
+(seed 61) and 100 with --extreme (seed 62): no differences.
+
+--- a/x87/x87_control.sv	2026-11-18 11:46:34.384019972 +0100
++++ b/x87/x87_control.sv	2026-11-18 11:50:47.523180981 +0100
+@@ -1247,8 +1247,14 @@
+                (either_zero && (((a.exp > b.exp) ? a.exp : b.exp) <= 15'h7ffc));
+     end
+ endfunction
+-assign p5h_op0 = x87_from_m80(p5h_raw0);
+-assign p5h_opi = x87_from_m80(p5h_rawi);
++// (decoded per source and then chosen: the class and the range checks need
++// not wait for the bypass compare and the 80-bit choice)
++x87_reg_t   p5_wb_op, p5_prf_op0, p5_prf_opi;
++assign p5_wb_op   = x87_from_m80(p5_wb_raw);
++assign p5_prf_op0 = x87_from_m80(p5_prf_c);
++assign p5_prf_opi = x87_from_m80(p5_prf_d);
++assign p5h_op0 = p5_byp0 ? p5_wb_op : p5_prf_op0;
++assign p5h_opi = p5_bypi ? p5_wb_op : p5_prf_opi;
+ wire        p5h_empty0 = tag_word[p5h_row0*2 +: 2] == 2'b11;
+ wire        p5h_emptyi = tag_word[p5h_rowi*2 +: 2] == 2'b11;
+ wire        p5h_full   = tag_word[p5h_newtop*2 +: 2] != 2'b11;
+@@ -1332,8 +1338,10 @@
+ wire        p5h_sti = p5_fop_int_store(p5h_fop);
+ wire  [1:0] p5h_stw = !p5h_fop[10] ? 2'd1 : p5h_fop[5] ? 2'd2 : 2'd0;
+ wire        p5h_st2 = p5h_sti ? (p5h_stw == 2'd2) : p5h_fop[10];    // two result words
+-wire [66:0] p5h_st = p5h_sti ? fast_fist(p5h_raw0, p5h_stw, control_word[11:10])
+-                             : fast_fst(p5h_raw0, p5h_fop[10], control_word[11:10]);
++// (a store waits for !p5_inflight, which includes the writeback's stage, so
++// it never takes the bypass: its rounding starts at the register file)
++wire [66:0] p5h_st = p5h_sti ? fast_fist(p5_prf_c, p5h_stw, control_word[11:10])
++                             : fast_fst(p5_prf_c, p5h_fop[10], control_word[11:10]);
+ wire [82:0] p5h_rnd = fast_frndint(p5h_raw0, control_word[11:10]);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+@@ -1421,6 +1429,8 @@
+ wire p5_replay = p5_head && !p5h_wait && !p5h_can && !p5_inflight;
+ 
+ // synthesis translate_off
++always @(posedge clk) if (!reset && FAST && p5_head && !p5h_wait && (p5h_kind == PK_STM) && p5_byp0)
++    $fatal(1, "P5 unit: a store would have taken the writeback bypass");
+ // The unit's decode of the arithmetic forms must be x87_command_decode's.
+ `include "x87_command_decode.svh"
+ always @(posedge clk) if (!reset && FAST && p5_issue && (p5h_kind == PK_ARITH)) begin
+--- a/x87/x87_p5_pipe.sv	2026-11-18 11:46:34.383961482 +0100
++++ b/x87/x87_p5_pipe.sv	2026-11-18 11:50:47.523110529 +0100
+@@ -85,33 +85,45 @@
+ assign sig_a = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
+ assign sig_b = {b.sig, b.guard_bit, b.round_bit, b.sticky_bit};
+ 
+-// add/subtract: order by magnitude and align
+-logic [55:0] e0_big, e0_small, e0_aligned;
+-logic [14:0] e0_exp, e0_delta;
++// add/subtract: order by magnitude and align. Both alignments are made at
++// once, each straight from the inputs (b to a's exponent, and a to b's),
++// and the magnitude compare only chooses between them at the end, so it
++// is not in front of the shifter. Equal exponents shift by nothing either
++// way; the alignment the compare does not choose may have a wrapped
++// distance, which is never used.
++function automatic logic [55:0] align_to(input logic [55:0] v, input logic [14:0] delta);
++    logic [55:0] dropped, r;
++    begin
++        if (v == 56'h0) begin              // a zero aligns to nothing
++            r = 56'h0;
++        end else if (delta >= 15'd56) begin
++            r = 56'h1;
++        end else begin
++            dropped = v & ~(56'hff_ffff_ffff_fffe << delta[5:0]);
++            r = v >> delta[5:0];
++            r[0] = |dropped;
++        end
++        return r;
++    end
++endfunction
++logic [55:0] e0_big, e0_aligned;
++logic [14:0] e0_exp;
+ logic        e0_sign, e0_small_sign, e0_b_sign;
++wire  [55:0] e0_b_to_a = align_to(sig_b, a.exp - b.exp);
++wire  [55:0] e0_a_to_b = align_to(sig_a, b.exp - a.exp);
++wire         e0_a_small = a_smaller(a, b);
+ always_comb begin
+-    logic [55:0] dropped;
+     e0_b_sign = b.sign ^ (op == OP_SUB);
+-    if (!a_smaller(a, b)) begin
+-        e0_big = sig_a;  e0_small = sig_b;
++    if (!e0_a_small) begin
++        e0_big = sig_a;  e0_aligned = e0_b_to_a;
+         e0_sign = a.sign;  e0_small_sign = e0_b_sign;
+-        e0_exp = a.exp;  e0_delta = a.exp - b.exp;
++        e0_exp = a.exp;
+     end else begin
+-        e0_big = sig_b;  e0_small = sig_a;
++        e0_big = sig_b;  e0_aligned = e0_a_to_b;
+         e0_sign = e0_b_sign;  e0_small_sign = a.sign;
+-        e0_exp = b.exp;  e0_delta = b.exp - a.exp;
+-    end
+-    if (e0_small == 56'h0) begin           // a zero aligns to nothing
+-        e0_aligned = 56'h0;
+-    end else if (e0_delta >= 15'd56) begin
+-        e0_aligned = 56'h1;
+-    end else begin
+-        dropped = e0_small & ~(56'hff_ffff_ffff_fffe << e0_delta[5:0]);
+-        e0_aligned = e0_small >> e0_delta[5:0];
+-        e0_aligned[0] = |dropped;
++        e0_exp = b.exp;
+     end
+ end
+-
+ // multiply: partial products
+ logic [53:0] p00;
+ logic [55:0] p01, p10;
