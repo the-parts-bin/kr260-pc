@@ -129,7 +129,7 @@ start() {
 stop() {
 	[ -f "$PIDFILE" ] || return 0
 	printf 'Stopping pc-run: '
-	# It puts the machine in reset and the display back on the test card
+	# It puts the machine in reset
 	start-stop-daemon -K -q -p "$PIDFILE" -s TERM
 	i=0
 	while kill -0 "$(cat "$PIDFILE")" 2>/dev/null && [ $i -lt 30 ]; do

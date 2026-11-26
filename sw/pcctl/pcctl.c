@@ -2,9 +2,10 @@
 // (sw/kmod/pcshell.c).
 //
 //   pcctl status             registers and measured signal
-//   pcctl start              frame buffer base, capture + scanout + test card on
+//   pcctl start              frame buffer base, capture + scanout on
 //   pcctl stop               all DMA off
-//   pcctl mode <name>        test card timing: cga mda vga400 vga480
+//   pcctl mode <name>        test card on (debug), timing: cga mda vga400 vga480
+//   pcctl mode off           test card off
 //   pcctl dump <file.ppm>    last captured frame
 //   pcctl peek <off>         read a register
 //   pcctl poke <off> <val>   write a register
@@ -183,6 +184,10 @@ static const struct mode modes[] = {
 
 static int set_mode(const char *name)
 {
+	if (!strcmp(name, "off")) {
+		wr(REG_CTRL, rd(REG_CTRL) & ~4u);
+		return 0;
+	}
 	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
 		const struct mode *m = &modes[i];
 		if (strcmp(m->name, name))
@@ -197,7 +202,7 @@ static int set_mode(const char *name)
 		wr(REG_TC_V1, m->v_blank_start | m->v_blank_end << 16);
 		wr(REG_TC_V2, m->v_sync_start | m->v_sync_end << 16);
 		wr(REG_TC_MISC, m->hs_neg | m->vs_neg << 1 | m->border << 8);
-		wr(REG_CTRL, ctrl);
+		wr(REG_CTRL, ctrl | 4u);
 		return 0;
 	}
 	fprintf(stderr, "unknown mode %s\n", name);
@@ -257,7 +262,7 @@ static int dump(const char *file)
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: pcctl status | start | stop | mode <cga|mda|vga400|vga480>\n"
+		"usage: pcctl status | start | stop | mode <cga|mda|vga400|vga480|off>\n"
 		"             | dump <file.ppm> | peek <off> | poke <off> <val>\n");
 }
 
@@ -281,7 +286,7 @@ int main(int argc, char **argv)
 		wr(REG_CTRL, 0);
 		wr(REG_FB_LO, (uint32_t)buf_phys);
 		wr(REG_FB_HI, (uint32_t)(buf_phys >> 32));
-		wr(REG_CTRL, 7);
+		wr(REG_CTRL, 3);
 	} else if (!strcmp(cmd, "stop")) {
 		wr(REG_CTRL, 0);
 	} else if (!strcmp(cmd, "mode") && argc == 3) {

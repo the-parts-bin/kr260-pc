@@ -25,12 +25,12 @@
 // --floppies sets the number of drives the machine has (default: as many as
 // images are given, at least 1), so images can be inserted later. Without
 // --rom the machine is not touched (only disks and input are served). On
-// exit the machine is held in reset and the display returns to the test
-// card. --monitor picks the CGA picture: an RGBI monitor or a colour TV on
-// the composite output, whose saturation (default 100) and hue (default 0)
-// can be turned like a TV's. --cmos FILE keeps an AT's CMOS RAM in FILE as
-// its battery would (cmos.h): loaded at start, with the time from Linux,
-// saved when its settings change and on exit. --cmos-disks sets its hard disk
+// exit the machine is held in reset. --monitor picks the CGA picture: an
+// RGBI monitor or a colour TV on the composite output, whose saturation
+// (default 100) and hue (default 0) can be turned like a TV's. --cmos FILE
+// keeps an AT's CMOS RAM in FILE as its battery would (cmos.h): loaded at
+// start, with the time from Linux, saved when its settings change and on
+// exit. --cmos-disks sets its hard disk
 // types from the primary channel's disks (for SeaBIOS, which has no setup to
 // set them in; Windows 9x looks at them). --memory KB sets an AT's
 // installed RAM (640K base memory, the first 384K above it lost to the
@@ -1066,7 +1066,6 @@ int main(int argc, char **argv)
 		if (cmos)
 			cmos->stop(shell);
 		shell.write(reg::MACH_CTRL, 0);
-		shell.write(reg::CTRL, 7);      // back to the test card
 	}
 	for (const InputDev &d : inputs) {
 		if (grab && !menu)

@@ -10,12 +10,10 @@
 // the right Windows key; it only came with the Windows 95 keyboards, so DOS
 // era software never needs it) brings up the PC's menu (floppy images,
 // monitor, the machine, reset), and Menu or Esc gives the input back to the
-// PC. Without pc-run, the UI shows its own windows (with the machine
-// selector, so another one can be started): the "Video" window
-// controls the PL pattern generator through R5 core 1 (RPMsg "vid"
-// commands, see r5/core1/main.c).
+// PC. Without pc-run, the UI shows the machine selector on a black screen
+// (no PL video), so another machine can be started.
 //
-// Run on the board:  kr260-ui      (Esc quits when no PC runs, or Ctrl-C)
+// Run on the board:  kr260-ui      (Ctrl-C quits)
 
 #include <SDL.h>
 #include <SDL_opengles2.h>
@@ -37,86 +35,8 @@
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "pclink.h"
-#include "r5link.h"
 
 namespace {
-
-// PL video pattern generator, reached through R5 core 1
-struct VideoControl {
-	R5Link link{"ffe90000.r5f"};
-	bool connected = false;
-	uint32_t ctrl = 0;
-	uint32_t status = 0;
-	uint32_t last_poll = 0;
-
-	// Sends "vid" or "vid 0x..." and takes the ctrl/status from the reply
-	bool exchange(const char *cmd)
-	{
-		std::string reply;
-		unsigned int c, st;
-		connected = link.transact(cmd, reply) &&
-			    std::sscanf(reply.c_str(), "vid ctrl=0x%x status=0x%x", &c, &st) == 2;
-		if (connected) {
-			ctrl = c;
-			status = st;
-		}
-		return connected;
-	}
-
-	void set(uint32_t new_ctrl)
-	{
-		char cmd[32];
-		std::snprintf(cmd, sizeof(cmd), "vid 0x%08x", static_cast<unsigned int>(new_ctrl));
-		exchange(cmd);
-	}
-
-	void poll(uint32_t now_ms)
-	{
-		if (now_ms - last_poll >= 200) {
-			last_poll = now_ms;
-			exchange("vid");
-		}
-	}
-
-	void draw()
-	{
-		ImGui::SetNextWindowPos(ImVec2(40, 420), ImGuiCond_FirstUseEver);
-		ImGui::Begin("Video");
-		if (!connected) {
-			ImGui::TextDisabled("R5 core 1 not available (firmware or PL not up)");
-			ImGui::End();
-			return;
-		}
-
-		uint32_t c = ctrl;
-		static const char *patterns[] = { "Colour bars + ramp", "Checkerboard", "Grid", "Flat grey" };
-		int pattern = static_cast<int>(c & 3);
-		bool square = !(c & (1u << 3));
-		int speed = static_cast<int>((c >> 4) & 0xf);
-		float rgb[3] = { ((c >> 24) & 0xff) / 255.0f, ((c >> 16) & 0xff) / 255.0f,
-				 ((c >> 8) & 0xff) / 255.0f };
-
-		bool changed = false;
-		changed |= ImGui::Combo("pattern", &pattern, patterns, IM_ARRAYSIZE(patterns));
-		changed |= ImGui::Checkbox("square", &square);
-		changed |= ImGui::SliderInt("speed", &speed, 0, 15);
-		changed |= ImGui::ColorEdit3("square colour", rgb);
-		if (changed) {
-			auto byte = [](float f) { return static_cast<uint32_t>(f * 255.0f + 0.5f) & 0xff; };
-			c = static_cast<uint32_t>(pattern) | (square ? 0u : 1u << 3) |
-			    static_cast<uint32_t>(speed) << 4 |
-			    byte(rgb[0]) << 24 | byte(rgb[1]) << 16 | byte(rgb[2]) << 8;
-			set(c);
-		}
-
-		uint32_t st = status;
-		ImGui::Separator();
-		ImGui::Text("square at %4u, %4u  moving %s%s", st & 0xfff, (st >> 12) & 0x7ff,
-			    (st >> 24) & 1 ? "down" : "up", (st >> 23) & 1 ? "-right" : "-left");
-		ImGui::Text("frame %3u (mod 128), ctrl 0x%08x", st >> 25, static_cast<unsigned int>(ctrl));
-		ImGui::End();
-	}
-};
 
 // "Power off..." with its confirmation; true once confirmed
 bool power_off_button()
@@ -663,11 +583,7 @@ int main(int, char **)
 	ImGui_ImplSDL2_InitForOpenGL(window, gl);
 	ImGui_ImplOpenGL3_Init("#version 100");
 
-	// Fully transparent: the PL video shows through outside the UI windows
-	ImVec4 clear = ImVec4(0.10f, 0.12f, 0.16f, 0.00f);
-	VideoControl video;
 	PcMenu pc;
-	bool show_demo = false;
 	bool running = true;
 	bool power_off = false;
 	bool hidden = false;            // a fully transparent frame is up
@@ -688,8 +604,6 @@ int main(int, char **)
 			    (ev.key.keysym.sym == SDLK_APPLICATION || ev.key.keysym.sym == SDLK_SCROLLLOCK ||
 			     (ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)))
 				pc.link.set_menu(false);
-			else if (key && !pc_mode && ev.key.keysym.sym == SDLK_ESCAPE && !in_popup)
-				running = false;
 		}
 
 		// The PC has the screen: show nothing (the PL video), and idle
@@ -725,42 +639,29 @@ int main(int, char **)
 			continue;
 		}
 
-		ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
-		ImGui::Begin("KR260");
-		ImGui::Text("%.0fx%.0f, %.1f FPS (%.2f ms)", io.DisplaySize.x, io.DisplaySize.y,
-			    io.Framerate, 1000.0f / io.Framerate);
-		ImGui::Text("GL: %s", reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
-		ImGui::ColorEdit4("background", &clear.x);
-		ImGui::TextDisabled("background alpha < 1 shows the PL video");
-		ImGui::Checkbox("ImGui demo window", &show_demo);
-		if (ImGui::Button("Quit"))
-			running = false;
-		ImGui::SameLine();
+		// No PC running (stopped, starting, or a machine that did not
+		// start): the machine selector
+		if (SDL_GetTicks() - pc.machines.loaded_ms > 2000)
+			pc.machines.load(SDL_GetTicks());
+		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+					ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+		ImGui::Begin("PC", nullptr,
+			     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse |
+				     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+		ImGui::TextDisabled("The PC is not running (pc-run, /var/log/pc-run.log)");
+		pc.machines.draw(ImGui::CalcTextSize("Machine  ").x);
+		ImGui::Separator();
 		if (power_off_button()) {
 			power_off = true;
 			running = false;
 		}
 		ImGui::End();
-		if (show_demo)
-			ImGui::ShowDemoWindow(&show_demo);
-
-		video.poll(SDL_GetTicks());
-		video.draw();
-
-		// No PC running (stopped, starting, or a machine that did not
-		// start): the machine selector
-		if (SDL_GetTicks() - pc.machines.loaded_ms > 2000)
-			pc.machines.load(SDL_GetTicks());
-		ImGui::SetNextWindowPos(ImVec2(40, 260), ImGuiCond_FirstUseEver);
-		ImGui::Begin("PC");
-		ImGui::TextDisabled("The PC is not running (pc-run, /var/log/pc-run.log)");
-		pc.machines.draw(ImGui::CalcTextSize("Machine  ").x);
-		ImGui::End();
 
 		ImGui::Render();
 		glViewport(0, 0, static_cast<int>(io.DisplaySize.x),
 			   static_cast<int>(io.DisplaySize.y));
-		glClearColor(clear.x * clear.w, clear.y * clear.w, clear.z * clear.w, clear.w);
+		// Opaque: the PL has no machine picture to show
+		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
 		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 		SDL_GL_SwapWindow(window);

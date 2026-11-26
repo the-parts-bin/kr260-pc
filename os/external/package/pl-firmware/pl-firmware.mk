@@ -10,20 +10,20 @@ PL_FIRMWARE_SITE_METHOD = local
 # Only the bitstreams and the overlay source are needed: not the Vivado
 # project, nor the other files in core/out
 PL_FIRMWARE_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude /build --exclude .Xil \
-	--include /out/core.bin --include /out/bitstreams/ --include '/out/bitstreams/*.bin' \
+	--include /out/bitstreams/ --include '/out/bitstreams/*.bin' \
 	--exclude '/out/*'
 PL_FIRMWARE_DEPENDENCIES = host-dtc
 
 # The image's own bitstream is the XT's: core/out/bitstreams/xt.bin from the
-# top-level make, or else whatever core/out/core.bin is. Every machine's
+# top-level make. Every machine's
 # bitstream in core/out/bitstreams goes onto the data partition
 # (board/kr260/post-image.sh), where the machine profiles look for them.
-PL_FIRMWARE_CORE = $(if $(wildcard $(@D)/out/bitstreams/xt.bin),out/bitstreams/xt.bin,out/core.bin)
+PL_FIRMWARE_CORE = out/bitstreams/xt.bin
 PL_FIRMWARE_INSTALL_IMAGES = YES
 
 define PL_FIRMWARE_BUILD_CMDS
 	@test -f $(@D)/$(PL_FIRMWARE_CORE) || \
-		{ echo "no bitstream: run make bitstreams (or make in core/) first"; exit 1; }
+		{ echo "no XT bitstream: run make bitstream-xt first"; exit 1; }
 	$(HOST_DIR)/bin/dtc -@ -I dts -O dtb -o $(@D)/core.dtbo $(@D)/dts/core.dtso
 endef
 

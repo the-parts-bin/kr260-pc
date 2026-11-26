@@ -3,7 +3,7 @@
 # Loads the PL bitstream through the FPGA manager by applying its device
 # tree overlay (/lib/firmware/core.dtbo, which names core.bin: a link to the
 # selected machine's bitstream, see /usr/share/pc/machine.sh), starts the
-# platform shell (pcctl start: test card -> capture -> scanout) once its
+# platform shell (pcctl start: capture and scanout) once its
 # driver is up, then switches the DisplayPort to the PL's live video (shown
 # under the graphics plane).
 #
