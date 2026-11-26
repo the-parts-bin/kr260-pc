@@ -442,11 +442,13 @@ module pc_core (
         .m_axis_aud_tvalid(m_axis_aud_tvalid), .m_axis_aud_tready(m_axis_aud_tready)
     );
 
-    // PC_AT (make MACHINE=at): the AT with SPK286 and the VGA (docs/M4.md)
+    // PC_AT (make MACHINE=at): the AT with SPK286 and the VGA (docs/M4.md),
+    // with EGA=1 an EGA instead
     // PC_386 (make MACHINE=386): the same board with z386 (docs/M5.md)
     // PC_486 (make MACHINE=486): with z486 (docs/M6.md)
     // PC_EXACT_CPU (make EXACT=1): the cycle-exact XT (docs/M2.md), its
-    // microcode images added to the project by name
+    // microcode images added to the project by name; a plain CGA machine,
+    // no Hercules (the MCL86 XT has both)
     // PC_EGA / PC_VGA (make EGA=1 / VGA=1): the EGA or the VGA in place of
     // the CGA (docs/M3.md)
 `ifdef PC_EGA
@@ -494,7 +496,7 @@ module pc_core (
     // 1 MB of video memory
     at_machine #(.OSC_DIV(`PC_OSC_DIV), .CPU(486), .CPU_MHZ(16.0), .EXT_KB(0), .DDR_KB(15232), .ET4000(1)) machine (
 `else
-    at_machine #(.OSC_DIV(`PC_OSC_DIV), .DDR_KB(14208)) machine (
+    at_machine #(.OSC_DIV(`PC_OSC_DIV), .DDR_KB(14208), .EGA(HAS_EGA)) machine (
 `endif
         .clk(m_clk), .rst(m_rst),
 `ifdef PC_PCI
@@ -555,7 +557,7 @@ module pc_core (
     assign m_ddr_wbe = 0;
     assign m_ddr_wdata = 0;
 `ifdef PC_EXACT_CPU
-    xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR(""), .HAS_EGA(HAS_EGA),
+    xt_machine #(.OSC_DIV(4), .EXACT_CPU(1), .UCODE_DIR(""), .HAS_MDA(0), .HAS_EGA(HAS_EGA),
                  .HAS_VGA(HAS_VGA)) machine (
 `else
     xt_machine #(.OSC_DIV(4), .HAS_EGA(HAS_EGA), .HAS_VGA(HAS_VGA)) machine (

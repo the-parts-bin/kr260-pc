@@ -59,7 +59,7 @@ both of its CPUs (the 486 and the Pentium-like one).
 
 builds every machine, one after another (Vivado must not run twice at once),
 each with the options it is known to work with, into
-`core/out/bitstreams/<machine>.bin`. All ten take about two hours. To build
+`core/out/bitstreams/<machine>.bin`. All six take one and a half to two hours. To build
 only some, name them:
 
     make bitstreams MACHINES="xt pci-voodoo"
@@ -67,14 +67,12 @@ only some, name them:
 
 | Machine | What it is | Vivado's time here |
 |---|---|---|
-| xt | XT with CGA and Hercules (the image's own) | 5 min |
-| xt-ega, xt-vga | XT with an EGA, with a VGA | 5-6 min |
-| xt-exact-cga, xt-exact-ega | the cycle-exact XT | 5-6 min |
-| at | the AT (80286) with a VGA | 8 min |
-| 386 | the 386SX with a VGA | 10 min |
-| 486 | the 486 with the ET4000 | 10 min |
-| pci | the PCI board with the S3, at 57.3 MHz | 10 min |
-| pci-voodoo | the PCI board with the S3 and the Voodoo, at 100.2 MHz | 30-45 min |
+| xt | XT, 8088 (MCL86), CGA and Hercules (the image's own) | 5 min |
+| xt-exact-cga | the cycle-exact XT, CGA | 5-6 min |
+| at | the AT, 80286 (SPK286), EGA | 8 min |
+| 386 | the 386SX (z386), VGA | 10 min |
+| 486 | the 486 (z486), ET4000 | 10 min |
+| pci-voodoo | the PCI board: Pentium-like z486 at 100.2 MHz, S3 Trio64V+, Voodoo Graphics | 40-90 min |
 
 Always include `xt`: it is the bitstream the image starts with. A machine is
 rebuilt when a source it may use changes; `make bitstreams` again after a

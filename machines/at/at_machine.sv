@@ -81,6 +81,9 @@ module at_machine #(
     // The VGA with the ET4000AX's extensions (rtl/video/ega; docs/M6.md):
     // for the Tseng video BIOS
     parameter bit ET4000 = 0,
+    // An EGA in place of the VGA (the 286 AT: make MACHINE=at EGA=1), with an
+    // EGA BIOS at C0000 (the IBM one or a compatible card's)
+    parameter bit EGA = 0,
     // The PCI board's display: an S3 Trio64V+ on its PCI bus (rtl/video/s3;
     // docs/M7.md) in place of the ISA VGA; its BIOS the expansion ROM (the
     // option ROM the host loads at C0000, there only through its ROM BAR)
@@ -1383,6 +1386,12 @@ module at_machine #(
         {vga25_ce, vga25_phase} <= {1'b0, vga25_phase} + {1'b0, VGA25_INC};
         {vga28_ce, vga28_phase} <= {1'b0, vga28_phase} + {1'b0, VGA28_INC};
     end
+    // (the EGA: its 16.257 MHz dot clock the same way, 14.318 MHz from osc_ce)
+    localparam logic [31:0] EGA16_INC = 32'(longint'(16.257e6 / (14.31818e6 * OSC_DIV) * 4294967296.0));
+    logic [31:0] ega16_phase;
+    logic        ega16_ce;
+    always_ff @(posedge clk)
+        {ega16_ce, ega16_phase} <= {1'b0, ega16_phase} + {1'b0, EGA16_INC};
     logic m8_wr_d;
     always_ff @(posedge clk)
         m8_wr_d <= m8_wr;
@@ -1518,8 +1527,9 @@ module at_machine #(
         assign sc_beats = 0;
         assign sc_bank = 0;
         assign sc_start = 0;
-        ega #(.VGA(1), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
-            .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(vga25_ce), .dce28(vga28_ce),
+        ega #(.VGA(!EGA), .ET4000(ET4000), .CLK_HZ(14.31818e6 * OSC_DIV)) vga (
+            .clk(clk), .rst(rst), .dce14(EGA && osc_ce), .dce16(EGA && ega16_ce),
+            .dce25(vga25_ce), .dce28(vga28_ce),
             .io_wr(sel_vgai && io_wr && !io_wr_d), .io_rd(sel_vgai && io_rd),
             .io_a(port[9:0]), .io_wdata(wr_byte), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
             .vse46_wr(port == 16'h46e8 && io_wr && !io_wr_d),

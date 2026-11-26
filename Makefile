@@ -15,23 +15,23 @@
 # 64 GB of RAM. XILINX points at the Vivado installation (default
 # ~/amd/2026.1, see core/Makefile).
 
-MACHINES ?= xt xt-ega xt-vga xt-exact-cga xt-exact-ega at 386 486 pci pci-voodoo
+# One machine per generation: the XT (MCL86, CGA + Hercules; the image's
+# own), the cycle-exact XT (CGA), the AT (286, EGA), the 386 (VGA), the 486
+# (ET4000), and the PCI board with the Pentium-like z486, the S3 and the
+# Voodoo. (core/Makefile builds the other combinations too: EGA=1 or VGA=1
+# on the XT, MACHINE=pci without the Voodoo.)
+MACHINES ?= xt xt-exact-cga at 386 486 pci-voodoo
 
 # Each machine's build options (core/Makefile has what they mean); the names
 # are those of the machine profiles in /usr/share/pc/machines
 OPTS.xt           :=
-OPTS.xt-ega       := EGA=1
-OPTS.xt-vga       := VGA=1
 OPTS.xt-exact-cga := EXACT=1
-OPTS.xt-exact-ega := EXACT=1 EGA=1
-OPTS.at           := MACHINE=at
+OPTS.at           := MACHINE=at EGA=1
 OPTS.386          := MACHINE=386
 OPTS.486          := MACHINE=486
-OPTS.pci          := MACHINE=pci S3_MB=4
-# (Congestion_SpreadLogic_high: at 89% of the LUTs its paths are mostly
-# routing; Performance_ExplorePostRoutePhysOpt missed by 0.1-0.6 ns once
-# z486 0045 and CD audio were in, this met timing at +0.057 ns)
-OPTS.pci-voodoo   := MACHINE=pci-voodoo OSC_DIV=7 S3_MB=4 IMPL_STRATEGY=Congestion_SpreadLogic_high
+# (since z486 0059-0063 and the slimmer bus path, this strategy meets
+# timing again, by +0.02 to +0.1 ns, at 92.8% of the LUTs)
+OPTS.pci-voodoo   := MACHINE=pci-voodoo OSC_DIV=7 S3_MB=4 IMPL_STRATEGY=Performance_ExplorePostRoutePhysOpt
 
 BITS := core/out/bitstreams
 
