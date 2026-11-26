@@ -21,7 +21,7 @@ additions at 100 MHz, with an S3 Trio64V+ and a Voodoo Graphics.
 | XT | 8088 (MCL86), 4.77 MHz | CGA + Hercules | PC speaker, AdLib; XT-IDE disk, floppies | FreeDOS, DOS games | working |
 | XT, cycle-exact | our 8088, running Intel's microcode, 4.77 MHz | CGA | PC speaker | 8088 MPH, Area 5150, composite colour | working |
 | AT | 80286 (SPK286) | EGA | Sound Blaster Pro | DOS, Windows 3.0 standard mode | experimental |
-| 386 | 386SX (z386) | VGA | Sound Blaster Pro, OPL3 | DOS (Windows for Workgroups starts, its screen stays black) | experimental |
+| 386 | 386SX (z386) | VGA | Sound Blaster Pro, OPL3 | DOS, Windows for Workgroups 3.11 | experimental |
 | 486 | 486 with x87 (z486) | ET4000 | SB16 (Plug and Play), NE2000, ATAPI CD-ROM | Windows for Workgroups 3.11, Windows 95 OSR2 | experimental |
 | PCI | z486 with Pentium additions (CPUID, RDTSC, MSRs, a faster x87), up to 100.2 MHz; 430HX + PIIX3 chipset, SeaBIOS | S3 Trio64V+ (4 MB, its 2D engine), Voodoo Graphics | SB16, NE2000, ATAPI CD-ROM | Windows 98 SE, Doom, the Glide SDK demos, POD | working, with the issues below |
 
