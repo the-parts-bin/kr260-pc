@@ -18,9 +18,9 @@ additions at 100 MHz, with an S3 Trio64V+ and a Voodoo Graphics.
 
 | Machine | CPU | Video | Sound, other | Known to run | Status |
 |---|---|---|---|---|---|
-| XT | 8088 (MCL86), 4.77 MHz | CGA + Hercules, EGA or VGA | PC speaker, AdLib; XT-IDE disk, floppies | FreeDOS, DOS games | working |
-| XT, cycle-exact | our 8088, running Intel's microcode | CGA or EGA | PC speaker | 8088 MPH (no composite colour yet) | experimental |
-| AT | 80286 (SPK286) | VGA | Sound Blaster Pro | DOS, Windows 3.0 standard mode | experimental |
+| XT | 8088 (MCL86), 4.77 MHz | CGA + Hercules | PC speaker, AdLib; XT-IDE disk, floppies | FreeDOS, DOS games | working |
+| XT, cycle-exact | our 8088, running Intel's microcode, 4.77 MHz | CGA | PC speaker | 8088 MPH, Area 5150, composite colour | working |
+| AT | 80286 (SPK286) | EGA | Sound Blaster Pro | DOS, Windows 3.0 standard mode | experimental |
 | 386 | 386SX (z386) | VGA | Sound Blaster Pro, OPL3 | DOS (Windows for Workgroups starts, its screen stays black) | experimental |
 | 486 | 486 with x87 (z486) | ET4000 | SB16 (Plug and Play), NE2000, ATAPI CD-ROM | Windows for Workgroups 3.11, Windows 95 OSR2 | experimental |
 | PCI | z486 with Pentium additions (CPUID, RDTSC, MSRs, a faster x87), up to 100.2 MHz; 430HX + PIIX3 chipset, SeaBIOS | S3 Trio64V+ (4 MB, its 2D engine), Voodoo Graphics | SB16, NE2000, ATAPI CD-ROM | Windows 98 SE, Doom, the Glide SDK demos, POD | working, with the issues below |
@@ -31,9 +31,12 @@ kept as patch series in `scripts/patches/`. See [Credits](#credits).
 
 ## Known issues
 
-- POD with sound runs at about 6 frames per second in a race.
+- POD with sound is slow in a race (under 10 frames per second).
 - Disks and the CD-ROM work by PIO; there is no bus-master DMA yet
   (docs/IDE-DMA.md), so disk-heavy work under Windows is slow.
+- The S3's video overlay (its streams processor) is missing: video players that
+  use it play sound with a black picture. Turning down the player's or
+  Windows' hardware acceleration may avoid it (docs/M7.md).
 - No MMX and no CMPXCHG8B, so software that needs a Pentium MMX or Windows
   XP-era systems do not run.
 - The S3 ViRGE planned for the PCI machine is not started.
@@ -72,10 +75,10 @@ The BIOSes come the same way and go into the image you build:
 
 | Machine | ROMs | Source |
 |---|---|---|
-| XT | GLaBIOS, XTIDE Universal BIOS, Bochs VGABIOS | their projects |
-| XT with EGA | the IBM EGA BIOS | 86Box's ROM collection |
-| AT, 386 | the IBM 5170 BIOS (11/15/85) or PhoenixBIOS A286 1.01 | 86Box's ROM collection |
-| 486 | PhoenixBIOS A286 1.01, Tseng's ET4000 BIOS | 86Box's ROM collection |
+| XT, cycle-exact XT | GLaBIOS, XTIDE Universal BIOS | their projects |
+| AT | the IBM 5170 BIOS (11/15/85), the IBM EGA BIOS; XTIDE Universal BIOS | 86Box's ROM collection; its project |
+| 386 | PhoenixBIOS A286 1.01, the Bochs VGABIOS; XTIDE Universal BIOS | 86Box's ROM collection; their projects |
+| 486 | PhoenixBIOS A286 1.01, Tseng's ET4000 BIOS; XTIDE Universal BIOS | 86Box's ROM collection; its project |
 | PCI | SeaBIOS (built from source), the S3 Trio64V+ BIOS | SeaBIOS's repository, 86Box's ROM collection |
 
 Operating systems and games: FreeDOS disk images are built from free sources
