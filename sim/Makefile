@@ -129,7 +129,7 @@ PCXT     := $(CACHE)/pcxt/rtl
 MCL86    := $(addprefix $(PCXT)/8088/,mcl86_adder.sv mcl86_ucode.sv mcl86_eu_core.sv \
             mcl86_biu_max.sv wrappers/i8088.sv)
 
-.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror pic-mask mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff pit-cwread x87p5-pipe z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
+.PHONY: voodoo-w voodoo-up voodoo-card s3-mirror s3-vio pic-mask mem-perf et-display serial sb net pnp l2 at-test at-sb at-dos at386 at486 pci sst286-timing z386-l1diff pit-cwread x87p5-pipe z386-netlist i8088-netlist shell composite ega vga vga-display xt-vga ega-display xt-ega sst-xtce ucode i8088 i8088-xt xt-lockstep cpu8088 xt xt-freedos xt-freedos-floppy clean
 
 obj/shell/Vtb_shell: $(SHELL_RTL) shell/tb_shell.cpp
 	mkdir -p obj/shell
@@ -925,6 +925,13 @@ obj/s3-mirror/Vtb_s3_mirror: voodoo/tb_s3_mirror.sv $(ROOT)/rtl/video/s3/s3_vram
 		$(ROOT)/rtl/video/s3/s3_vram_mirror.sv voodoo/tb_s3_mirror.sv
 s3-mirror: obj/s3-mirror/Vtb_s3_mirror
 	obj/s3-mirror/Vtb_s3_mirror
+# The S3's VGA ports through its new MMIO (s3/tb_s3_vio.sv)
+S3_VIO_SRC := $(ROOT)/rtl/common/cdc.sv $(ROOT)/rtl/video/ega/ega.sv $(ROOT)/rtl/video/s3/s3_accel.sv $(ROOT)/rtl/video/s3/s3_trio64.sv
+obj/s3-vio/Vtb_s3_vio: s3/tb_s3_vio.sv $(S3_VIO_SRC) | $(VERILATOR_NEW)
+	$(VERILATOR_NEW) --binary --timing -Wno-fatal -Wno-lint -Wno-style --timescale 1ns/1ps \
+		--top-module tb_s3_vio --Mdir obj/s3-vio -o Vtb_s3_vio $(S3_VIO_SRC) s3/tb_s3_vio.sv
+s3-vio: obj/s3-vio/Vtb_s3_vio
+	obj/s3-vio/Vtb_s3_vio
 # The 8259's INT when its request is masked or withdrawn (pic/tb_pic_mask.sv)
 PIC_SRC = $(filter-out %_inst.sv,$(wildcard $(KF)/KF8259/HDL/*.sv))
 obj/pic-mask/Vtb_pic_mask: pic/tb_pic_mask.sv $(PIC_SRC) | $(VERILATOR_NEW)

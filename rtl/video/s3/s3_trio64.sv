@@ -165,6 +165,10 @@ module s3_trio64 #(
     wire        new_mmio = mem_on && cr53[3] && cr59[7:2] != 0 &&
                            mem_addr[31:17] == {cr59[7:2], 9'h080};
     wire        mmio_hit = !is_io && (old_mmio || new_mmio && !mem_addr[16]);
+    // With the new MMIO, the VGA's ports at 83B0h-83DFh (the DirectDraw
+    // driver waits for the retrace at 83DAh, and writes 83C4h and 83D4h)
+    wire        vio_hit = mmio_hit && cr53[3] && mem_addr[15:8] == 8'h83 &&
+                          (mem_addr[7:4] == 4'hb || mem_addr[7:4] == 4'hc || mem_addr[7:4] == 4'hd);
     logic       win_sel;                // the VGA decodes the window's address
     wire        win_hit = mem_on && !lfb_on && !(cr53[4] && !cr53[5]) && mem_addr[31:20] == 0 && win_sel;
     // Its ports: 82E8h-FEEBh (CR40 bit 0 on), 42E8h, 4AE8h
@@ -206,7 +210,7 @@ module s3_trio64 #(
     // three clocks, the VGA's latency, then a clock off); to the engine
     // whole (a write into its FIFO when it has room, a read when ready)
 
-    typedef enum logic [2:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG } state_t;
+    typedef enum logic [2:0] { S_IDLE, S_BYTE, S_READ, S_DONE, S_ENG, S_VIO, S_VRD } state_t;
     state_t     st;
     logic [1:0] lane;
     logic [3:0] left;                   // the bytes still to do
@@ -217,6 +221,10 @@ module s3_trio64 #(
     logic [1:0] c_ah;                   // (linear: bits 21-20)
     logic [2:0] rd_cnt;
     logic       v_wr, v_rd;
+    logic       p_wr, p_rd;             // the VGA's ports through the MMIO
+    logic [9:0] p_a;
+    logic [7:0] p_wdata;
+    logic       v_io_sel;
     logic [7:0] v_q;
     // The engine's video memory accesses (between the CPU's): em_st 1 the
     // RAM's read or write, 2 the data, 3 a clock off
@@ -237,12 +245,14 @@ module s3_trio64 #(
     always_ff @(posedge clk) begin
         done <= 0;
         v_wr <= 0;
+        p_wr <= 0;
         em_ack <= 0;
         eng_go <= 0;
         e_wvalid <= 0;
         if (rst) begin
             st <= S_IDLE;
             v_rd <= 0;
+            p_rd <= 0;
             em_st <= 0;
             em_vr <= 0;
             pt_half <= 0;
@@ -259,7 +269,9 @@ module s3_trio64 #(
                     c_a <= mem_addr[19:2];
                     c_ah <= mem_addr[21:20];
                     left <= be;
-                    if (mmio_hit || eng_io) begin
+                    if (vio_hit)
+                        st <= be == 0 ? S_DONE : S_VIO;
+                    else if (mmio_hit || eng_io) begin
                         // The engine: its port (MMIO: the offset), a pixel
                         // transfer below 8000h or at E2E8h-E2EBh
                         logic [15:0] port;
@@ -314,6 +326,34 @@ module s3_trio64 #(
                     st <= S_READ;
                 end
             end
+            // The VGA's ports, the lowest byte first: a write a clock (the
+            // index, then its data), a read held as the board's, then a
+            // clock off (its side effects are on its first clock)
+            S_VIO: begin
+                logic [1:0] l;
+                l = left[0] ? 2'd0 : left[1] ? 2'd1 : left[2] ? 2'd2 : 2'd3;
+                lane <= l;
+                left[l] <= 0;
+                p_a <= {c_a[9:2], l};
+                p_wdata <= c_wdata[8 * l +: 8];
+                rd_cnt <= 0;
+                if (c_we) begin
+                    p_wr <= 1;
+                    if ((left & ~(4'b0001 << l)) == 0)
+                        st <= S_DONE;
+                end else begin
+                    p_rd <= 1;
+                    st <= S_VRD;
+                end
+            end
+            S_VRD: begin
+                rd_cnt <= rd_cnt + 1'b1;
+                if (rd_cnt == 3'd4) begin
+                    rdata[8 * lane +: 8] <= v_io_sel ? io_rdata : 8'hff;
+                    p_rd <= 0;
+                    st <= left == 0 ? S_DONE : S_VIO;
+                end
+            end
             S_READ: begin
                 if (!v_wait)
                     rd_cnt <= rd_cnt + 1'b1;
@@ -363,7 +403,6 @@ module s3_trio64 #(
     // gathered pixels), none for a read
     wire [7:0]  eng_be = em_we ? em_be : 8'h00;
 
-    logic v_io_sel;
     assign io_sel = v_io_sel && io_on;
 
     // The VGA's address: the cycle's while idle (its decode), then the byte's
@@ -371,7 +410,8 @@ module s3_trio64 #(
 
     ega #(.VGA(1), .S3(1), .S3_MB(S3_MB), .CLK_HZ(CLK_HZ)) vga (
         .clk(clk), .rst(rst), .dce14(1'b0), .dce16(1'b0), .dce25(dce25), .dce28(dce28),
-        .io_wr(io_wr && io_on), .io_rd(io_rd && io_on), .io_a(io_a), .io_wdata(io_wdata),
+        .io_wr(io_wr && io_on || p_wr), .io_rd(io_rd && io_on || p_rd),
+        .io_a(p_wr || p_rd ? p_a : io_a), .io_wdata(p_wr ? p_wdata : io_wdata),
         .io_rdata(io_rdata), .io_sel(v_io_sel), .vse46_wr(1'b0),
         .mem_wr(v_wr), .mem_rd(v_rd), .mem_lin(st == S_IDLE ? 1'b0 : c_lin), .mem_a(v_a), .mem_a_hi(c_lin ? c_ah : 2'd0),
         .mem_wdata(c_wdata[8 * lane +: 8]), .mem_rdata(v_q), .mem_sel(win_sel),
