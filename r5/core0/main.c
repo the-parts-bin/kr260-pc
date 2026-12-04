@@ -1,12 +1,12 @@
 /*
  * RPU0 firmware: announces an "rpmsg-raw" channel (a /dev/rpmsgN on Linux)
- * and, once Linux has loaded the PL and sent "pl on", counts on the two user
- * LEDs, timed by the PL's cycle counter.
+ * and answers its commands. The LEDs on the PL's GPIO are pc-run's (its disk
+ * lights): this core leaves them alone.
  *
  * Commands (e.g. "r5msg 0 'pl'" on Linux):
  *   pl on    start using the PL
  *   pl off   stop using the PL (send before unloading the bitstream)
- *   pl       report PL counter and LED state
+ *   pl       report the PL counter
  *   other    echoed back
  */
 #include <string.h>
@@ -17,13 +17,10 @@
 #include "trace.h"
 
 #define LOCAL_ADDR	0x400
-/* LED pattern advances every 2^25 PL cycles (~0.34 s) */
-#define LED_SHIFT	25
 
 struct state {
 	unsigned int count;
 	int pl_on;
-	uint32_t leds;
 };
 
 static int is_cmd(const void *data, size_t len, const char *cmd)
@@ -48,15 +45,13 @@ static void on_message(uint32_t src, uint32_t dst, const void *data,
 		trace("PL enabled\n");
 		n = snfmt(reply, sizeof(reply), "pl on");
 	} else if (is_cmd(data, len, "pl off")) {
-		if (st->pl_on)
-			pl_set_leds(0);
 		st->pl_on = 0;
 		trace("PL disabled\n");
 		n = snfmt(reply, sizeof(reply), "pl off");
 	} else if (is_cmd(data, len, "pl")) {
 		if (st->pl_on)
-			n = snfmt(reply, sizeof(reply), "pl on, counter %u, leds %u",
-				  (unsigned int)pl_counter(), (unsigned int)st->leds);
+			n = snfmt(reply, sizeof(reply), "pl on, counter %u",
+				  (unsigned int)pl_counter());
 		else
 			n = snfmt(reply, sizeof(reply), "pl off");
 	} else {
@@ -80,15 +75,6 @@ int main(void)
 		trace("name service announcement failed\n");
 	trace("channel announced, addr 0x%x\n", LOCAL_ADDR);
 
-	for (;;) {
+	for (;;)
 		rpmsg_poll(on_message, &st);
-		if (st.pl_on) {
-			uint32_t leds = (pl_counter() >> LED_SHIFT) & 3;
-
-			if (leds != st.leds) {
-				pl_set_leds(leds);
-				st.leds = leds;
-			}
-		}
-	}
 }

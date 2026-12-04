@@ -6,7 +6,8 @@
 
 /*
  * AXI GPIO in the PL on M_AXI_HPM0_LPD (see core/scripts/create_project.tcl):
- *   channel 1: 2 outputs -> KR260 user LEDs UF1/UF2
+ *   channel 1: 10 outputs -> the KR260 carrier's LEDs on the PL (pc-run's
+ *              disk lights; core/constraints/kr260.xdc lists them)
  *   channel 2: 32 inputs <- pl_counter (pl_clk0 cycles, 100 MHz)
  *
  * Only touch these once Linux has loaded the bitstream (it sends "pl on"):
@@ -30,7 +31,7 @@
 
 static inline void pl_set_leds(uint32_t mask)
 {
-	REG32(PL_GPIO_BASE + PL_GPIO_DATA) = mask & 3;
+	REG32(PL_GPIO_BASE + PL_GPIO_DATA) = mask & 0x3ff;
 }
 
 static inline uint32_t pl_counter(void)

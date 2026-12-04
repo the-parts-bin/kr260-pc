@@ -21,7 +21,7 @@ namespace pc {
 constexpr uint32_t LA_LOAD = 0x5000;        // in the load port's font space
 
 struct LaConfig {
-	unsigned set = 0;       // 0 cpu, 1 isa, 2 pc, 3 dma
+	unsigned set = 0;       // 0 cpu, 1 isa, 2 pc, 3 dma, 4 cpu32
 	bool every = false;     // an entry each clock, not only on a change
 	uint64_t match = 0, mask = 0;   // the trigger (mask 0: at once)
 	uint64_t qmask = 0;     // only entries equal to match here (0: all)
@@ -37,7 +37,7 @@ struct LaStatus {
 	unsigned trigger;       // the trigger's entry's index
 };
 
-// The probe set's number for a name (cpu isa pc dma, or 0-3); -1 if none
+// The probe set's number for a name (cpu isa pc dma cpu32, or 0-4); -1 if none
 int la_set(const std::string &name);
 
 void la_arm(Regs &regs, const LaConfig &cfg);

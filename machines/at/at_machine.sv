@@ -2049,7 +2049,10 @@ module at_machine #(
     //          39:32 the byte a device gave, 43:40 DACK0-3, 47:44 DACK4-7,
     //          48 MEMR#, 49 MEMW#, 50 EOP#, 51 DRQ1, 52 DRQ2, 53 DRQ5, 54 HRQ,
     //          55 HLDA, 56 IRQ5, 57 IRQ6, 58 the DMA's DDR access done
-    logic [63:0] la_probe [4];
+    //   4 cpu32  0 VALID&READY, 1 a write, 31:2 the address's 31:2, 63:32
+    //          the doubleword written or read (a 16-bit cycle's word twice)
+    //   5-7    nothing
+    logic [63:0] la_probe [8];
     logic [31:0] la_io_held;
     wire  [31:0] la_io = io_rd || io_wr ? {io_q, wr_byte, port} : la_io_held;
     always_ff @(posedge clk)
@@ -2063,6 +2066,12 @@ module at_machine #(
     assign la_probe[3] = {5'd0, dma_ddr_done, irq1v[6], irq1v[5], dma_hlda, dma_hrq, sb_drq16,
                           fdc_drq, sb_drq, dma_eop_n, dma_mw_n, dma_mr_n, dma2_ack, dma_ack,
                           dma_wbyte, dma_rbyte, dma_addr};
+    assign la_probe[4] = {bus_write ? (bus_wide ? data_out32 : {2{data_out}}) :
+                                      (bus_wide ? din32 : {2{din}}),
+                          address[31:2], bus_write, bus_valid && ready};
+    assign la_probe[5] = '0;
+    assign la_probe[6] = '0;
+    assign la_probe[7] = '0;
     logic_analyzer la (
         .clk(clk), .probe(la_probe),
         .cfg_we(ld_we && ld_font && ld_addr[23:5] == 19'(24'h5000 >> 5)), .cfg_a(ld_addr[4:0]),

@@ -3,6 +3,7 @@
 #include "net.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -13,6 +14,57 @@
 #include <ctime>
 
 namespace pc {
+
+static int64_t now_ms()
+{
+	timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return int64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
+
+DiskLeds::DiskLeds()
+{
+#if defined(__aarch64__)
+	int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
+	if (fd < 0)
+		return;
+	void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x80000000);
+	::close(fd);
+	if (m == MAP_FAILED)
+		return;
+	map_ = m;
+	gpio_ = static_cast<volatile uint32_t *>(m);
+	update();
+#endif
+}
+
+DiskLeds::~DiskLeds()
+{
+	if (gpio_)
+		gpio_[0] = 0;
+	if (map_)
+		munmap(map_, 4096);
+}
+
+void DiskLeds::hit(Light l)
+{
+	last_[l] = now_ms();
+}
+
+void DiskLeds::update()
+{
+	if (!gpio_)
+		return;
+	int64_t t = now_ms();
+	uint32_t v = 0;
+	for (unsigned i = 0; i < LIGHTS; i++)
+		if (last_[i] != 0 && t - last_[i] < ON_MS)
+			v |= 1u << BIT[i];
+	if (v != shown_) {
+		gpio_[0] = v;
+		shown_ = v;
+	}
+}
 
 DiskImage::~DiskImage()
 {
@@ -90,6 +142,9 @@ bool DiskService::poll_ide(Regs &regs)
 		}
 	IdeResponse r;
 	if (ide_) {
+		IdeKind k = ide_->kind(ev.slot());
+		if (k == IdeKind::Disk || k == IdeKind::Cdrom)
+			leds_.hit(k == IdeKind::Cdrom ? DiskLeds::CD : DiskLeds::HD);
 		r = ide_->handle(ev, buf);
 	} else {
 		r.status = 0;
@@ -135,6 +190,7 @@ bool DiskService::poll_net(Regs &regs)
 
 bool DiskService::poll(Regs &regs)
 {
+	leds_.update();
 	uint32_t req = regs.read(reg::BLK_REQ);
 	if (!(req & 1))
 		return false;
@@ -147,6 +203,9 @@ bool DiskService::poll(Regs &regs)
 	DiskImage *img = images_[dev].get();
 	uint8_t data[8 * SECTOR];
 	bool ok = img && count >= 1 && count <= 8;
+	// (the floppy drives are 0-1; 2-3 the XT's hard disks)
+	if (img)
+		leds_.hit(dev == 0 ? DiskLeds::FD0 : dev == 1 ? DiskLeds::FD1 : DiskLeds::HD);
 
 	if (ok && write) {
 		for (unsigned w = 0; w < count * SECTOR / 4; w++) {

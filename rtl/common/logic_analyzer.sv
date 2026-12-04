@@ -1,4 +1,4 @@
-// A logic analyzer inside the machine: 64 probes (one of four sets, the
+// A logic analyzer inside the machine: 64 probes (one of eight sets, the
 // machine's choice of signals) into a ring of 2^AW entries of 72 bits: the
 // probes and the clocks since the previous entry (8 bits). An entry is
 // stored each clock (EVERY) or only when the probes change, and only while
@@ -17,7 +17,7 @@
 // Configuration: bytes written (cfg_we, cfg_a, cfg_d):
 //   00  control: bit 0 arm (restarts a capture), 1 force the trigger,
 //       2 stop
-//   01  bits 1:0 the probe set, bit 2 EVERY
+//   01  bits 1:0 and 3 the probe set (bit 3 its bit 2), bit 2 EVERY
 //   02-03  POST (low byte first)
 //   08-0F  MATCH, 10-17  MASK, 18-1F  QMASK (bits 7:0 first); QMATCH is
 //       MATCH's, so a qualified capture triggers on what it stores
@@ -35,7 +35,7 @@ module logic_analyzer #(
     parameter int AW = 14               // 2^AW entries (at most 14)
 ) (
     input  wire         clk,
-    input  wire  [63:0] probe [4],
+    input  wire  [63:0] probe [8],
 
     input  wire         cfg_we,
     input  wire   [4:0] cfg_a,
@@ -58,7 +58,7 @@ module logic_analyzer #(
     logic [63:0] p, p_last;
     logic [31:0] since;                 // clocks since the last entry
     always_ff @(posedge clk)
-        p <= probe[cfg[1:0]];
+        p <= probe[{cfg[3], cfg[1:0]}];
 
     wire hit = ((p ^ match) & mask) == 0 || force_t;
     wire qual = ((p ^ match) & qmask) == 0;

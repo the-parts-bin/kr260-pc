@@ -19,12 +19,14 @@ Per set:
   pc   each change of CS:EIP, with the port of an I/O cycle
   dma  each transfer (MEMR#/MEMW# falling): the address, the byte; the
        IRQ5/6 changes
+  cpu32  each bus cycle as it completes: read or write, the doubleword's
+       address, the whole doubleword (no status or byte enables)
 """
 import argparse
 import struct
 import sys
 
-SETS = ['cpu', 'isa', 'pc', 'dma']
+SETS = ['cpu', 'isa', 'pc', 'dma', 'cpu32']
 STATUS = {0: 'INTA', 4: 'HALT', 5: 'MEMR', 6: 'MEMW', 9: 'IOR', 10: 'IOW', 13: 'CODE'}
 
 
@@ -86,7 +88,11 @@ def main():
     for k, i in enumerate(samples):
         p, dt = entries[i]
         q = prev if prev is not None else p
-        if pset == 0:
+        if pset == 4:
+            if p & 1 and not (q & 1 and q == p and k):
+                out(i, f'{"WR" if p & 2 else "RD"} {p & 0xfffffffc:08x} '
+                       f'{"<-" if p & 2 else "->"} {p >> 32:08x}')
+        elif pset == 0:
             valid, ready, wr, wide = bits(p, 56, 1), bits(p, 57, 1), bits(p, 58, 1), bits(p, 61, 1)
             if valid and ready and not (bits(q, 56, 1) and bits(q, 57, 1) and
                                         (q & 0xffffffff) == (p & 0xffffffff)):

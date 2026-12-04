@@ -36,6 +36,30 @@ private:
 	std::string path_;
 };
 
+// Disk lights on the KR260 carrier's LEDs on the PL (AXI GPIO channel 1 at
+// 0x80000000; core/constraints/kr260.xdc lists them): on for a moment after
+// each request a drive serves. Only on the board (aarch64, through
+// /dev/mem); elsewhere, or without access, it does nothing.
+class DiskLeds {
+public:
+	enum Light { HD = 0, CD = 1, FD0 = 2, FD1 = 3, LIGHTS = 4 };
+	// The GPIO bit of each light: UF1 the hard disks, UF2 the CD-ROM, the
+	// SFP cage's two the floppy drives (GEM2's and GEM3's, bits 4-9, free)
+	static constexpr unsigned BIT[LIGHTS] = { 0, 1, 2, 3 };
+	static constexpr int ON_MS = 50;
+
+	DiskLeds();
+	~DiskLeds();
+	void hit(Light l);
+	void update();          // called often: turns lights off again
+
+private:
+	volatile uint32_t *gpio_ = nullptr;
+	void *map_ = nullptr;
+	int64_t last_[LIGHTS] = {};
+	uint32_t shown_ = ~0u;
+};
+
 // Answers the mailbox's requests. Devices are numbered as the machine's
 // controllers number them (0-3).
 class DiskService {
@@ -62,6 +86,7 @@ private:
 	std::array<std::unique_ptr<DiskImage>, DEVICES> images_;
 	IdeService *ide_ = nullptr;
 	NetService *net_ = nullptr;
+	DiskLeds leds_;
 	bool poll_ide(Regs &regs);
 	bool poll_net(Regs &regs);
 	void log_request(unsigned dev, bool write, uint64_t lba, unsigned count, bool ok,

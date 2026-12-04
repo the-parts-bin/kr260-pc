@@ -8,7 +8,7 @@ namespace pc {
 
 namespace {
 
-const char *const SET_NAMES[4] = { "cpu", "isa", "pc", "dma" };
+const char *const SET_NAMES[8] = { "cpu", "isa", "pc", "dma", "cpu32", "5", "6", "7" };
 
 void ld(Regs &regs, uint32_t off, const std::vector<uint8_t> &bytes)
 {
@@ -47,7 +47,7 @@ void put32(FILE *f, uint32_t v)
 
 int la_set(const std::string &name)
 {
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < 5; i++)
 		if (name == SET_NAMES[i] || name == std::to_string(i))
 			return i;
 	return -1;
@@ -56,7 +56,7 @@ int la_set(const std::string &name)
 void la_arm(Regs &regs, const LaConfig &cfg)
 {
 	ld(regs, 0x00, { 0x04 });                       // stop
-	ld(regs, 0x01, { uint8_t((cfg.set & 3) | (cfg.every ? 4 : 0)), uint8_t(cfg.post),
+	ld(regs, 0x01, { uint8_t((cfg.set & 3) | (cfg.set & 4 ? 8 : 0) | (cfg.every ? 4 : 0)), uint8_t(cfg.post),
 			 uint8_t(cfg.post >> 8) });
 	ld(regs, 0x08, le64(cfg.match));
 	ld(regs, 0x10, le64(cfg.mask));
@@ -83,7 +83,7 @@ LaStatus la_status(Regs &regs)
 	st.armed = s >> 29 & 1;
 	st.wrapped = s >> 28 & 1;
 	st.entries = 1024u << (s >> 24 & 15);
-	st.set = s >> 16 & 3;
+	st.set = (s >> 16 & 3) | (s >> 17 & 4);
 	st.every = s >> 18 & 1;
 	st.next = s & 0xffff;
 	st.trigger = peek(regs, 0x42) & 0xffff;

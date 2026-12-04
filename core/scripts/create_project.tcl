@@ -290,7 +290,7 @@ connect_bd_net [get_bd_pins rst_const/dout] [get_bd_pins rst_pl/ext_reset_in]
 
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio gpio
 set_property -dict [list \
-    CONFIG.C_GPIO_WIDTH 2 \
+    CONFIG.C_GPIO_WIDTH 10 \
     CONFIG.C_ALL_OUTPUTS 1 \
     CONFIG.C_IS_DUAL 1 \
     CONFIG.C_GPIO2_WIDTH 32 \
