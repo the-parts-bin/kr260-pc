@@ -37,12 +37,12 @@ SingleStepTests 80386 (MIT): real-mode captures from a 386EX, and nand2mario's p
 
 80486 core with x87 (successor of z386). Same licence split.
 
-- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (63 patches)
+- **z486**: <https://github.com/nand2mario/z486.git>, commit `62ae68e3c4c1`; our changes: `scripts/patches/z486/` (104 patches)
 
 zSST: the Voodoo Graphics (SST-1) in SystemVerilog (Apache-2.0), and the memory bridge of its first board, z486 XL (Apache-2.0)
 
-- **zsst**: <https://github.com/nand2mario/zSST.git>, commit `f0d0e7990e83`; our changes: `scripts/patches/zsst/` (5 patches)
-- **z486_xl**: <https://github.com/nand2mario/z486_XL.git>, commit `57c74b0da8f7`, only platform/kv260/rtl/zsst
+- **zsst**: <https://github.com/nand2mario/zSST.git>, commit `f0d0e7990e83`; our changes: `scripts/patches/zsst/` (8 patches)
+- **z486_xl**: <https://github.com/nand2mario/z486_XL.git>, commit `57c74b0da8f7`, only platform/kv260/rtl/zsst; our changes: `scripts/patches/z486_xl/` (1 patch)
 
 PCXT_MiSTer (GPL-3.0; the parts used here are MIT): the MCL86 8088/8086 core (Ted Fried, refactored by Marcus Andrade) and the KFPC-XT chipset chips (kitune-san), the ao486 floppy controller (BSD, Aleksander Osman) and its FIFO. Bring-up parts for the XT (docs/PLAN.md, M1).
 

@@ -1,0 +1,26 @@
+diff --git a/tmu/sst1_tmu_front_staged.sv b/tmu/sst1_tmu_front_staged.sv
+index 9ed8ff6..9872dc2 100644
+--- a/tmu/sst1_tmu_front_staged.sv
++++ b/tmu/sst1_tmu_front_staged.sv
+@@ -162,16 +162,19 @@ module sst1_tmu_front_staged (
+                 p1_q_zero <= p0_q_zero;
+                 p1_q_msb <= p0_q_msb;
+                 p1_reciprocal <= p0_recip_base - p0_recip_correction[24:8];
++                // log2 of the gradient's length: half the log of its square
++                // (14.18 squared: 36 fraction bits), in 8.8
+                 if (p0_grad_max == 0)
+                     p1_base_lod <= 16'sd0;
+                 else
+                     p1_base_lod <= ($signed({1'b0, p0_grad_msb, 8'd0}) +
+                         $signed({8'd0, sst1_log_fraction(p0_grad_fraction)}) -
+-                        16'sd9216) >>> 2;
++                        16'sd9216) >>> 1;
++                // -log2(1/W), 1/W being 2.30
+                 if (!p0_mode[0] || p0_q_negative || p0_q_zero)
+                     p1_perspective_lod <= 16'sd0;
+                 else
+-                    p1_perspective_lod <= $signed({1'b0, 7'd29, 8'd0}) -
++                    p1_perspective_lod <= $signed({1'b0, 7'd30, 8'd0}) -
+                         $signed({1'b0, p0_q_msb, 8'd0}) -
+                         $signed({8'd0, sst1_log_fraction(p0_recip_index)});
+             end

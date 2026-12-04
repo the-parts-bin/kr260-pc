@@ -916,6 +916,21 @@ obj/voodoo-up/Vtb_voodoo_up: voodoo/tb_voodoo_up.sv $(ZSST_PKG) $(ZSST_RTL) | $(
 		$(ZSST_PKG) $(ZSST_RTL) voodoo/tb_voodoo_up.sv
 voodoo-up: obj/voodoo-up/Vtb_voodoo_up
 	obj/voodoo-up/Vtb_voodoo_up
+# The Voodoo's AXI bridge: no read past a write to its line (z486_xl/0001)
+ZXL_BRIDGE := $(CACHE)/z486_xl/platform/kv260/rtl/zsst/sst1_axi_bridge.sv
+obj/voodoo-raw/Vtb_voodoo_raw: voodoo/tb_voodoo_raw.sv $(ZSST)/sst1_pkg.sv $(ZXL_BRIDGE) | $(VERILATOR_NEW)
+	$(VERILATOR_NEW) --binary --timing -Wno-fatal -Wno-lint -Wno-style --timescale 1ns/1ps \
+		--top-module tb_voodoo_raw --Mdir obj/voodoo-raw -o Vtb_voodoo_raw \
+		$(ZSST)/sst1_pkg.sv $(ZXL_BRIDGE) voodoo/tb_voodoo_raw.sv
+voodoo-raw: obj/voodoo-raw/Vtb_voodoo_raw
+	obj/voodoo-raw/Vtb_voodoo_raw
+# The TMU's level of detail against the Voodoo's definition (zsst/0006)
+obj/voodoo-lod/Vtb_voodoo_lod: voodoo/tb_voodoo_lod.sv $(ZSST_PKG) $(ZSST)/tmu/sst1_tmu_front_staged.sv | $(VERILATOR_NEW)
+	$(VERILATOR_NEW) --binary --timing -Wno-fatal -Wno-lint -Wno-style --timescale 1ns/1ps \
+		--top-module tb_voodoo_lod --Mdir obj/voodoo-lod -o Vtb_voodoo_lod \
+		$(ZSST_PKG) $(ZSST)/tmu/sst1_tmu_front_staged.sv voodoo/tb_voodoo_lod.sv
+voodoo-lod: obj/voodoo-lod/Vtb_voodoo_lod
+	obj/voodoo-lod/Vtb_voodoo_lod
 # The card on its two clocks (voodoo/tb_voodoo_card.sv)
 ZSST_BRIDGE := $(CACHE)/z486_xl/platform/kv260/rtl/zsst
 obj/voodoo-card/Vtb_voodoo_card: voodoo/tb_voodoo_card.sv $(ROOT)/rtl/video/voodoo/voodoo_card.sv $(ZSST_PKG) $(ZSST_RTL) | $(VERILATOR_NEW)

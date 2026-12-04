@@ -1,0 +1,71 @@
+diff --git a/platform/kv260/rtl/zsst/sst1_axi_bridge.sv b/platform/kv260/rtl/zsst/sst1_axi_bridge.sv
+index 7cf3e1b..b446f12 100644
+--- a/platform/kv260/rtl/zsst/sst1_axi_bridge.sv
++++ b/platform/kv260/rtl/zsst/sst1_axi_bridge.sv
+@@ -6,6 +6,13 @@
+ // use one ordered AXI ID, but are queued and issued without waiting for earlier
+ // B responses.  This is important on the ZynqMP HP port, where a response can
+ // arrive tens of renderer clocks after AW/W have been accepted.
++//
++// A read must not pass a write to the same memory: AXI orders neither
++// channel against the other, and the frame buffer's read caches fetch a line
++// again right after a write invalidates it (a blend's destination). So a
++// write's FIFO slot stays taken until its B response, at most
++// WRITE_FIFO_DEPTH writes are pending, and a read waits while one of them
++// is in its 64-byte line (address bits 21:6: a false match only waits).
+ module sst1_axi_bridge (
+     input  logic                    aclk,
+     input  logic                    aresetn,
+@@ -90,6 +97,9 @@ module sst1_axi_bridge (
+     logic write_w_fire;
+     logic write_issue;
+     logic write_response;
++    logic [WRITE_FIFO_DEPTH-1:0] write_pending;     // until the B response
++    logic [WRITE_PTR_WIDTH-1:0] write_retire_ptr;   // the oldest pending
++    logic read_hazard;
+ 
+     always_comb begin
+         free_slot_found = 1'b0;
+@@ -99,9 +109,13 @@ module sst1_axi_bridge (
+                 free_slot_found = 1'b1;
+                 free_slot = search_slot[3:0];
+             end
+-        req_ready = req.write ? ((!write_fifo_full || write_issue) &&
+-                                 req.beats == 1) :
+-                                (!m_axi_arvalid && free_slot_found && req.beats != 0);
++        read_hazard = 1'b0;
++        for (int w = 0; w < WRITE_FIFO_DEPTH; w = w + 1)
++            if (write_pending[w] && write_fifo_addr[w][21:6] == req.addr[21:6])
++                read_hazard = 1'b1;
++        req_ready = req.write ? (!write_pending[write_fifo_push_ptr] && req.beats == 1) :
++                                (!m_axi_arvalid && free_slot_found && req.beats != 0 &&
++                                 !read_hazard);
+         outstanding_reads = 5'd0;
+         for (int count_slot = 0; count_slot < 16; count_slot = count_slot + 1)
+             outstanding_reads = outstanding_reads + read_slot_active[count_slot];
+@@ -164,6 +178,8 @@ module sst1_axi_bridge (
+             write_fifo_issue_ptr <= '0;
+             write_fifo_count <= '0;
+             write_outstanding <= '0;
++            write_pending <= '0;
++            write_retire_ptr <= '0;
+             write_aw_sent <= 1'b0;
+             write_w_sent <= 1'b0;
+             read_requests <= 32'd0;
+@@ -185,6 +201,7 @@ module sst1_axi_bridge (
+                     write_fifo_data[write_fifo_push_ptr] <= req.wdata;
+                     write_fifo_strb[write_fifo_push_ptr] <= req.wstrb;
+                     write_fifo_push_ptr <= write_fifo_push_ptr + 1'b1;
++                    write_pending[write_fifo_push_ptr] <= 1'b1;
+                     write_requests <= write_requests + 1'b1;
+                 end else begin
+                     read_slot_active[free_slot] <= 1'b1;
+@@ -230,6 +247,8 @@ module sst1_axi_bridge (
+             if (write_response) begin
+                 if (m_axi_bresp != 2'b00)
+                     sticky_error <= 1'b1;
++                write_pending[write_retire_ptr] <= 1'b0;
++                write_retire_ptr <= write_retire_ptr + 1'b1;
+             end
+         end
+     end

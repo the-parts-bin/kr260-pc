@@ -33,6 +33,9 @@ module voodoo_card (
     input  wire   [7:0] cfg_a,
     input  wire   [7:0] cfg_wdata,
     output logic  [7:0] cfg_q,
+    // The TMU's LOD from the texel gradient (1), or MAME's from the S/W
+    // gradient (0): sst1_tmu_front_staged
+    input  wire         exact_lod,
 
     // The bus: mem_hit its decode of mem_addr; req until done, a doubleword
     input  wire  [31:0] mem_addr,
@@ -200,6 +203,8 @@ module voodoo_card (
     cdc_sync #(.W(32)) init_sync (.clk(gclk), .d(init_enable), .q(g_init));
     cdc_sync #(.W(40)) base_sync (.clk(gclk), .d(mem_base), .q(g_base));
     cdc_sync #(.W(16)) perf_sync (.clk(gclk), .d(perf_a), .q(g_perf_a));
+    logic        g_exact_lod;
+    cdc_sync #(.W(1)) exact_sync (.clk(gclk), .d(exact_lod), .q(g_exact_lod));
 
     logic device_reset_n, reset_busy;
     logic bridge_idle, bridge_writes_idle, request_fifo_empty;
@@ -334,6 +339,7 @@ module voodoo_card (
     sst1_device #(.PERF_COUNTER_BITS(32), .PERF_SNAPSHOT_WHILE_BUSY(1)) device (
         .clk(gclk), .reset_n(device_reset_n),
         .init_write_enable(g_init[0]), .init_remap_enable(g_init[2]),
+        .exact_lod(g_exact_lod),
         .memory_enable(g_mem_on), .memory_writes_idle(memory_writes_idle),
         .fbi_memory_base(fbi_base), .fbi_memory_size(FBI_SIZE),
         .texture_memory_base(tmu_base), .texture_memory_size(TMU_SIZE),

@@ -32,7 +32,7 @@ module tb_voodoo_card;
 
     voodoo_card dut (
         .clk(clk), .rst(rst), .gclk(gclk),
-        .cfg_wr(cfg_wr), .cfg_a(cfg_a), .cfg_wdata(cfg_wdata), .cfg_q(cfg_q),
+        .cfg_wr(cfg_wr), .cfg_a(cfg_a), .cfg_wdata(cfg_wdata), .cfg_q(cfg_q), .exact_lod(1'b1),
         .mem_addr(mem_addr), .is_mem(1'b1), .mem_hit(mem_hit), .req(req), .we(we), .be(be),
         .wdata(wdata), .done(done), .rdata(rdata), .mem_base(40'h1000_0000),
         .video_active(video_active), .ce(ce), .hs(hs), .vs(vs), .blank(blank), .rgb(rgb),

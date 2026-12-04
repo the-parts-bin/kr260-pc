@@ -1,0 +1,20 @@
+diff --git a/fbi/sst1_pixel_pipeline.sv b/fbi/sst1_pixel_pipeline.sv
+--- a/fbi/sst1_pixel_pipeline.sv
++++ b/fbi/sst1_pixel_pipeline.sv
+@@ -331,12 +331,14 @@
+             z_depth = lfb_depth;
+         end else begin
+             z_depth = clamp16(iter_z >>> 12);
++            if (state.fbz_mode[3])
++                z_depth = s0_next.w_depth;
++            // The depth bias applies to the selected depth, W or Z (as
++            // MAME's voodoo: Unreal's extra passes bias the W buffer)
+             if (state.fbz_mode[16])
+                 z_depth = clamp16($signed({32'd0, z_depth}) +
+                                   $signed({{32{state.za_color[15]}},
+                                            state.za_color[15:0]}));
+-            if (state.fbz_mode[3])
+-                z_depth = s0_next.w_depth;
+         end
+         s0_next.depth = z_depth;
+         s0_next.compare_depth = state.fbz_mode[20] ?

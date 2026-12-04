@@ -1533,9 +1533,16 @@ module at_machine #(
         assign card_done = s3_done || vd_done;
         assign card_rdata = vd_hit ? vd_rdata : s3_rdata;
         if (VOODOO) begin : g_voodoo
+            // The Voodoo's options (the load port's font space at 6000h,
+            // pc-run's "voodoo"): bit 0 MAME's LOD, not the exact one
+            logic vd_mame_lod = 1'b0;
+            always_ff @(posedge clk)
+                if (ld_we && ld_font && ld_addr == 24'h006000)
+                    vd_mame_lod <= ld_data[0];
             voodoo_card voodoo (
                 .clk(clk), .rst(rst), .gclk(vd_clk),
                 .cfg_wr(slot2_wr), .cfg_a(slot_a), .cfg_wdata(slot_wdata), .cfg_q(slot2_q),
+                .exact_lod(!vd_mame_lod),
                 .mem_addr(maddr), .is_mem(is_mem), .mem_hit(vd_hit),
                 .req(card_req && vd_hit), .we(bus_write), .be(c_be),
                 .wdata(wide ? data_out32 : {2{data_out}}), .done(vd_done), .rdata(vd_rdata),

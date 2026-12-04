@@ -78,6 +78,9 @@
 //   la force|stop              the trigger now; stop capturing
 //   la status                  "ok STATE set=... entries=N next=N trigger=N"
 //   la dump FILE               the capture into FILE (when done or stopped)
+//   voodoo lod exact|mame      the Voodoo's texture LOD: from the texel
+//                              gradient (the default), or MAME's from the
+//                              S/W gradient (blurs Unreal's large surfaces)
 // Each command is answered with "ok" ("ok ..." for la status) or "error
 // MESSAGE". State lines, sent on connecting and whenever something changes:
 //   floppies N                 number of floppy drives
@@ -819,6 +822,10 @@ int main(int argc, char **argv)
 			control.broadcast("picture " + std::to_string(saturation) + " " + std::to_string(hue));
 		} else if (w[0] == "menu" && w.size() == 2 && (w[1] == "0" || w[1] == "1")) {
 			set_menu(w[1] == "1");
+		} else if (w[0] == "voodoo" && w.size() == 3 && w[1] == "lod" &&
+			   (w[2] == "exact" || w[2] == "mame")) {
+			// The machine's Voodoo options at 6000h in the font space
+			load(shell, 0x6000, true, { uint8_t(w[2] == "mame" ? 1 : 0) });
 		} else if (w[0] == "la" && w.size() >= 2) {
 			if (!cmos)
 				return "error no logic analyzer (an AT's, --cmos)";

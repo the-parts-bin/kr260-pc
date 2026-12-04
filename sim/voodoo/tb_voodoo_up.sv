@@ -23,7 +23,7 @@ module tb_voodoo_up;
 
     sst1_device dut (
         .clk(clk), .reset_n(reset_n),
-        .init_write_enable(1'b1), .init_remap_enable(1'b0), .memory_enable(1'b1),
+        .init_write_enable(1'b1), .init_remap_enable(1'b0), .exact_lod(1'b1), .memory_enable(1'b1),
         .memory_writes_idle(1'b1),
         .fbi_memory_base(40'h0), .fbi_memory_size(24'h80_0000),
         .texture_memory_base(40'h80_0000), .texture_memory_size(24'h80_0000),
