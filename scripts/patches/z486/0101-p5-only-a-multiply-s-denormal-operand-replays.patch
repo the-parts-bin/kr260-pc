@@ -1,0 +1,89 @@
+P5 only: a multiply's denormal operand replays into the core again.
+
+0092's normalizer for denormal multiply operands sat between the stack
+read and the multiplier (p83: -3.25 ns, 37 levels). The queue refuses a
+multiply with a denormal operand again, as before 0092; the core's
+operation reaches the pipe through the shim, and the pipe normalizes only
+those operands (an/bn: arith_operand_*, registers). Adds still take
+denormals at issue (they align with exponent 1, no normalizer).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index 1f75885..db82c48 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -60,7 +60,7 @@ x87_reg_t     pp_result;
+ logic         pp_inx, pp_rup, pp_ovf, pp_unf, pp_inv, pp_den;
+ 
+ x87_p5_pipe #(.TW(1)) pipe (
+-    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .scale_n(pp_scale), .a(opa), .b(opb),
++    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .scale_n(pp_scale), .a(opa), .b(opb), .an(opa), .bn(opb),
+     .precision_control(pc), .rounding_mode(rc), .tag_in(1'b0),
+     .valid(pp_valid), .tag_out(pp_tag), .result(pp_result),
+     .inexact(pp_inx), .rounded_up(pp_rup), .overflow(pp_ovf),
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 997763f..be9e102 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1330,9 +1330,12 @@ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
+ // The pipe and the divider take any non-empty value (NaN and infinity
+-// results, denormal operands: x87_p5_pipe, x87_p5_div)
++// results, denormal operands: x87_p5_pipe, x87_p5_div), but a multiply's
++// denormal operand replays into the core: the pipe normalizes only the
++// operands the core starts (arith_operand_*, registers), not the queue's
++// (its normalizer behind the stack read missed timing by 3 ns)
+ function automatic logic p5_op_class(input logic [1:0] op, input x87_reg_t v);
+-    return v.class_id != X87_EMPTY;
++    return (v.class_id != X87_EMPTY) && ((op != 2'd2) || (v.class_id != X87_DENORMAL));
+ endfunction
+ // (decoded per source and then chosen: the class and the range checks need
+ // not wait for the bypass compare and the 80-bit choice)
+@@ -1578,6 +1581,8 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .go((p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv) || shim_pipe_take),
+     .op(shim_pipe_take ? shim_op : p5h_op),
+     .scale_n(fscale_n),
++    .an(arith_operand_a),
++    .bn(arith_operand_b),
+     .a(shim_pipe_take ? arith_operand_a :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+     .b(shim_pipe_take ? arith_operand_b :
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 740a264..a06f50d 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -19,7 +19,8 @@
+ // times infinity the indefinite value with IE; an infinity otherwise passes
+ // through), carried to the output at the same latency. A denormal operand
+ // (its value 0.sig x 2^(1-16383)) aligns with exponent 1 in an add and goes
+-// into a multiply normalized (exponent 1 - leading zeros), as the executor's
++// into a multiply normalized (exponent 1 - leading zeros; only the core's
++// operations bring one, normalized from an/bn), as the executor's
+ // ax_* and nx_* operands; DE unless a NaN operand decides. A zero product is exact, with the XOR of
+ // the signs; 0 + x is x rounded to the precision, as the microprogram does
+ // (the zero aligns to nothing); 0 + 0 keeps a common sign, else +0 (-0
+@@ -43,6 +44,8 @@ module x87_p5_pipe
+     input  logic signed [16:0] scale_n,     // scale: a x 2^scale_n (b 1.0, or FSCALE's special)
+     input  x87_reg_t      a,                // the first operand (ST(0) side)
+     input  x87_reg_t      b,                // the second
++    input  x87_reg_t      an, bn,           // a and b of a multiply with a denormal operand
++                                            //   (the caller's registered operands, as a and b)
+     input  logic    [1:0] precision_control,
+     input  logic    [1:0] rounding_mode,
+     input  logic [TW-1:0] tag_in,
+@@ -112,8 +115,11 @@ wire  [14:0] ax_b = b_den ? 15'd1 : b.exp;
+ // as it is: the product is far below the smallest denormal either way, and
+ // rounds from its sticky bit alone)
+ wire         nb_sel = b_den && !a_den;
+-wire   [5:0] lz_n = x87_leading_zeros(nb_sel ? b.sig : a.sig);
+-wire  [55:0] n_sig = (nb_sel ? sig_b : sig_a) << lz_n;
++// (from an/bn: the normalizer reads registers, not the operand muxes)
++wire         nb_sel_n = (bn.class_id == X87_DENORMAL) && (an.class_id != X87_DENORMAL);
++wire   [5:0] lz_n = x87_leading_zeros(nb_sel_n ? bn.sig : an.sig);
++wire  [55:0] n_sig = (nb_sel_n ? {bn.sig, bn.guard_bit, bn.round_bit, bn.sticky_bit}
++                               : {an.sig, an.guard_bit, an.round_bit, an.sticky_bit}) << lz_n;
+ wire  [55:0] msig_a = a_den ? n_sig : sig_a;
+ wire  [55:0] msig_b = nb_sel ? n_sig : sig_b;
+ wire signed [16:0] mx_a = a_den ? 17'sd1 - 17'(lz_n) : $signed({2'b00, a.exp});

@@ -1,0 +1,835 @@
+x87: smaller conversion and remainder units (FPU-P5.md 10).
+
+x87_p5_cvt (P5 only) takes four clocks with one leading-zero count, one left
+shift (a load's normalization) and one right shift that ORs what it drops
+into a sticky bit (a tiny store's denormalization; FIST's integer part, a
+whole number being the significand shifted down by 63 - e), instead of a
+shifter per conversion in one clock: only what the direct paths decline
+comes to it. x87_rem (both CPUs) shifts one bit a clock: denormal operands
+normalized and the remainder normalized (or shifted down to a denormal) a
+bit at a time, with no barrel shifter or leading-zero count; FPREM is long
+anyway. Out of context alone: x87_p5_cvt 2,695 to 1,787 LUTs, x87_rem 3,080
+to 871. Both still match the host x87 on every vector (tests/tb_x87_ref.sv,
+which now waits for the converter's done).
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index 6be25ce..149b74e 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -255,6 +255,8 @@ initial begin
+             cv_go = 1'b1;
+             @(negedge clk);
+             cv_go = 1'b0;
++            while (!cv_done) @(posedge clk);
++            @(negedge clk);
+             got = (op >= 15) ? x87_to_m80(cv_result)
+                 : {16'h0, (op == 10) ? {32'h0, cv_tout[31:0]} :
+                           (op == 12) ? {48'h0, cv_tout[15:0]} :
+diff --git a/x87/x87_p5_cvt.sv b/x87/x87_p5_cvt.sv
+index 52c766b..41114b7 100644
+--- a/x87/x87_p5_cvt.sv
++++ b/x87/x87_p5_cvt.sv
+@@ -1,6 +1,6 @@
+ //
+ // x87 P5 conversions
+-// FLD m32/m64, FILD, FST m32/m64 and FIST in one clock (FPU-P5.md 10)
++// FLD m32/m64, FILD, FST m32/m64 and FIST, four clocks (FPU-P5.md 10)
+ //
+ // The Pentium-like CPU's x87 unit does these here instead of in the 486's
+ // executor, as the 387/486 (and a host x87, tests/x87_ref_gen.cpp) do them:
+@@ -18,8 +18,17 @@
+ //                 control; out of range, a NaN or an infinity the integer
+ //                 indefinite with IE; PE, C1
+ //
+-// Results the clock after go, with the executor's commit actions (PUSH for
+-// the loads, TRANSFER for the stores).
++// Only what the direct paths decline comes here (denormal and special
++// loads, stores out of their fast range, careful mode), so all of them share
++// one leading-zero count, one left shift (a load's normalization) and one
++// right shift that ORs what it drops into a sticky bit (a tiny store's
++// denormalization, FIST's integer part), over four clocks:
++//
++//   go     the operand into V (64 bits, a value's {sig, G, R, S} at the top)
++//   1      a load's leading zeros
++//   2      the shift
++//   3      round and pack, the flags: done, the executor's commit action
++//          (PUSH for the loads, TRANSFER for the stores)
+ //
+ module x87_p5_cvt
+     import x87_pkg::*, x87_ucode_pkg::*;
+@@ -43,123 +52,231 @@ module x87_p5_cvt
+     output logic         denormal
+ );
+ 
+-function automatic logic round_inc(input logic [1:0] rc, input logic sign, input logic lsb,
++typedef enum logic [2:0] {K_DIRECT, K_LOAD, K_FILD, K_FST, K_FIST} kind_t;
++
++logic  [1:0] ph;                            // the clock after go: 1, 2, 3
++logic        busy, is_load;
++kind_t       kind;
++logic        m64, sign, whole;              // FIST: no fraction (V holds the integer)
++logic  [1:0] isize, rc;
++logic [63:0] v;                             // the operand bits, then shifted
++logic  [6:0] amt;                           // the shift
++logic        left;                          // ...to the left (a load's normalization)
++logic        lost;                          // bits the right shift dropped
++logic signed [16:0] e;                      // a load's exponent base, a store's exponent
++logic        big;                           // FIST: too large for any size
++x87_reg_t    d_result;                      // the direct results (specials, normal
++logic [63:0] d_tout;                        //   loads, zeros)
++logic        d_inv, d_den;
++
++function automatic logic round_inc(input logic [1:0] r, input logic s, input logic lsb,
+                                    input logic g, input logic st);
+-    case (rc)
++    case (r)
+         2'b00: return g && (st || lsb);
+-        2'b01: return sign && (g || st);
+-        2'b10: return !sign && (g || st);
++        2'b01: return s && (g || st);
++        2'b10: return !s && (g || st);
+         default: return 1'b0;
+     endcase
+ endfunction
+ 
+-// an IEEE m32 or m64 in the register format
+-function automatic x87_reg_t from_ieee(input logic [63:0] raw, input logic m64);
+-    x87_reg_t v;
+-    logic [10:0] e;
+-    logic [51:0] f;
+-    logic [5:0]  lz;
+-    logic        emax;
+-    v = '0;
+-    if (m64) begin
+-        v.sign = raw[63];
+-        e = raw[62:52];
+-        f = raw[51:0];
+-        emax = (e == 11'h7ff);
+-    end else begin
+-        v.sign = raw[31];
+-        e = {3'b000, raw[30:23]};
+-        f = {raw[22:0], 29'h0};
+-        emax = (e == 11'h0ff);
+-    end
+-    if (e == 11'h0) begin
+-        if (f == 52'h0) begin
+-            v.class_id = X87_ZERO;
+-        end else begin
+-            // (a denormal: normal in the extended range)
+-            lz = 6'd0;
+-            for (int i = 0; i <= 51; i++)
+-                if (f[i]) lz = 6'(51 - i);
+-            v.sig = {1'b0, f} << (lz + 6'd1);
+-            v.exp = m64 ? 15'(16383 - 1022 - 1 - lz) : 15'(16383 - 126 - 1 - lz);
+-            v.class_id = X87_NORMAL;
+-        end
+-    end else if (emax) begin
+-        v.exp = 15'h7fff;
+-        v.sig = {1'b1, f};
+-        v.class_id = (f == 52'h0) ? X87_INFINITY : X87_NAN;
+-    end else begin
+-        v.exp = m64 ? 15'(e - 11'd1023 + 15'd16383) : 15'(e - 11'd127 + 15'd16383);
+-        v.sig = {1'b1, f};
+-        v.class_id = X87_NORMAL;
+-    end
+-    return v;
++function automatic logic [6:0] lz64(input logic [63:0] x);
++    logic [6:0] n;
++    n = 7'd64;
++    for (int i = 0; i <= 63; i++)
++        if (x[i]) n = 7'(63 - i);
++    return n;
+ endfunction
+ 
+ always_ff @(posedge clk) begin
+-    done <= go;
++    done <= 1'b0;
+     if (go) begin
+-        commit <= X87_COMMIT_TRANSFER;
+-        result <= a;
+-        transfer_out <= 64'h0;
+-        invalid <= 1'b0;
+-        inexact <= 1'b0;
+-        rounded_up <= 1'b0;
+-        overflow <= 1'b0;
+-        underflow <= 1'b0;
+-        denormal <= 1'b0;
++        logic [10:0] ie;
++        logic [51:0] f;
++        logic        emax, lm64;
++        logic signed [63:0] n;
++        busy <= 1'b1;
++        ph <= 2'd1;
++        isize <= integer_size;
++        rc <= rounding_mode;
++        m64 <= (op == X87_CONVERT_FST_M64);
++        is_load <= (op == X87_CONVERT_FLD_M32) || (op == X87_CONVERT_FLD_M64) ||
++                   (op == X87_CONVERT_FILD);
++        sign <= a.sign;
++        whole <= 1'b0;
++        left <= 1'b0;
++        amt <= 7'd0;
++        big <= 1'b0;
++        d_inv <= 1'b0;
++        d_den <= 1'b0;
++        d_result <= a;
++        d_tout <= 64'h0;
++        v <= {a.sig, a.guard_bit, a.round_bit, a.sticky_bit, 8'h0};
++        kind <= K_DIRECT;
+         case (op)
+             X87_CONVERT_FLD_M32, X87_CONVERT_FLD_M64: begin
+-                logic m64;
+-                x87_reg_t v;
+-                m64 = (op == X87_CONVERT_FLD_M64);
+-                v = from_ieee(transfer_in, m64);
+-                commit <= X87_COMMIT_PUSH;
+-                denormal <= m64 ? ((transfer_in[62:52] == 11'h0) && (transfer_in[51:0] != 52'h0))
+-                                : ((transfer_in[30:23] == 8'h0) && (transfer_in[22:0] != 23'h0));
+-                if ((v.class_id == X87_NAN) && !v.sig[51]) begin
+-                    invalid <= 1'b1;
+-                    v.sig[51] = 1'b1;
++                x87_reg_t r;
++                lm64 = (op == X87_CONVERT_FLD_M64);
++                if (lm64) begin
++                    r.sign = transfer_in[63];
++                    ie = transfer_in[62:52];
++                    f = transfer_in[51:0];
++                    emax = ie == 11'h7ff;
++                end else begin
++                    r.sign = transfer_in[31];
++                    ie = {3'b000, transfer_in[30:23]};
++                    f = {transfer_in[22:0], 29'h0};
++                    emax = ie == 11'h0ff;
+                 end
+-                result <= v;
++                r.guard_bit = 1'b0;
++                r.round_bit = 1'b0;
++                r.sticky_bit = 1'b0;
++                r.sig = {1'b1, f};
++                r.exp = lm64 ? 15'(ie - 11'd1023 + 15'd16383) : 15'(ie - 11'd127 + 15'd16383);
++                r.class_id = X87_NORMAL;
++                sign <= r.sign;
++                if (ie == 11'h0) begin
++                    r.exp = 15'd0;
++                    r.class_id = X87_ZERO;
++                    if (f != 52'h0) begin
++                        // (a denormal: normal in the extended range; its
++                        // leading 1 to bit 63, the exponent below)
++                        kind <= K_LOAD;
++                        v <= {f, 12'h0};
++                        left <= 1'b1;
++                        d_den <= 1'b1;
++                        e <= lm64 ? 17'sd16383 - 17'sd1023 : 17'sd16383 - 17'sd127;
++                    end
++                end else if (emax) begin
++                    r.exp = 15'h7fff;
++                    r.class_id = (f == 52'h0) ? X87_INFINITY : X87_NAN;
++                    if ((f != 52'h0) && !f[51]) begin
++                        d_inv <= 1'b1;
++                        r.sig[51] = 1'b1;
++                    end
++                end
++                d_result <= r;
+             end
+             X87_CONVERT_FILD: begin
+-                logic signed [63:0] n;
+                 case (integer_size)
+                     2'd0: n = {{48{transfer_in[15]}}, transfer_in[15:0]};
+                     2'd1: n = {{32{transfer_in[31]}}, transfer_in[31:0]};
+                     default: n = transfer_in;
+                 endcase
+-                commit <= X87_COMMIT_PUSH;
+-                result <= x87_from_i64(n);
++                sign <= n[63];
++                d_result <= x87_zero(1'b0);
++                if (n != 64'sd0) begin
++                    kind <= K_FILD;
++                    v <= n[63] ? 64'(-n) : n;
++                    left <= 1'b1;
++                end
+             end
+             X87_CONVERT_FST_M32, X87_CONVERT_FST_M64: begin
+-                logic m64, g, st, inc, tiny;
+-                logic [55:0] w;
+-                logic signed [16:0] e, te;
+-                logic [53:0] r;
+-                logic [10:0] emaxv;
+-                m64 = (op == X87_CONVERT_FST_M64);
++                logic fm64;
++                fm64 = (op == X87_CONVERT_FST_M64);
+                 case (a.class_id)
+-                    X87_ZERO:     transfer_out <= m64 ? {a.sign, 63'h0} : {32'h0, a.sign, 31'h0};
+-                    X87_INFINITY: transfer_out <= m64 ? {a.sign, 11'h7ff, 52'h0}
+-                                                      : {32'h0, a.sign, 8'hff, 23'h0};
++                    X87_ZERO:     d_tout <= fm64 ? {a.sign, 63'h0} : {32'h0, a.sign, 31'h0};
++                    X87_INFINITY: d_tout <= fm64 ? {a.sign, 11'h7ff, 52'h0}
++                                                 : {32'h0, a.sign, 8'hff, 23'h0};
+                     X87_NAN: begin
+-                        transfer_out <= m64 ? {a.sign, 11'h7ff, 1'b1, a.sig[50:0]}
+-                                            : {32'h0, a.sign, 8'hff, 1'b1, a.sig[50:29]};
+-                        invalid <= !a.sig[51];
++                        d_tout <= fm64 ? {a.sign, 11'h7ff, 1'b1, a.sig[50:0]}
++                                       : {32'h0, a.sign, 8'hff, 1'b1, a.sig[50:29]};
++                        d_inv <= !a.sig[51];
+                     end
+                     X87_EMPTY: begin
+-                        transfer_out <= m64 ? 64'hfff8_0000_0000_0000 : 64'h0000_0000_ffc0_0000;
+-                        invalid <= 1'b1;
++                        d_tout <= fm64 ? 64'hfff8_0000_0000_0000 : 64'h0000_0000_ffc0_0000;
++                        d_inv <= 1'b1;
+                     end
+                     default: begin
+-                        w = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
+-                        e = (a.class_id == X87_DENORMAL) ? 17'sd1 : $signed({2'b00, a.exp});
+-                        te = e - 17'sd16383 + (m64 ? 17'sd1023 : 17'sd127);
+-                        tiny = te <= 17'sd0;
+-                        if (tiny)
+-                            w = denormalize56(w, te);
++                        logic signed [16:0] te;
++                        te = ((a.class_id == X87_DENORMAL) ? 17'sd1 : $signed({2'b00, a.exp})) -
++                             17'sd16383 + (fm64 ? 17'sd1023 : 17'sd127);
++                        kind <= K_FST;
++                        e <= te;
++                        // (tiny: shifted right by 1 - te before the rounding)
++                        amt <= (te > 17'sd0) ? 7'd0 : (te < -17'sd62) ? 7'd64 : 7'(17'sd1 - te);
++                    end
++                endcase
++            end
++            default: begin                                  // X87_CONVERT_FIST
++                case (integer_size)
++                    2'd0: d_tout <= 64'h0000_0000_0000_8000;
++                    2'd1: d_tout <= 64'h0000_0000_8000_0000;
++                    default: d_tout <= 64'h8000_0000_0000_0000;
++                endcase
++                if (a.class_id == X87_ZERO) begin
++                    d_tout <= 64'h0;
++                end else if ((a.class_id == X87_NORMAL) || (a.class_id == X87_DENORMAL)) begin
++                    logic signed [16:0] ue;
++                    ue = (a.class_id == X87_DENORMAL) ? -17'sd16382 : $signed({2'b00, a.exp}) - 17'sd16383;
++                    kind <= K_FIST;
++                    big <= ue >= 17'sd64;
++                    if (ue >= 17'sd55) begin
++                        // (whole: V >> (63 - ue) is the integer)
++                        whole <= 1'b1;
++                        amt <= (ue >= 17'sd64) ? 7'd0 : 7'(17'sd63 - ue);
++                    end else begin
++                        // (a fraction: the integer in V[63:8] after the shift,
++                        // the guard bit V[7], the sticky below)
++                        amt <= (ue < -17'sd8) ? 7'd64 : 7'(17'sd55 - ue);
++                    end
++                end else begin
++                    d_inv <= 1'b1;                  // (a NaN or an infinity)
++                end
++            end
++        endcase
++    end else if (busy) begin
++        case (ph)
++            2'd1: begin
++                if (left)
++                    amt <= lz64(v);
++                ph <= 2'd2;
++            end
++            2'd2: begin
++                lost <= 1'b0;
++                if (left)
++                    v <= v << amt;
++                else if (amt >= 7'd64) begin
++                    lost <= v != 64'h0;
++                    v <= 64'h0;
++                end else begin
++                    lost <= |(v & ((64'd1 << amt) - 64'd1));
++                    v <= v >> amt;
++                end
++                ph <= 2'd3;
++            end
++            default: begin
++                busy <= 1'b0;
++                done <= 1'b1;
++                commit <= is_load ? X87_COMMIT_PUSH : X87_COMMIT_TRANSFER;
++                result <= d_result;
++                transfer_out <= d_tout;
++                invalid <= d_inv;
++                denormal <= d_den;
++                inexact <= 1'b0;
++                rounded_up <= 1'b0;
++                overflow <= 1'b0;
++                underflow <= 1'b0;
++                case (kind)
++                    K_LOAD, K_FILD: begin
++                        x87_reg_t r;
++                        r = '0;
++                        r.sign = sign;
++                        r.sig = v[63:11];
++                        r.guard_bit = v[10];
++                        r.round_bit = v[9];
++                        r.sticky_bit = |v[8:0];
++                        r.exp = (kind == K_LOAD) ? 15'(e - 17'(amt)) : 15'(17'sd16383 + 17'sd63 - 17'(amt));
++                        r.class_id = X87_NORMAL;
++                        result <= r;
++                    end
++                    K_FST: begin
++                        logic [55:0] w;
++                        logic [53:0] r;
++                        logic g, st, inc, tiny;
++                        logic signed [16:0] te;
++                        w = {v[63:9], v[8] | (|v[7:0]) | lost};
++                        tiny = e <= 17'sd0;
++                        te = e;
+                         if (m64) begin
+                             r = {1'b0, w[55:3]};
+                             g = w[2];
+@@ -169,103 +286,72 @@ always_ff @(posedge clk) begin
+                             g = w[31];
+                             st = |w[30:0];
+                         end
+-                        inc = round_inc(rounding_mode, a.sign, r[0], g, st);
++                        inc = round_inc(rc, sign, r[0], g, st);
+                         r = r + {53'h0, inc};
+                         inexact <= g || st;
+                         rounded_up <= inc;
+                         underflow <= tiny && (g || st);
+-                        emaxv = m64 ? 11'h7ff : 11'h0ff;
+                         if (tiny) begin
+                             // (a denormal, the smallest normal when the rounding
+                             // carried, or a zero)
+-                            if (m64)
+-                                transfer_out <= {a.sign, 10'h0, r[52], r[51:0]};
+-                            else
+-                                transfer_out <= {32'h0, a.sign, 7'h0, r[23], r[22:0]};
++                            transfer_out <= m64 ? {sign, 10'h0, r[52], r[51:0]}
++                                                : {32'h0, sign, 7'h0, r[23], r[22:0]};
+                         end else begin
+                             if (m64 ? r[53] : r[24]) begin
+                                 r = r >> 1;
+                                 te = te + 17'sd1;
+                             end
+-                            if (te >= $signed({6'h0, emaxv})) begin
++                            if (te >= (m64 ? 17'sd2047 : 17'sd255)) begin
+                                 logic to_inf;
+-                                to_inf = overflow_to_infinity(a.sign, rounding_mode);
++                                to_inf = overflow_to_infinity(sign, rc);
+                                 overflow <= 1'b1;
+                                 inexact <= 1'b1;
+                                 rounded_up <= to_inf;
+-                                transfer_out <= m64 ? (to_inf ? {a.sign, 11'h7ff, 52'h0}
+-                                                              : {a.sign, 11'h7fe, {52{1'b1}}})
+-                                                    : (to_inf ? {32'h0, a.sign, 8'hff, 23'h0}
+-                                                              : {32'h0, a.sign, 8'hfe, 23'h7fffff});
++                                transfer_out <= m64 ? (to_inf ? {sign, 11'h7ff, 52'h0}
++                                                              : {sign, 11'h7fe, {52{1'b1}}})
++                                                    : (to_inf ? {32'h0, sign, 8'hff, 23'h0}
++                                                              : {32'h0, sign, 8'hfe, 23'h7fffff});
+                             end else begin
+-                                transfer_out <= m64 ? {a.sign, te[10:0], r[51:0]}
+-                                                    : {32'h0, a.sign, te[7:0], r[22:0]};
++                                transfer_out <= m64 ? {sign, te[10:0], r[51:0]}
++                                                    : {32'h0, sign, te[7:0], r[22:0]};
+                             end
+                         end
+                     end
+-                endcase
+-            end
+-            default: begin                                  // X87_CONVERT_FIST
+-                logic [63:0] indef;
+-                case (integer_size)
+-                    2'd0: indef = 64'h0000_0000_0000_8000;
+-                    2'd1: indef = 64'h0000_0000_8000_0000;
+-                    default: indef = 64'h8000_0000_0000_0000;
+-                endcase
+-                if (a.class_id == X87_ZERO) begin
+-                    transfer_out <= 64'h0;
+-                end else if ((a.class_id == X87_NORMAL) || (a.class_id == X87_DENORMAL)) begin
+-                    logic [55:0] w;
+-                    logic [64:0] mag;
+-                    logic signed [16:0] e;
+-                    logic g, st, inc, big;
+-                    logic [63:0] lim;
+-                    logic [6:0] k;
+-                    w = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
+-                    e = (a.class_id == X87_DENORMAL) ? -17'sd16382 : $signed({2'b00, a.exp}) - 17'sd16383;
+-                    big = 1'b0;
+-                    if (e >= 17'sd64) begin
+-                        big = 1'b1;
+-                        mag = 65'h0; g = 1'b0; st = 1'b0;
+-                    end else if (e >= 17'sd55) begin
+-                        mag = {9'h0, w} << (e - 17'sd55);
+-                        g = 1'b0; st = 1'b0;
+-                    end else if (e >= 17'sd0) begin
+-                        k = 7'(17'sd55 - e);                // fraction bits: 1..55
+-                        mag = {9'h0, w >> k};
+-                        g = w[k - 7'd1];
+-                        st = |(w & ((56'd1 << (k - 7'd1)) - 56'd1));
+-                    end else begin
+-                        mag = 65'h0;
+-                        g = (e == -17'sd1) && w[55];
+-                        st = (e == -17'sd1) ? |w[54:0] : |w;
+-                    end
+-                    inc = round_inc(rounding_mode, a.sign, mag[0], g, st);
+-                    mag = mag + {64'h0, inc};
+-                    // (the magnitude limit: 2^(n-1) - 1, or 2^(n-1) when negative)
+-                    case (integer_size)
+-                        2'd0: lim = a.sign ? 64'h8000 : 64'h7fff;
+-                        2'd1: lim = a.sign ? 64'h8000_0000 : 64'h7fff_ffff;
+-                        default: lim = a.sign ? 64'h8000_0000_0000_0000 : 64'h7fff_ffff_ffff_ffff;
+-                    endcase
+-                    if (big || mag[64] || (mag[63:0] > lim)) begin
+-                        transfer_out <= indef;
+-                        invalid <= 1'b1;
+-                    end else begin
+-                        logic [63:0] v;
+-                        v = a.sign ? (~mag[63:0] + 64'd1) : mag[63:0];
+-                        case (integer_size)
+-                            2'd0: transfer_out <= {48'h0, v[15:0]};
+-                            2'd1: transfer_out <= {32'h0, v[31:0]};
+-                            default: transfer_out <= v;
++                    K_FIST: begin
++                        logic [64:0] mag;
++                        logic g, st, inc;
++                        logic [63:0] lim, val;
++                        if (whole) begin
++                            mag = {1'b0, v};
++                            g = 1'b0;
++                            st = 1'b0;
++                        end else begin
++                            mag = {9'h0, v[63:8]};
++                            g = v[7];
++                            st = lost || (|v[6:0]);
++                        end
++                        inc = round_inc(rc, sign, mag[0], g, st);
++                        mag = mag + {64'h0, inc};
++                        case (isize)
++                            2'd0: lim = sign ? 64'h8000 : 64'h7fff;
++                            2'd1: lim = sign ? 64'h8000_0000 : 64'h7fff_ffff;
++                            default: lim = sign ? 64'h8000_0000_0000_0000 : 64'h7fff_ffff_ffff_ffff;
+                         endcase
+-                        inexact <= g || st;
+-                        rounded_up <= inc;
++                        if (big || mag[64] || (mag[63:0] > lim)) begin
++                            invalid <= 1'b1;        // (d_tout: the integer indefinite)
++                        end else begin
++                            val = sign ? (~mag[63:0] + 64'd1) : mag[63:0];
++                            case (isize)
++                                2'd0: transfer_out <= {48'h0, val[15:0]};
++                                2'd1: transfer_out <= {32'h0, val[31:0]};
++                                default: transfer_out <= val;
++                            endcase
++                            inexact <= g || st;
++                            rounded_up <= inc;
++                        end
+                     end
+-                end else begin
+-                    transfer_out <= indef;
+-                    invalid <= 1'b1;
+-                end
++                    default: ;
++                endcase
+             end
+         endcase
+     end
+diff --git a/x87/x87_rem.sv b/x87/x87_rem.sv
+index cc40310..7ce1461 100644
+--- a/x87/x87_rem.sv
++++ b/x87/x87_rem.sv
+@@ -1,23 +1,32 @@
+ //
+ // x87 Partial Remainder
+-// FPREM and FPREM1, exact: one quotient bit a clock
++// FPREM and FPREM1, exact: one bit a clock
+ //
+ // As the 387/486 (and a host x87, tests/x87_ref_gen.cpp): with D the
+ // exponent difference of ST0 (a) and ST1 (b), D < 64 gives the exact
+ // remainder a - Q b, Q the quotient truncated (FPREM) or rounded to nearest
+ // even (FPREM1), C2 clear and C0/C3/C1 = Q's bits 2/1/0; D >= 64 reduces
+ // partially by 2^(D - N), N = 32 + D mod 32 (the quotient truncated, both
+-// forms), C2
+-// set and C0/C3/C1 clear. The remainder is exact: no PE, no UE, a denormal
+-// when it is that small. NaNs as x87_nan_result (IE for a signaling one);
+-// a infinite or b zero (0 / 0 too) the indefinite value with IE; a zero, or
+-// b infinite, gives a; DE for a denormal operand otherwise. Denormal
+-// operands are normalized first (exponent 1 - leading zeros).
++// forms), C2 set and C0/C3/C1 clear. The remainder is exact: no PE, no UE, a
++// denormal when it is that small. NaNs as x87_nan_result (IE for a
++// signaling one); a infinite or b zero (0 / 0 too) the indefinite value
++// with IE; a zero, or b infinite, gives a; DE for a denormal operand
++// otherwise.
+ //
+-// Restoring long division on the 56-bit significands {sig, G, R, S}: the
+-// remainder r starts as a's, each step subtracts b's where it can (a
+-// quotient bit) and doubles what is left; after the last step the
+-// remainder is r at b's scale (2^(D - N) above it when partial).
++// Everything shifts one bit a clock, so there is no barrel shifter or
++// leading-zero count (FPREM is long anyway):
++//
++//   NORM   denormal operands are normalized (shifted up, the exponent from 1
++//          down)
++//   LOOP   restoring long division on the 56-bit significands {sig, G, R,
++//          S}: the remainder r starts as a's, each step subtracts b's where
++//          it can (a quotient bit) and doubles what is left; after the last
++//          step the remainder is r at b's scale (2^(D - N) above it when
++//          partial); FPREM1 then rounds the quotient to nearest
++//   RNORM  the remainder is normalized (shifted up while the exponent stays
++//          above 1: a denormal when it reaches 1 first), or shifted down to
++//          exponent 1 when it starts below (no bits are lost: the remainder
++//          of two representable values is representable)
+ //
+ module x87_rem
+     import x87_pkg::*;
+@@ -37,83 +46,37 @@ module x87_rem
+     output logic        denormal
+ );
+ 
+-// normalized significands and unbounded exponents
+-function automatic logic [55:0] nsig(input x87_reg_t v);
+-    logic [55:0] s;
+-    s = {v.sig, v.guard_bit, v.round_bit, v.sticky_bit};
+-    return (v.class_id == X87_DENORMAL) ? s << x87_leading_zeros(v.sig) : s;
+-endfunction
+-function automatic logic signed [16:0] nexp(input x87_reg_t v);
+-    return (v.class_id == X87_DENORMAL) ? 17'sd1 - 17'(x87_leading_zeros(v.sig))
+-                                        : $signed({2'b00, v.exp});
+-endfunction
+-
+-logic        [56:0] r;                  // the partial remainder
++typedef enum logic [2:0] {S_IDLE, S_NORM, S_PLAN, S_LOOP, S_RNORM, S_DONE} state_t;
++state_t             st;
++logic        [56:0] r;                  // the dividend, then the partial remainder
+ logic        [55:0] d;                  // the divisor's significand
++logic signed [16:0] ea, eb;             // exponents (bit 55's)
+ logic         [6:0] steps;              // quotient bits left
+ logic         [2:0] qb;
+-logic               sign, fnear, part, last;
+-logic signed [16:0] rexp;               // the remainder's exponent at bit 55 of r
+-x87_reg_t           ain;                // a as given (the result when nothing changes)
+-
+-// a remainder r (< 2^56) at exponent e (bit 55 weight 2^(e - 16383)): packed
+-function automatic x87_reg_t pack_rem(input logic s, input logic [55:0] m, input logic signed [16:0] e);
+-    x87_reg_t v;
+-    logic [5:0] lz;
+-    logic [55:0] n;
+-    logic signed [16:0] ne;
+-    begin
+-        v = '0;
+-        v.sign = s;
+-        if (m == 56'h0) begin
+-            v.class_id = X87_ZERO;
+-            return v;
+-        end
+-        lz = 6'd0;
+-        for (int i = 0; i <= 55; i++)
+-            if (m[i]) lz = 6'(55 - i);
+-        n = m << lz;
+-        ne = e - 17'(lz);
+-        if (ne <= 17'sd0) begin
+-            n = denormalize56(n, ne);
+-            v.class_id = X87_DENORMAL;
+-            v.exp = 15'd0;
+-        end else begin
+-            v.class_id = X87_NORMAL;
+-            v.exp = ne[14:0];
+-        end
+-        {v.sig, v.guard_bit, v.round_bit, v.sticky_bit} = n;
+-        return v;
+-    end
+-endfunction
++logic               sign, fnear, part;
+ 
+ always_ff @(posedge clk) begin
+     done <= 1'b0;
+     if (reset) begin
++        st <= S_IDLE;
+         busy <= 1'b0;
+-        steps <= 7'd0;
+     end else if (start) begin
+         logic a_nan, b_nan;
+-        logic signed [16:0] ea, eb, dd;
+-        logic [55:0] na, nb;
+         a_nan = a.class_id == X87_NAN;
+         b_nan = b.class_id == X87_NAN;
+-        ea = nexp(a);
+-        eb = nexp(b);
+-        na = nsig(a);
+-        nb = nsig(b);
+-        dd = ea - eb;
+-        ain <= a;
++        busy <= 1'b1;
+         sign <= a.sign;
+         fnear <= nearest;
+         qb <= 3'd0;
+         part <= 1'b0;
+         invalid <= 1'b0;
+         denormal <= 1'b0;
+-        busy <= 1'b1;
+-        steps <= 7'd0;
+-        last <= 1'b1;                   // (by default the result is ready next)
+         result <= a;
++        r <= {1'b0, a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
++        d <= {b.sig, b.guard_bit, b.round_bit, b.sticky_bit};
++        ea <= (a.class_id == X87_DENORMAL) ? 17'sd1 : $signed({2'b00, a.exp});
++        eb <= (b.class_id == X87_DENORMAL) ? 17'sd1 : $signed({2'b00, b.exp});
++        st <= S_DONE;                   // (by default the result is ready next)
+         if (a_nan || b_nan) begin
+             result <= x87_nan_result(a, b);
+             invalid <= x87_is_snan(a) || x87_is_snan(b);
+@@ -122,59 +85,116 @@ always_ff @(posedge clk) begin
+             invalid <= 1'b1;
+         end else begin
+             denormal <= (a.class_id == X87_DENORMAL) || (b.class_id == X87_DENORMAL);
+-            if ((a.class_id == X87_ZERO) || (b.class_id == X87_INFINITY) || (dd < -17'sd1)) begin
+-                // (a stays)
+-            end else if (dd == -17'sd1) begin
+-                // |a| < |b|: FPREM keeps a; FPREM1 rounds the quotient to 1
+-                // when |a| > |b| / 2 (a - b, the other sign)
+-                if (nearest && (na > nb)) begin
+-                    result <= pack_rem(!a.sign, 56'({nb, 1'b0} - {1'b0, na}), eb - 17'sd1);
+-                    qb <= 3'd1;
++            if ((a.class_id != X87_ZERO) && (b.class_id != X87_INFINITY))
++                st <= S_NORM;           // (else a stays)
++        end
++    end else begin
++        case (st)
++            S_NORM: begin
++                // (one bit a clock: the divisor and the dividend in parallel)
++                if (!r[55]) begin
++                    r <= {r[55:0], 1'b0};
++                    ea <= ea - 17'sd1;
++                end
++                if (!d[55]) begin
++                    d <= {d[54:0], 1'b0};
++                    eb <= eb - 17'sd1;
+                 end
+-            end else begin
+-                r <= {1'b0, na};
+-                d <= nb;
+-                last <= 1'b0;
+-                if (dd < 17'sd64) begin
++                if (r[55] && d[55])
++                    st <= S_PLAN;
++            end
++            S_PLAN: begin
++                logic signed [16:0] dd;
++                dd = ea - eb;
++                if (dd < -17'sd1) begin
++                    st <= S_DONE;       // (|a| < |b| / 2: a stays)
++                end else if (dd == -17'sd1) begin
++                    // |a| < |b|: FPREM keeps a; FPREM1 rounds the quotient to 1
++                    // when |a| > |b| / 2 (a - b, the other sign: 2b - a at
++                    // a's scale)
++                    if (fnear && (r[55:0] > d)) begin
++                        r <= {d, 1'b0} - r;
++                        sign <= !sign;
++                        qb <= 3'd1;
++                        st <= S_RNORM;
++                    end else begin
++                        st <= S_DONE;
++                    end
++                end else if (dd < 17'sd64) begin
+                     steps <= 7'(dd + 17'sd1);
+-                    rexp <= eb;
++                    ea <= eb;                   // (the remainder's scale)
++                    st <= S_LOOP;
+                 end else begin
+                     // (N + 1 steps: the quotient (a / b) / 2^(D - N), up to
+                     // N + 1 bits; the remainder's scale 2^(D - N) above b's)
+                     steps <= 7'd33 + {2'b00, dd[4:0]};
+                     part <= 1'b1;
+-                    rexp <= eb + dd - (17'sd32 + {12'h0, dd[4:0]});
++                    ea <= eb + dd - (17'sd32 + {12'h0, dd[4:0]});
++                    st <= S_LOOP;
+                 end
+             end
+-        end
+-    end else if (busy && !last) begin
+-        logic [57:0] diff;
+-        logic        bit_q;
+-        diff = {1'b0, r} - {2'b00, d};
+-        bit_q = !diff[57];
+-        qb <= {qb[1:0], bit_q};
+-        if (steps == 7'd1) begin
+-            logic [56:0] rem;
+-            rem = bit_q ? diff[56:0] : r;
+-            last <= 1'b1;
+-            // FPREM1: the quotient to nearest even (2r against b)
+-            if (fnear && !part &&
+-                (({rem, 1'b0} > {2'b00, d}) ||
+-                 (({rem, 1'b0} == {2'b00, d}) && bit_q))) begin
+-                result <= pack_rem(!sign, d - rem[55:0], rexp);
+-                qb <= {qb[1:0], bit_q} + 3'd1;
+-            end else begin
+-                result <= pack_rem(sign, rem[55:0], rexp);
++            S_LOOP: begin
++                logic [57:0] diff;
++                logic        bit_q;
++                diff = {1'b0, r} - {2'b00, d};
++                bit_q = !diff[57];
++                qb <= {qb[1:0], bit_q};
++                if (steps == 7'd1) begin
++                    logic [56:0] rem;
++                    rem = bit_q ? diff[56:0] : r;
++                    // FPREM1: the quotient to nearest even (2r against b)
++                    if (fnear && !part &&
++                        (({rem, 1'b0} > {2'b00, d}) ||
++                         (({rem, 1'b0} == {2'b00, d}) && bit_q))) begin
++                        r <= {1'b0, d} - rem;
++                        sign <= !sign;
++                        qb <= {qb[1:0], bit_q} + 3'd1;
++                    end else begin
++                        r <= rem;
++                    end
++                    st <= S_RNORM;
++                end else begin
++                    r <= bit_q ? {diff[55:0], 1'b0} : {r[55:0], 1'b0};
++                end
++                steps <= steps - 7'd1;
+             end
+-        end else begin
+-            r <= bit_q ? {diff[55:0], 1'b0} : {r[55:0], 1'b0};
+-        end
+-        steps <= steps - 7'd1;
+-    end else if (busy && last) begin
+-        busy <= 1'b0;
+-        done <= 1'b1;
+-        q <= part ? 3'd0 : qb;
+-        partial <= part;
++            S_RNORM: begin
++                // (the remainder to bit 55, or a denormal at exponent 1)
++                if (r[55:0] == 56'h0) begin
++                    st <= S_DONE;
++                end else if (ea < 17'sd1) begin
++                    r <= {1'b0, 1'b0, r[55:1]};
++                    ea <= ea + 17'sd1;
++                end else if (!r[55] && (ea > 17'sd1)) begin
++                    r <= {r[55:0], 1'b0};
++                    ea <= ea - 17'sd1;
++                end else begin
++                    st <= S_DONE;
++                end
++                if ((r[55:0] == 56'h0) || ((ea >= 17'sd1) && (r[55] || (ea == 17'sd1)))) begin
++                    x87_reg_t v;
++                    v = '0;
++                    v.sign = sign;
++                    {v.sig, v.guard_bit, v.round_bit, v.sticky_bit} = r[55:0];
++                    if (r[55:0] == 56'h0)
++                        v.class_id = X87_ZERO;
++                    else if (r[55]) begin
++                        v.class_id = X87_NORMAL;
++                        v.exp = ea[14:0];
++                    end else
++                        v.class_id = X87_DENORMAL;
++                    result <= v;
++                end
++            end
++            S_DONE: begin
++                st <= S_IDLE;
++                busy <= 1'b0;
++                done <= 1'b1;
++                q <= part ? 3'd0 : qb;
++                partial <= part;
++            end
++            default: ;
++        endcase
+     end
+ end
+ 

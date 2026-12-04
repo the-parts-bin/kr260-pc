@@ -1,0 +1,86 @@
+P5 only: FLDCW writes the control word in the unit's queue, not through
+the core (docs/FPU-P5.md 8.6, D5).
+
+FLDCW's operand, which went to control's core as an RX_CONTROL transfer
+through the transfer queue, is a queue kind of its own (PK_FLDCW): at the
+head, with nothing older in flight (their roundings and exceptions are
+under the old control word), it loads the control word. While one is
+queued, control's issue ports report not ready, so later forms are judged
+under its masks (queue_safe). FLDCW no longer uses the transfer queue;
+MSVC's _ftol 28 -> 26 clocks.
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index d33f341..d9bc31f 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1032,8 +1032,10 @@ localparam logic [4:0] PK_NONE = 5'd0, PK_ARITH = 5'd1, PK_FLDST = 5'd2, PK_FXCH
+                        PK_MCMP = 5'd17,    // FCOM/FCOMP m32/m64, FICOM/FICOMP m16/m32
+                        PK_FRND = 5'd18,    // FRNDINT
+                        PK_LDI64 = 5'd19,   // FILD m64
+-                       PK_CORE = 5'd20;    // a register form the core does (D1: queued at issue,
++                       PK_CORE = 5'd20,    // a register form the core does (D1: queued at issue,
+                                            // replayed into the core dispatcher in order)
++                       PK_FLDCW = 5'd21;   // FLDCW: the control word from its operand at the
++                                           // head, nothing in flight (D5: not the core's)
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return ((k >= PK_LDM32) && (k <= PK_LDI32)) || (k == PK_LDI64);
+ endfunction
+@@ -1091,6 +1093,8 @@ function automatic logic [4:0] p5_kind_mem(input logic [10:0] fop);
+         return PK_MCMP;
+     if ((fop[10:8] == 3'b111) && (fop[5:3] == 3'd5))
+         return PK_LDI64;
++    if ((fop[10:8] == 3'b001) && (fop[5:3] == 3'd5))
++        return PK_FLDCW;
+     if (fop[5:3] != 3'd0)
+         return PK_NONE;
+     case (fop[10:8])
+@@ -1184,17 +1188,28 @@ wire core_cmd_ready = ((rx_kind == RX_NONE) || restartable_rx_command) &&
+                    !read_resp_valid;
+ // Direct memory commands remain ordered ahead of later bridge commands. Only
+ // masked-exception mode permits capture while a predecessor is still active.
++// (an FLDCW in the queue: later forms wait to be judged under its masks)
++logic p5_fldcw_queued;
++always_comb begin
++    p5_fldcw_queued = 1'b0;
++    for (int k = 0; k < 4; k++)
++        if ((3'(k) < p5q_count) && (p5q_kind[p5q_head + 2'(k)] == PK_FLDCW))
++            p5_fldcw_queued = 1'b1;
++end
+ assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++                          !p5_fldcw_queued &&
+                           !fxch_q_valid &&
+                           ((p5_kind_direct != PK_NONE) ? (p5q_count != 3'd4) : p5_empty);
+ wire p5_take_direct = direct_m32_valid && direct_m32_ready && (p5_kind_direct != PK_NONE);
+ // (registered terms: the unit's launch takes it; never with another entry)
+ assign st_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++                      !p5_fldcw_queued &&
+                       !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid;
+ wire p5_take_st_now = st_now_valid && st_now_ready;
+ wire  [4:0] p5_kind_rc0 = p5_kind_reg(rc_now_fop);
+ wire  [4:0] p5_kind_rc = (p5_kind_rc0 == PK_NONE) ? PK_CORE : p5_kind_rc0;
+ assign rc_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++                      !p5_fldcw_queued &&
+                       !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid &&
+                       (p5_kind_rc != PK_STM);
+ wire p5_take_rc = rc_now_valid && rc_now_ready;
+@@ -1409,6 +1424,12 @@ always_comb begin
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0;
+         end
++        // (nothing older in flight: their roundings and exceptions are under
++        // the old control word)
++        PK_FLDCW: begin
++            p5h_wait = p5_inflight;
++            p5h_can = 1'b1;
++        end
+         PK_FRND: begin
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0 && p5h_rnd[82];
+@@ -2195,6 +2216,7 @@ always_ff @(posedge clk) begin
+             if (p5_issue) begin
+                 pop_head = 1'b1;
+                 case (p5h_kind)
++                    PK_FLDCW: control_word <= x87_load_control_word(p5h_lo[15:0]);
+                     PK_ARITH: begin
+                         p5_dl_valid[1] <= 1'b1;
+                         p5_dl_arith[1] <= !p5h_isdiv;

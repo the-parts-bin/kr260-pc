@@ -1,0 +1,25 @@
+P5 only: simulation checks that no x87 overlay falls back to its routine.
+
+Careful mode leaves no routine for an x87 form to fall back to (only
+FWAIT's, which makes no port cycle, and those CR0.EM/TS fault in first).
+
+diff --git a/z486.sv b/z486.sv
+index 37b9d7b..2be0b9e 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -818,6 +818,15 @@ wire       x87_d2_regf = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_ca
+                          !((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] >= 3'd4));
+ wire       x87_d2_reghold = x87_d2_regf && !(x87_rc_ready && x87_rc_quiet);
+ // synthesis translate_off
++// (and no x87 overlay falls back to its routine at its first word: careful
++// mode has none to take but FWAIT's, which makes no port cycle)
++always @(posedge clk)
++    if (reset_n && (P5 != 0) && recipe_fallback_taken &&
++        (i.ucode_action == RECIPE_ACTION_X87_OVERLAY) && (i.entry_point != 12'hA28) &&
++        !CR0[3] && !CR0[2] && !x87_off)
++        $fatal(1, "P5: x87 overlay %03x fell back to its routine (CS:EIP %04x:%08x) act=%0d ldr=%0d qs=%0d car=%0d carr=%0d err=%0d busy=%0d",
++               i.entry_point, CS, EIP, x87.direct_active, x87.direct_ld_r, x87_queue_safe, x87_careful, x87.careful_r,
++               x87_error_n, x87_busy_n);
+ // (D5: the Pentium-like CPU makes no x87 port cycles: every form goes
+ // direct, careful mode included, and the routines CR0.EM/TS still take fault
+ // before any)

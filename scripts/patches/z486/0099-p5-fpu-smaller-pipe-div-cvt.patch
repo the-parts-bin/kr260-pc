@@ -1,0 +1,382 @@
+P5 only: smaller pipe, divider and converter (FPU-P5.md 10).
+
+x87_p5_pipe: one denormal normalizer for a multiply (a's when a is
+denormal, else b's; when both are, the product is far below the smallest
+denormal and rounds from its sticky bit either way), one aligner for an add
+(the smaller operand, after the magnitude compare), and one rounding path
+for sums and products (the window and exponent chosen first, then one
+denormalization, rounding and packing). x87_p5_div: denormal operands
+normalized a bit a clock in a setup step instead of by leading-zero counts
+and shifters (one more clock for every divide and root). x87_p5_cvt: a
+load normalized by 16, 8 or 1 bits a clock instead of a leading-zero count
+and a 64-bit shifter. Out of context alone: pipe 3,287 to 2,573 LUTs,
+divider 1,715 to 1,353, converter 1,787 to 1,570; all three still match the
+host x87 on every vector.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/x87/x87_p5_cvt.sv b/x87/x87_p5_cvt.sv
+index 41114b7..d735134 100644
+--- a/x87/x87_p5_cvt.sv
++++ b/x87/x87_p5_cvt.sv
+@@ -20,13 +20,13 @@
+ //
+ // Only what the direct paths decline comes here (denormal and special
+ // loads, stores out of their fast range, careful mode), so all of them share
+-// one leading-zero count, one left shift (a load's normalization) and one
+-// right shift that ORs what it drops into a sticky bit (a tiny store's
+-// denormalization, FIST's integer part), over four clocks:
++// one right shift that ORs what it drops into a sticky bit (a tiny store's
++// denormalization, FIST's integer part); a load is normalized by shifting up
++// 16, 8 or 1 bits a clock:
+ //
+ //   go     the operand into V (64 bits, a value's {sig, G, R, S} at the top)
+-//   1      a load's leading zeros
+-//   2      the shift
++//   1      a load: V shifted up until its bit 63 is set (up to a dozen clocks)
++//   2      a store: the right shift
+ //   3      round and pack, the flags: done, the executor's commit action
+ //          (PUSH for the loads, TRANSFER for the stores)
+ //
+@@ -79,13 +79,6 @@ function automatic logic round_inc(input logic [1:0] r, input logic s, input log
+     endcase
+ endfunction
+ 
+-function automatic logic [6:0] lz64(input logic [63:0] x);
+-    logic [6:0] n;
+-    n = 7'd64;
+-    for (int i = 0; i <= 63; i++)
+-        if (x[i]) n = 7'(63 - i);
+-    return n;
+-endfunction
+ 
+ always_ff @(posedge clk) begin
+     done <= 1'b0;
+@@ -227,15 +220,25 @@ always_ff @(posedge clk) begin
+     end else if (busy) begin
+         case (ph)
+             2'd1: begin
+-                if (left)
+-                    amt <= lz64(v);
+-                ph <= 2'd2;
++                // (a load: normalized, the count in amt)
++                if (left && !v[63]) begin
++                    if (v[63:48] == 16'h0) begin
++                        v <= {v[47:0], 16'h0};
++                        amt <= amt + 7'd16;
++                    end else if (v[63:56] == 8'h0) begin
++                        v <= {v[55:0], 8'h0};
++                        amt <= amt + 7'd8;
++                    end else begin
++                        v <= {v[62:0], 1'b0};
++                        amt <= amt + 7'd1;
++                    end
++                end else begin
++                    ph <= left ? 2'd3 : 2'd2;
++                end
+             end
+             2'd2: begin
+                 lost <= 1'b0;
+-                if (left)
+-                    v <= v << amt;
+-                else if (amt >= 7'd64) begin
++                if (amt >= 7'd64) begin
+                     lost <= v != 64'h0;
+                     v <= 64'h0;
+                 end else begin
+diff --git a/x87/x87_p5_div.sv b/x87/x87_p5_div.sv
+index fd0ab92..a5715cb 100644
+--- a/x87/x87_p5_div.sv
++++ b/x87/x87_p5_div.sv
+@@ -14,9 +14,9 @@
+ //              (itself)
+ //   DE         a denormal operand, unless a NaN or a zero divisor decides
+ //              first (a square root: a positive denormal)
+-//   denormals  normalized first (exponent 1 - leading zeros), as the
+-//              executor's nx_* operands; the operands' 53-bit significands
+-//              (the executor divides those, without G/R/S)
++//   denormals  normalized first, a bit a clock (exponent from 1 down), as
++//              the executor's nx_* operands; then the top 53 bits (the
++//              executor divides those, without G/R/S)
+ //   divide     restoring division to 56 quotient bits (q0, the integer bit,
+ //              to q55) and a sticky bit from the remainder
+ //   sqrt       restoring square root of the radicand {0, sig} (odd biased
+@@ -26,6 +26,8 @@
+ //              OE, UE, the masked overflow value, C1)
+ //
+ //   go:        operands in (a / b, or sqrt a)
++//   norm:      a denormal operand shifted up a bit a clock; one clock for
++//              normal ones (the setup)
+ //   28 clocks: two bits each
+ //   done:      the result and flags for one clock (30 clocks after go;
+ //              a special three clocks after go)
+@@ -58,7 +60,9 @@ logic [52:0] dsr;                           // the divisor's significand
+ logic [55:0] q;                             // result bits, the first at the top when done
+ logic [53:0] rad;                           // the radicand (square root)
+ logic  [4:0] steps;                         // pairs of bits left
+-logic        sign, special, finish, is_sqrt;
++logic        sign, special, finish, is_sqrt, norm;
++logic [55:0] na, nb;                        // the operands' {sig, G, R, S}, being normalized
++logic signed [16:0] xa, xb;                 // ...and their exponents
+ logic signed [16:0] exp;
+ logic  [1:0] pc, rc;
+ x87_reg_t    spec_val;
+@@ -90,18 +94,6 @@ function automatic logic [58:0] sqrt_step(input logic [57:0] r, input logic [55:
+     end
+ endfunction
+ 
+-// normalized 53-bit significand and unbounded exponent (x87_executor nx_*)
+-function automatic logic [52:0] nsig53(input x87_reg_t v);
+-    logic [55:0] s;
+-    s = {v.sig, v.guard_bit, v.round_bit, v.sticky_bit};
+-    if (v.class_id == X87_DENORMAL) s = s << x87_leading_zeros(v.sig);
+-    return s[55:3];
+-endfunction
+-function automatic logic signed [16:0] nexp(input x87_reg_t v);
+-    return (v.class_id == X87_DENORMAL) ? 17'sd1 - 17'(x87_leading_zeros(v.sig))
+-                                        : $signed({2'b00, v.exp});
+-endfunction
+-
+ // the radicand's pair for step k (0 first): 27 pairs from rad, then zeros
+ function automatic logic [1:0] rad_pair(input logic [53:0] r, input logic [5:0] k);
+     return (k < 6'd27) ? r[6'd53 - {k[4:0], 1'b0} -: 2] : 2'b00;
+@@ -152,8 +144,7 @@ always_ff @(posedge clk) begin
+         steps <= 5'd0;
+     end else if (go) begin
+         logic a_nan, b_nan, a_den, b_den;
+-        logic signed [16:0] ea, eb, ue;
+-        logic [52:0] sa;
++        logic signed [16:0] ea, eb;
+         a_nan = a.class_id == X87_NAN;
+         b_nan = b.class_id == X87_NAN;
+         a_den = a.class_id == X87_DENORMAL;
+@@ -170,9 +161,13 @@ always_ff @(posedge clk) begin
+         spec_zde <= 1'b0;
+         spec_val <= a;
+         steps <= 5'd0;
+-        sa = nsig53(a);
+-        ea = nexp(a);
+-        eb = nexp(b);
++        ea = a_den ? 17'sd1 : $signed({2'b00, a.exp});
++        eb = b_den ? 17'sd1 : $signed({2'b00, b.exp});
++        na <= {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
++        nb <= {b.sig, b.guard_bit, b.round_bit, b.sticky_bit};
++        xa <= ea;
++        xb <= eb;
++        norm <= 1'b0;
+         if (sqrt) begin
+             sign <= a.sign;
+             denormal <= a_den && !a.sign;
+@@ -186,10 +181,7 @@ always_ff @(posedge clk) begin
+                 spec_val <= a;
+             end else begin
+                 special <= 1'b0;
+-                steps <= 5'd28;
+-                ue = ea - 17'sd16383;
+-                exp <= 17'sd16383 + (ue >>> 1);
+-                rad <= ea[0] ? {1'b0, sa} : {sa, 1'b0};
++                norm <= 1'b1;
+             end
+         end else begin
+             sign <= a.sign ^ b.sign;
+@@ -213,10 +205,32 @@ always_ff @(posedge clk) begin
+                 spec_val <= x87_zero(a.sign ^ b.sign);
+             end else begin
+                 special <= 1'b0;
+-                steps <= 5'd28;
+-                exp <= ea - eb + 17'sd16382;
+-                rem <= {5'b00000, sa};
+-                dsr <= nsig53(b);
++                norm <= 1'b1;
++            end
++        end
++    end else if (busy && norm) begin
++        // (the operands to bit 55, a bit a clock, then the setup)
++        if (!na[55] || (!is_sqrt && !nb[55])) begin
++            if (!na[55]) begin
++                na <= {na[54:0], 1'b0};
++                xa <= xa - 17'sd1;
++            end
++            if (!is_sqrt && !nb[55]) begin
++                nb <= {nb[54:0], 1'b0};
++                xb <= xb - 17'sd1;
++            end
++        end else begin
++            logic signed [16:0] ue;
++            norm <= 1'b0;
++            steps <= 5'd28;
++            if (is_sqrt) begin
++                ue = xa - 17'sd16383;
++                exp <= 17'sd16383 + (ue >>> 1);
++                rad <= xa[0] ? {1'b0, na[55:3]} : {na[55:3], 1'b0};
++            end else begin
++                exp <= xa - xb + 17'sd16382;
++                rem <= {5'b00000, na[55:3]};
++                dsr <= nb[55:3];
+             end
+         end
+     end else if (busy && !finish) begin
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 6d9bac0..4c6e828 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -104,19 +104,19 @@ wire         a_den = a.class_id == X87_DENORMAL;
+ wire         b_den = b.class_id == X87_DENORMAL;
+ wire  [14:0] ax_a = a_den ? 15'd1 : a.exp;
+ wire  [14:0] ax_b = b_den ? 15'd1 : b.exp;
+-wire   [5:0] lz_a = x87_leading_zeros(a.sig);
+-wire   [5:0] lz_b = x87_leading_zeros(b.sig);
+-wire  [55:0] msig_a = a_den ? sig_a << lz_a : sig_a;
+-wire  [55:0] msig_b = b_den ? sig_b << lz_b : sig_b;
+-wire signed [16:0] mx_a = a_den ? 17'sd1 - 17'(lz_a) : $signed({2'b00, a.exp});
+-wire signed [16:0] mx_b = b_den ? 17'sd1 - 17'(lz_b) : $signed({2'b00, b.exp});
++// (one normalizer: a's when a is denormal, else b's; when both are, b stays
++// as it is: the product is far below the smallest denormal either way, and
++// rounds from its sticky bit alone)
++wire         nb_sel = b_den && !a_den;
++wire   [5:0] lz_n = x87_leading_zeros(nb_sel ? b.sig : a.sig);
++wire  [55:0] n_sig = (nb_sel ? sig_b : sig_a) << lz_n;
++wire  [55:0] msig_a = a_den ? n_sig : sig_a;
++wire  [55:0] msig_b = nb_sel ? n_sig : sig_b;
++wire signed [16:0] mx_a = a_den ? 17'sd1 - 17'(lz_n) : $signed({2'b00, a.exp});
++wire signed [16:0] mx_b = nb_sel ? 17'sd1 - 17'(lz_n) : $signed({2'b00, ax_b});
+ 
+-// add/subtract: order by magnitude and align. Both alignments are made at
+-// once, each straight from the inputs (b to a's exponent, and a to b's),
+-// and the magnitude compare only chooses between them at the end, so it
+-// is not in front of the shifter. Equal exponents shift by nothing either
+-// way; the alignment the compare does not choose may have a wrapped
+-// distance, which is never used.
++// add/subtract: order by magnitude, then align the smaller operand to the
++// larger one's exponent (one shifter, after the compare)
+ function automatic logic [55:0] align_to(input logic [55:0] v, input logic [14:0] delta);
+     logic [55:0] dropped, r;
+     begin
+@@ -135,17 +135,17 @@ endfunction
+ logic [55:0] e0_big, e0_aligned;
+ logic [14:0] e0_exp;               // (the larger operand's: a normal's, or 0)
+ logic        e0_sign, e0_small_sign, e0_b_sign;
+-wire  [55:0] e0_b_to_a = align_to(sig_b, ax_a - ax_b);
+-wire  [55:0] e0_a_to_b = align_to(sig_a, ax_b - ax_a);
+ wire         e0_a_small = a_smaller(a, b);
++wire  [55:0] e0_small_aligned = align_to(e0_a_small ? sig_a : sig_b,
++                                         e0_a_small ? (ax_b - ax_a) : (ax_a - ax_b));
+ always_comb begin
+     e0_b_sign = b.sign ^ (op == OP_SUB);
+     if (!e0_a_small) begin
+-        e0_big = sig_a;  e0_aligned = e0_b_to_a;
++        e0_big = sig_a;  e0_aligned = e0_small_aligned;
+         e0_sign = a.sign;  e0_small_sign = e0_b_sign;
+         e0_exp = ax_a;
+     end else begin
+-        e0_big = sig_b;  e0_aligned = e0_a_to_b;
++        e0_big = sig_b;  e0_aligned = e0_small_aligned;
+         e0_sign = e0_b_sign;  e0_small_sign = a.sign;
+         e0_exp = ax_b;
+     end
+@@ -283,66 +283,45 @@ logic   [57:0] e2_p11;
+ logic   [26:0] e2_limb1_lo;
+ logic   [30:0] e2_limb2;
+ 
+-// add: round and pack (a tiny sum denormalized first: one rounding)
+-x87_ranged_t e2_add_packed;
+-always_comb begin
+-    logic [67:0] prepared, rounded;
+-    logic [55:0] w56;
+-    logic        g, st, inc, tiny;
+-    tiny = e2_exp <= 17'sd0;
+-    w56 = tiny ? denormalize56(e2_work, e2_exp) : e2_work;
+-    if (e2_pc == 2'b00) begin
+-        prepared = {44'h0, w56[55:32]};
+-        g = w56[31];
+-        st = |w56[30:0];
+-    end else begin
+-        prepared = {15'h0, w56[55:3]};
+-        g = w56[2];
+-        st = |w56[1:0];
+-    end
+-    inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
+-                           : directed_increment(e2_sign, e2_rc, g || st);
+-    rounded = prepared + {67'h0, inc};
+-    e2_add_packed = pack_ranged(e2_sign, e2_exp, tiny, rounded, e2_pc, e2_rc, g || st, inc);
+-end
+-
+-// multiply: the product, normalize, round and pack (a tiny product
+-// denormalized first: one rounding)
+-x87_ranged_t e2_mul_packed;
++// the window to round: the normalized sum, or the product normalized (by
++// one bit) to {sig, G, R, S}; then one rounding for both (a tiny result
++// denormalized first)
++x87_ranged_t e2_packed;
+ always_comb begin
+     logic [111:0] product;
+     logic  [31:0] top_sum;
+-    logic  [52:0] nsig;
+-    logic         ng, nr, ns, g, st, inc, tiny;
+-    logic  [67:0] prepared, rounded;
++    logic  [55:0] w56;
+     logic signed [16:0] exp;
++    logic  [67:0] prepared, rounded;
++    logic         g, st, inc, tiny;
+     top_sum = {1'b0, e2_p11[57:27]} + {28'b0, e2_limb2[30:27]};
+     product = {top_sum[30:0], e2_limb2[26:0], e2_limb1_lo, e2_p00_lo};
+-    if (product[111]) begin
+-        nsig = product[111:59]; ng = product[58]; nr = product[57];
+-        ns = |product[56:0];
++    if (!e2_mul) begin
++        w56 = e2_work;
++        exp = e2_exp;
++    end else if (product[111]) begin
++        w56 = {product[111:57], |product[56:0]};
+         exp = e2_exp + 17'sd1;
+     end else begin
+-        nsig = product[110:58]; ng = product[57]; nr = product[56];
+-        ns = |product[55:0];
++        w56 = {product[110:56], |product[55:0]};
+         exp = e2_exp;
+     end
+     tiny = exp <= 17'sd0;
+     if (tiny)
+-        {nsig, ng, nr, ns} = denormalize56({nsig, ng, nr, ns}, exp);
++        w56 = denormalize56(w56, exp);
+     if (e2_pc == 2'b00) begin
+-        prepared = {44'h0, nsig[52:29]};
+-        g = nsig[28];
+-        st = |nsig[27:0] || ng || nr || ns;
++        prepared = {44'h0, w56[55:32]};
++        g = w56[31];
++        st = |w56[30:0];
+     end else begin
+-        prepared = {15'h0, nsig};
+-        g = ng;
+-        st = nr || ns;
++        prepared = {15'h0, w56[55:3]};
++        g = w56[2];
++        st = |w56[1:0];
+     end
+     inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
+                            : directed_increment(e2_sign, e2_rc, g || st);
+     rounded = prepared + {67'h0, inc};
+-    e2_mul_packed = pack_ranged(e2_sign, exp, tiny, rounded, e2_pc, e2_rc, g || st, inc);
++    e2_packed = pack_ranged(e2_sign, exp, tiny, rounded, e2_pc, e2_rc, g || st, inc);
+ end
+ 
+ // ---------------------------------------------------------------------
+@@ -430,11 +409,11 @@ always_ff @(posedge clk) begin
+         overflow <= 1'b0;
+         underflow <= 1'b0;
+     end else begin
+-        result <= e2_mul ? e2_mul_packed.value : e2_add_packed.value;
+-        inexact <= e2_mul ? e2_mul_packed.inexact : e2_add_packed.inexact;
+-        rounded_up <= e2_mul ? e2_mul_packed.rounded_up : e2_add_packed.rounded_up;
+-        overflow <= e2_mul ? e2_mul_packed.overflow : e2_add_packed.overflow;
+-        underflow <= e2_mul ? e2_mul_packed.underflow : e2_add_packed.underflow;
++        result <= e2_packed.value;
++        inexact <= e2_packed.inexact;
++        rounded_up <= e2_packed.rounded_up;
++        overflow <= e2_packed.overflow;
++        underflow <= e2_packed.underflow;
+     end
+ end
+ 

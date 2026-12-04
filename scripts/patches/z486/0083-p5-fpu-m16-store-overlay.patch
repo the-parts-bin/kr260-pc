@@ -1,0 +1,268 @@
+P5 only: FIST/FISTP m16 without fallback words (docs/FPU-P5.md 8.6, D5).
+
+The shared m16 store overlay (A08) fell back to its 386 routine at its
+first word when the unit's store path was still busy (an FNSTCW just before
+it, say). The Pentium-like CPU has its own (BE8-BEA): BITS16, then a store
+word that writes the result in the cycle it arrives and retires, as the
+m32 one (B10); D2 holds it while the store path is busy (z486.sv x87_st16),
+its command enters control at issue and its store path frees at the write.
+
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+index 0f886f1..95ae0d2 100644
+--- a/pla_group_entry_p5.hex
++++ b/pla_group_entry_p5.hex
+@@ -707,9 +707,9 @@
+ 242f9090be4242f9090be4
+ 242f9090be4242f9090be4
+ 242f9090be4242f9090be4
+-20682081a0820682081a08
++206fa081be8206fa081be8
+ 242f9090be4242f9090be4
+-20682081a0820682081a08
++206fa081be8206fa081be8
+ 202c7080b1c202c7080b1c
+ 206f6481bd9206f6481bd9
+ 202c7080b1c202c7080b1c
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index c64954c..286b36b 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B58 B67 BB9 BD1 BD9
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B58 B67 BB9 BD1 BD9 BE8
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 6f900ca..77cc18b 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -613,6 +613,14 @@ PATCHES += [
+     # (z486.sv x87_regm)
+     Patch(0xBE4, "x87 register overlay (P5): command posted at issue", copy_from=0x20E),
+     Patch(0xBE5, "x87 register overlay (P5): retire", copy_from=0x20F),
++    # FIST/FISTP m16 (544), the Pentium-like CPU's own overlay: no fallback
++    # words (careful mode has no routine to fall back to; D2 holds it while
++    # the store path is busy, z486.sv x87_st16), BITS16, then the store word
++    # writes the result in the cycle it arrives and retires, as B10.
++    Patch(0xBE8, "x87 m16 store overlay (P5): BITS16 (54A)", copy_from=0x54A),
++    Patch(0xBE9, "x87 m16 store overlay (P5): store word, write the result and retire",
++          copy_from=0x0AE, fields=dict(op=0, dst=DEST_USTEP_X87_STORE)),
++    Patch(0xBEA, "x87 m16 store overlay (P5): RNI delay slot waits for the write", copy_from=0x047),
+     Patch(0xBCF, "x87 DB register overlay (P5): command posted at issue", copy_from=0x20E),
+     Patch(0xBD0, "x87 DB register overlay (P5): retire", copy_from=0x20F),
+ ]
+@@ -1231,6 +1239,10 @@ OVERLAY_RECIPES = [
+                   (0xCC0, 0xCC1, 0xCC2), OverlayQualifier.X87_FLDENV,
+                   RecipeAction.X87_OVERLAY, "x87-direct-restore",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True, switch_only=True),
++    OverlayRecipe("x87-st-m16-p5", 0x544, 0xBE8, EarlyKind.SEQ,
++                  (0xBE8, 0xBE9, 0xBEA), OverlayQualifier.X87_ST_M16,
++                  RecipeAction.X87_OVERLAY, "x87-direct-store",
++                  ("ea", "paging", "x87-order"), True, p5=True),
+     OverlayRecipe("x87-fwait", 0x3BD, 0xA28, EarlyKind.NONE,
+                   (0xA28, 0xA29), OverlayQualifier.X87_FWAIT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index df8b745..daf6334 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -3046,9 +3046,9 @@ BF7FFFFFFF
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFD2FFF
++1FF1FFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/tests/ucode_pd.hex b/tests/ucode_pd.hex
+index 4be06c7..0107ff7 100644
+--- a/tests/ucode_pd.hex
++++ b/tests/ucode_pd.hex
+@@ -3046,9 +3046,9 @@
+ 00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00000b008400001ffffd2fff
++0020eb008441801ff1fff8da
++00802b008400001fffffff3f
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode.hex b/ucode.hex
+index df8b745..daf6334 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -3046,9 +3046,9 @@ BF7FFFFFFF
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFD2FFF
++1FF1FFF8DA
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index 338b153..ccdaac9 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -3053,9 +3053,9 @@ CONTENT BEGIN
+     BE5 : 1FFFFFF8FF;
+     BE6 : 1FFFFFFFFF;
+     BE7 : 1FFFFFFFFF;
+-    BE8 : 1FFFFFFFFF;
+-    BE9 : 1FFFFFFFFF;
+-    BEA : 1FFFFFFFFF;
++    BE8 : 1FFFFD2FFF;
++    BE9 : 1FF1FFF8DA;
++    BEA : 1FFFFFFF3F;
+     BEB : 1FFFFFFFFF;
+     BEC : 1FFFFFFFFF;
+     BED : 1FFFFFFFFF;
+diff --git a/ucode_pd.hex b/ucode_pd.hex
+index 4be06c7..0107ff7 100644
+--- a/ucode_pd.hex
++++ b/ucode_pd.hex
+@@ -3046,9 +3046,9 @@
+ 00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00000b008400001ffffd2fff
++0020eb008441801ff1fff8da
++00802b008400001fffffff3f
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 8b0114c..2bea1e9 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -72,6 +72,7 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fnstenv16-p5` | `3ED` | `C40` | `X87_OVERLAY` | `C40 C41 C42` | ea, paging, x87-order |
+ | `x87-frstor16-p5` | `45C` | `C60` | `X87_OVERLAY` | `C60 C61 C62` | ea, paging, x87-order |
+ | `x87-fldenv16-p5` | `459` | `CC0` | `X87_OVERLAY` | `CC0 CC1 CC2` | ea, paging, x87-order |
++| `x87-st-m16-p5` | `544` | `BE8` | `X87_OVERLAY` | `BE8 BE9 BEA` | ea, paging, x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `x87-st-m64-p5` | `540` | `B12` | `X87_OVERLAY` | `B12 B13 B14 B15` | ea, paging, x87-order |
+@@ -85,4 +86,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 34.
++Qualified overlays: 35.
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index a4d6bbe..1cae683 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -96,6 +96,12 @@ function automatic logic [11:0] recipe_effective_entry(
+             if (p5 && ((modrm[7:6] != 2'b11) && (((opcode == 8'hDB) && (modrm[5:3] == 3'd5)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd4)))))
+                 recipe_effective_entry = 12'hBD9;
+         end
++        12'h544: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
++                recipe_effective_entry = 12'hBE8;
++            else if (((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
++                recipe_effective_entry = 12'hA08;
++        end
+         12'h3BD: begin
+             if ((opcode == 8'h9B))
+                 recipe_effective_entry = 12'hA28;
+@@ -110,10 +116,6 @@ function automatic logic [11:0] recipe_effective_entry(
+             if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5)))
+                 recipe_effective_entry = 12'hA25;
+         end
+-        12'h544: begin
+-            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
+-                recipe_effective_entry = 12'hA08;
+-        end
+         12'h04A: begin
+             if ((modrm[7:6] != 2'b11))
+                 recipe_effective_entry = 12'h9CB;
+@@ -154,6 +156,7 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hC40: recipe_fallback_entry = 12'h3ED;
+         12'hC60: recipe_fallback_entry = 12'h45C;
+         12'hCC0: recipe_fallback_entry = 12'h459;
++        12'hBE8: recipe_fallback_entry = 12'h544;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'hB12: recipe_fallback_entry = 12'h540;
+@@ -194,6 +197,7 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hC40: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hC60: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hCC0: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBE8: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB12: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -567,6 +571,10 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hBE8: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA28: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/z486.sv b/z486.sv
+index 80fe28e..d9a4cea 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -725,6 +725,8 @@ wire       x87_size32 = x87_st1 || x87_st2 || x87_ld2 ||
+ wire       x87_sw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1C);
+ // (and FNSTCW m16's, B1E: BITS16, then its store word writes and retires)
+ wire       x87_cw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1E);
++// (and FIST/FISTP m16's, BE8: BITS16, then its one store word as B10's)
++wire       x87_st16 = (P5 != 0) && (i_bus.entry_point == 12'hBE8);
+ // (and FNSAVE's and FNSTENV's stream overlays, B21 and B58: the 32-bit
+ // protected format only, the others switch; D2 holds them until the unit
+ // can take them, its FOP entering control's queue at issue)
+@@ -764,7 +766,7 @@ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_
+                            (!x87_d2_routine && x87_d2_to16));
+ wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_fmt16;
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+-                        (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1) && !x87_store_idle) ||
++                        (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1 || x87_st16) && !x87_store_idle) ||
+                          ((x87_sv2 || x87_rs2) && !(x87_sv2_ready && x87_rc_quiet)));
+ // P5: an m32/m16 load the unit takes (the overlays 9C5, A2A) probes the L1
+ // from D2 at its issue, when the data pipeline is quiet (data_access
+@@ -796,7 +798,7 @@ wire       x87_d2_reghold = x87_d2_regf && !(x87_rc_ready && x87_rc_quiet);
+ // (the one-word store overlay has no fallback: the unit must have taken it)
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == 12'hB10) || (i.entry_point == 12'hB12)) &&
++        ((i.entry_point == 12'hB10) || (i.entry_point == 12'hB12) || (i.entry_point == 12'hBE8)) &&
+         !x87_direct_store_taken)
+         $fatal(1, "P5 m32 store overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+@@ -3509,8 +3511,8 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .error_n(x87_error_n),
+     .queue_safe_out(x87_queue_safe),
+     .store_idle(x87_store_idle),
+-    .direct_one_word(x87_st1),
+-    .direct_hand_now(x87_st1 || x87_st2),
++    .direct_one_word(x87_st1 || x87_st16),
++    .direct_hand_now(x87_st1 || x87_st2 || x87_st16),
+     .direct_fop_d2(i_bus.fop),
+     .direct_d2_probe(x87_d2_take),
+     .direct_d2_accepted(dcache_vipt_probe_accepted),

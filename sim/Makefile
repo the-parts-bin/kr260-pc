@@ -218,8 +218,16 @@ obj/l2/Vl2_cache: $(ROOT)/rtl/mem/l2_cache.sv l2/tb_l2.cpp
 	$(VERILATOR) $(VFLAGS) --top-module l2_cache -GSETS=16 -Mdir obj/l2 \
 		$(ROOT)/rtl/mem/l2_cache.sv l2/tb_l2.cpp -o Vl2_cache
 
-l2: obj/l2/Vl2_cache
+l2: obj/l2/Vl2_cache obj/l2u/Vl2_cache
 	obj/l2/Vl2_cache
+	obj/l2u/Vl2_cache
+
+# ... and as the Pentium-like machines have it: the data in UltraRAM, a
+# register more, the victim buffer
+obj/l2u/Vl2_cache: $(ROOT)/rtl/mem/l2_cache.sv l2/tb_l2.cpp
+	mkdir -p obj/l2u
+	$(VERILATOR) $(VFLAGS) --top-module l2_cache -GSETS=16 -GULTRA=1 -GVICTIM=1 -CFLAGS -DHIT_CLOCKS=3 -Mdir obj/l2u \
+		$(ROOT)/rtl/mem/l2_cache.sv l2/tb_l2.cpp -o Vl2_cache
 
 ega: obj/ega/Vega
 	obj/ega/Vega $(EGA_FLAGS)
@@ -716,8 +724,8 @@ at386: obj/at386/Vtb_at $(FONT) $(VGABIOS)
 Z486     := $(CACHE)/z486
 Z486_RTL = $(addprefix $(Z486)/,$(filter-out boards/%,$(shell cat $(Z486)/boards/common/rtl_sources.f 2>/dev/null))) \
 	$(ROOT)/machines/at/z386_atbus.sv
-Z486_ROMS = $(Z486)/ucode.hex $(Z486)/pla_entry_rom.hex $(Z486)/pla_group_entry.hex \
-	    $(Z486)/pla_entry_rom_p5.hex $(Z486)/pla_group_entry_p5.hex $(Z486)/x87/x87_ucode.mem
+Z486_ROMS = $(Z486)/ucode.hex $(Z486)/ucode_pd.hex $(Z486)/pla_entry_rom.hex $(Z486)/pla_group_entry.hex \
+	    $(Z486)/pla_entry_rom_p5.hex $(Z486)/pla_group_entry_p5.hex $(Z486)/ucode_x87.hex $(Z486)/x87/x87_ucode.mem
 AT486_BIOS ?= $(abspath $(ROOT)/roms/pc/at-phoenix-a286-101.rom)
 AT486_MS ?= 20000
 $(Z486)/boards/common/rtl_sources.f:

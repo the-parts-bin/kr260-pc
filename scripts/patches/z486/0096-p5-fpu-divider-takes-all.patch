@@ -1,0 +1,684 @@
+P5 only: the P5 divider takes every divide, and FSQRT (FPU-P5.md 10, step 3).
+
+x87_p5_div handles any operands: NaNs, zeros and infinities as the
+executor's classification (IE, ZE), denormal operands normalized first (DE),
+the quotient's whole range (a tiny one denormalized before its rounding,
+pack_ranged's overflow, OE, UE, C1), and a square-root mode (a restoring
+root of {0, sig} or {sig, 0}, two bits a clock, as the divide; a correctly
+rounded root is unique, so it matches the executor's non-restoring one).
+x87_control drops p5_range_ok (the pipe and the divider handle the range),
+sends divides of any non-empty operands to the divider, queues FSQRT (D9
+FA) as PK_SQRT on it, and writes the divider's IE, DE, ZE, OE and UE back
+through a new delay-line field (p5_dl_xf). tests/tb_x87_ref.sv runs every
+divide and square root through the divider: none of 17,537 differs from the
+host x87.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index 33158a2..a1c99b0 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -5,7 +5,7 @@
+ //   +VECTORS=<file>  +UNIT=0  x87_executor (FAST from the build, -GFAST=):
+ //                             arithmetic, compares, FRNDINT, FST, FIST, FLD
+ //                    +UNIT=1  x87_p5_pipe (add, sub, mul)
+-//                    +UNIT=2  x87_p5_div (div)
++//                    +UNIT=2  x87_p5_div (div, sqrt)
+ //                    +UNIT=3  x87_rem (FPREM, FPREM1)
+ //   +SHOW=<n>        print the first n mismatches (default 20)
+ //
+@@ -65,15 +65,16 @@ x87_p5_pipe #(.TW(1)) pipe (
+ );
+ 
+ // ---- x87_p5_div ----
+-logic         dv_go = 1'b0;
++logic         dv_go = 1'b0, dv_sqrt = 1'b0;
+ logic         dv_busy, dv_done;
+ x87_reg_t     dv_result;
+-logic         dv_inx, dv_rup;
++logic         dv_inx, dv_rup, dv_ovf, dv_unf, dv_inv, dv_zde, dv_den;
+ 
+ x87_p5_div div (
+-    .clk(clk), .reset(reset), .go(dv_go), .a(opa), .b(opb),
++    .clk(clk), .reset(reset), .go(dv_go), .sqrt(dv_sqrt), .a(opa), .b(opb),
+     .precision_control(pc), .rounding_mode(rc), .busy(dv_busy), .done(dv_done),
+-    .result(dv_result), .inexact(dv_inx), .rounded_up(dv_rup)
++    .result(dv_result), .inexact(dv_inx), .rounded_up(dv_rup), .overflow(dv_ovf),
++    .underflow(dv_unf), .invalid(dv_inv), .zero_divide(dv_zde), .denormal(dv_den)
+ );
+ 
+ // ---- x87_rem ----
+@@ -93,14 +94,7 @@ function automatic logic pipe_takes(input x87_reg_t v);
+     return (v.class_id != X87_EMPTY) && (v.class_id != X87_DENORMAL);
+ endfunction
+ function automatic logic div_takes(input x87_reg_t a, input x87_reg_t b);
+-    logic [16:0] qexp;
+-    if (!((a.class_id == X87_NORMAL) || (a.class_id == X87_ZERO))) return 1'b0;
+-    if (b.class_id != X87_NORMAL) return 1'b0;
+-    if (a.guard_bit || a.round_bit || a.sticky_bit) return 1'b0;
+-    if (b.guard_bit || b.round_bit || b.sticky_bit) return 1'b0;
+-    if (a.class_id == X87_ZERO) return 1'b1;
+-    qexp = {2'b00, a.exp} + 17'd16382 - {2'b00, b.exp};
+-    return (qexp >= 17'd2) && (qexp <= 17'h7ffc);
++    return (a.class_id != X87_EMPTY) && (b.class_id != X87_EMPTY);
+ endfunction
+ 
+ function automatic string cls(input x87_reg_t v);
+@@ -148,7 +142,7 @@ initial begin
+         opb = x87_from_m80(b);
+         if (((unit == 0) && ((op == 5) || (op == 6))) ||
+             ((unit == 1) && ((op > 2) || !pipe_takes(opa) || !pipe_takes(opb))) ||
+-            ((unit == 2) && ((op != 3) || !div_takes(opa, opb))) ||
++            ((unit == 2) && (((op != 3) && (op != 4)) || !div_takes(opa, opb))) ||
+             ((unit == 3) && ((op < 5) || (op > 6)))) begin
+             skipped++;
+             continue;
+@@ -218,13 +212,14 @@ initial begin
+             // {C3, C2, C0, C1}: Q1, partial, Q2, Q0
+             got_f = {rm_q[1], rm_part, rm_q[2], rm_q[0], 4'b0000, rm_den, rm_inv};
+         end else begin
++            dv_sqrt = (op == 4);
+             dv_go = 1'b1;
+             @(negedge clk);
+             dv_go = 1'b0;
+             while (!dv_done) @(posedge clk);
+             @(negedge clk);
+             got = x87_to_m80(dv_result);
+-            got_f = {3'b000, dv_rup && dv_inx, dv_inx, 1'b0, 1'b0, 1'b0, 1'b0, 1'b0};
++            got_f = {3'b000, dv_rup && dv_inx, dv_inx, dv_unf, dv_ovf, dv_zde, dv_den, dv_inv};
+         end
+         exp_f = {exp_sw[14], exp_sw[10], exp_sw[8], exp_sw[9], exp_sw[5:0]};
+         if ((got !== exp_r) || (got_f !== exp_f)) begin
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index e137b0e..2069a89 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1061,8 +1061,9 @@ localparam logic [4:0] PK_NONE = 5'd0, PK_ARITH = 5'd1, PK_FLDST = 5'd2, PK_FXCH
+                        PK_LDI64 = 5'd19,   // FILD m64
+                        PK_CORE = 5'd20,    // a register form the core does (D1: queued at issue,
+                                            // replayed into the core dispatcher in order)
+-                       PK_FLDCW = 5'd21;   // FLDCW: the control word from its operand at the
++                       PK_FLDCW = 5'd21,   // FLDCW: the control word from its operand at the
+                                            // head, nothing in flight (D5: not the core's)
++                       PK_SQRT = 5'd22;    // FSQRT: the divider's square root (FPU-P5.md 10)
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return ((k >= PK_LDM32) && (k <= PK_LDI32)) || (k == PK_LDI64);
+ endfunction
+@@ -1091,6 +1092,7 @@ function automatic logic [4:0] p5_kind_reg(input logic [10:0] fop);
+         11'h1E0: return PK_FCHS;
+         11'h1E1: return PK_FABS;
+         11'h1FC: return PK_FRND;
++        11'h1FA: return PK_SQRT;
+         11'h1E8: return PK_FLD1;
+         11'h1EE: return PK_FLDZ;
+         default: ;
+@@ -1149,6 +1151,7 @@ logic        p5_dl_c1w   [4];           // ...writes C1 (rounding or push), not
+ logic        p5_dl_cmp   [4];           // ...a compare: C3, C2, C0 from
+ logic  [1:0] p5_dl_cc    [4];           //     {equal, less}; FRNDINT's {rounded up, inexact}
+ logic        p5_dl_rnd   [4];           // ...FRNDINT: C1 and PE from p5_dl_cc
++logic  [4:0] p5_dl_xf    [4];           // ...the divider's {UE, OE, ZE, DE, IE}
+ logic        p5_dl_st    [4];           // ...a store's C1 and PE (p5_dl_rnd): its fault drops them
+ logic  [2:0] p5_dl_phys  [4];
+ logic [79:0] p5_dl_raw   [4];
+@@ -1301,39 +1304,15 @@ wire        p5h_ready0 = !p5_pend[p5h_phys0] || p5_byp0;
+ wire        p5h_readyi = !p5_pend[p5h_physi] || p5_bypi;
+ x87_reg_t   p5h_op0, p5h_opi;
+ x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or the memory one
+-// the divider takes normal values and zeros
++// (compares: normal values and zeros)
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
+-// ...the pipe NaNs and infinities too (their results at its E0:
+-// x87_p5_pipe), for an add, subtract or multiply (op 3, a divide, the
+-// divider's classes). Not denormals yet: the datapath reads their exponent
+-// field (0) as the exponent, where a denormal's is 1 (FPU-P5.md 10.4)
++// The pipe takes NaNs and infinities too (their results at its E0:
++// x87_p5_pipe) for an add, subtract or multiply, not denormals yet; the
++// divider any non-empty value (x87_p5_div: op 3)
+ function automatic logic p5_op_class(input logic [1:0] op, input x87_reg_t v);
+-    return (op == 2'd3) ? p5_pipe_class(v) :
+-           ((v.class_id != X87_EMPTY) && (v.class_id != X87_DENORMAL));
+-endfunction
+-// ...and a divide only where the quotient stays in the exponent range (the
+-// divider does not check it): else the slow engine computes it. The pipe
+-// handles the range itself, tiny and overflowing sums and products included
+-// (x87_p5_pipe, FPU-P5.md 10).
+-function automatic logic p5_range_ok(input logic [1:0] op, input x87_reg_t a, input x87_reg_t b);
+-    logic either_zero;
+-    logic [16:0] qexp;
+-    begin
+-        either_zero = (a.class_id == X87_ZERO) || (b.class_id == X87_ZERO);
+-        // a divide: a nonzero divisor (else ZE or IE), no significand bits
+-        // beyond 53 in either (the slow engine divides by the divisor's
+-        // 53), and a quotient exponent (ea - eb + 16382, or one more) in range
+-        if (op == 2'd3) begin
+-            qexp = {2'b00, a.exp} + 17'd16382 - {2'b00, b.exp};
+-            return (b.class_id == X87_NORMAL) &&
+-                   !(a.guard_bit || a.round_bit || a.sticky_bit) &&
+-                   !(b.guard_bit || b.round_bit || b.sticky_bit) &&
+-                   ((a.class_id == X87_ZERO) || ((qexp >= 17'd2) && (qexp <= 17'h7ffc)));
+-        end
+-        return 1'b1;
+-    end
++    return (v.class_id != X87_EMPTY) && ((op == 2'd3) || (v.class_id != X87_DENORMAL));
+ endfunction
+ // (decoded per source and then chosen: the class and the range checks need
+ // not wait for the bypass compare and the 80-bit choice)
+@@ -1437,10 +1416,11 @@ wire [82:0] p5h_rnd = fast_frndint(p5h_raw0, control_word[11:10]);
+ logic p5h_wait, p5h_can;
+ // FDIV/FDIVR (register or memory forms) in x87_p5_div
+ wire        p5h_isdiv = ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && (p5h_op == 2'd3);
++wire        p5h_usediv = p5h_isdiv || (p5h_kind == PK_SQRT);   // the divider's
+ logic       p5_div_go, p5_div_busy, p5_div_done, p5_div_have;
+ logic       p5_head_c;
+ x87_reg_t   p5_div_result;
+-logic       p5_div_inexact, p5_div_rup;
++logic       p5_div_inexact, p5_div_rup, p5_div_ovf, p5_div_unf, p5_div_inv, p5_div_zde, p5_div_den;
+ always_comb begin
+     p5h_wait = 1'b0;
+     p5h_can = 1'b0;
+@@ -1448,8 +1428,7 @@ always_comb begin
+         PK_ARITH: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+             p5h_can = !p5h_empty0 && !p5h_emptyi && p5_op_class(p5h_op, p5h_op0) &&
+-                      p5_op_class(p5h_op, p5h_opi) &&
+-                      p5_range_ok(p5h_op, p5h_rev ? p5h_opi : p5h_op0, p5h_rev ? p5h_op0 : p5h_opi);
++                      p5_op_class(p5h_op, p5h_opi);
+         end
+         PK_FLDST: begin
+             p5h_wait = !p5h_readyi;
+@@ -1475,6 +1454,10 @@ always_comb begin
+             p5h_wait = p5_inflight;
+             p5h_can = 1'b1;
+         end
++        PK_SQRT: begin
++            p5h_wait = !p5h_ready0;
++            p5h_can = !p5h_empty0;
++        end
+         PK_FRND: begin
+             p5h_wait = !p5h_ready0;
+             p5h_can = !p5h_empty0 && p5h_rnd[82];
+@@ -1496,8 +1479,7 @@ always_comb begin
+         end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+-            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_op_class(p5h_op, p5h_op0) &&
+-                      p5_range_ok(p5h_op, p5h_rev ? p5h_opm : p5h_op0, p5h_rev ? p5h_op0 : p5h_opm);
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_op_class(p5h_op, p5h_op0);
+         end
+         PK_CORE: p5h_can = 1'b0;                            // replayed into the core
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+@@ -1510,7 +1492,7 @@ always_comb begin
+     // a divide the unit takes: started once its operands are ready, it
+     // issues (its writeback) when the quotient is there
+     p5_div_go = 1'b0;
+-    if (p5h_isdiv && p5h_can && !p5h_wait) begin
++    if (p5h_usediv && p5h_can && !p5h_wait) begin
+         // (not in done's clock either: busy has fallen, have not yet risen)
+         p5_div_go = p5_head_c && !p5_div_busy && !p5_div_done && !p5_div_have;
+         p5h_wait = !p5_div_have;
+@@ -1595,7 +1577,9 @@ x87_p5_div p5_div (
+     .clk(clk),
+     .reset(reset),
+     .go(p5_div_go),
+-    .a((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
++    .sqrt(p5h_kind == PK_SQRT),
++    .a((p5h_kind == PK_SQRT) ? p5h_op0 :
++       (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+     .b((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
+     .precision_control(control_word[9:8]),
+     .rounding_mode(control_word[11:10]),
+@@ -1603,14 +1587,20 @@ x87_p5_div p5_div (
+     .done(p5_div_done),
+     .result(p5_div_result),
+     .inexact(p5_div_inexact),
+-    .rounded_up(p5_div_rup)
++    .rounded_up(p5_div_rup),
++    .overflow(p5_div_ovf),
++    .underflow(p5_div_unf),
++    .invalid(p5_div_inv),
++    .zero_divide(p5_div_zde),
++    .denormal(p5_div_den)
+ );
++wire  [4:0] p5_div_xf = {p5_div_unf, p5_div_ovf, p5_div_zde, p5_div_den, p5_div_inv};
+ always_ff @(posedge clk)
+     if (reset || !FAST)
+         p5_div_have <= 1'b0;
+     else if (p5_div_done)
+         p5_div_have <= 1'b1;
+-    else if (p5_issue && p5h_isdiv)
++    else if (p5_issue && p5h_usediv)
+         p5_div_have <= 1'b0;
+ wire p5_take_cmd = cmd_valid && p5_cmd_elig && (p5q_count != 3'd4) &&
+                    !direct_m32_pending && !direct_hi_pending && !fxch_q_valid;
+@@ -2014,8 +2004,7 @@ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+ assign shim_take = FAST && v2_exec_start &&
+                    ((v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
+                     (v2_exec_op_port == X87_ARITH_MUL)) &&
+-                   p5_op_class(shim_op, arith_operand_a) && p5_op_class(shim_op, arith_operand_b) &&
+-                   p5_range_ok(shim_op, arith_operand_a, arith_operand_b);
++                   p5_op_class(shim_op, arith_operand_a) && p5_op_class(shim_op, arith_operand_b);
+ assign shim_op = (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
+                  (v2_exec_op_port == X87_ARITH_SUB) ? 2'd1 : 2'd0;
+ wire   shim_done = FAST && p5_pipe_valid && p5_pipe_tag;
+@@ -2091,6 +2080,7 @@ always_ff @(posedge clk) begin
+         for (int k = 1; k < 4; k++) begin
+             p5_dl_valid[k] <= 1'b0;
+             p5_dl_st[k] <= 1'b0;
++            p5_dl_xf[k] <= 5'd0;
+         end
+         p5_replay_valid <= 1'b0;
+         p5_dreplay <= 1'b0;
+@@ -2244,6 +2234,7 @@ always_ff @(posedge clk) begin
+                 p5_dl_cmp[k]   <= p5_dl_cmp[k-1];
+                 p5_dl_cc[k]    <= p5_dl_cc[k-1];
+                 p5_dl_rnd[k]   <= p5_dl_rnd[k-1];
++                p5_dl_xf[k]    <= p5_dl_xf[k-1];
+                 p5_dl_st[k]    <= p5_dl_st[k-1];
+                 p5_dl_phys[k]  <= p5_dl_phys[k-1];
+                 p5_dl_raw[k]   <= p5_dl_raw[k-1];
+@@ -2251,6 +2242,7 @@ always_ff @(posedge clk) begin
+             p5_dl_valid[1] <= 1'b0;
+             p5_dl_cmp[1] <= 1'b0;
+             p5_dl_rnd[1] <= 1'b0;
++            p5_dl_xf[1] <= 5'd0;
+             p5_dl_st[1] <= 1'b0;
+             // the writeback (as the core's completion: the value and its
+             // tag, C1 from the rounding, PE)
+@@ -2285,6 +2277,12 @@ always_ff @(posedge clk) begin
+                     if (p5_dl_cc[3][0])
+                         status_flags[5] <= 1'b1;
+                 end
++                // (the divider's: the unit runs with every exception masked)
++                if (p5_dl_xf[3][0]) status_flags[0] <= 1'b1;   // IE
++                if (p5_dl_xf[3][1]) status_flags[1] <= 1'b1;   // DE
++                if (p5_dl_xf[3][2]) status_flags[2] <= 1'b1;   // ZE
++                if (p5_dl_xf[3][3]) status_flags[3] <= 1'b1;   // OE
++                if (p5_dl_xf[3][4]) status_flags[4] <= 1'b1;   // UE
+             end
+             // into the queue
+             tail = p5q_head + p5q_count[1:0];
+@@ -2333,6 +2331,7 @@ always_ff @(posedge clk) begin
+                         // through FRNDINT's path)
+                         p5_dl_rnd[1] <= p5h_isdiv;
+                         p5_dl_cc[1] <= {p5_div_rup, p5_div_inexact};
++                        p5_dl_xf[1] <= p5h_isdiv ? p5_div_xf : 5'd0;
+                         p5_dl_raw[1] <= x87_to_m80(p5_div_result);
+                         p5_dl_phys[1] <= rmap[p5h_dest_row];
+                         // (FADDP ST(0),ST(0) and its kin: the destination is popped)
+@@ -2370,6 +2369,19 @@ always_ff @(posedge clk) begin
+                         p5_dl_c1w[1] <= !p5h_isdiv;
+                         p5_dl_rnd[1] <= p5h_isdiv;
+                         p5_dl_cc[1] <= {p5_div_rup, p5_div_inexact};
++                        p5_dl_xf[1] <= p5h_isdiv ? p5_div_xf : 5'd0;
++                        p5_dl_raw[1] <= x87_to_m80(p5_div_result);
++                        p5_dl_write[1] <= 1'b1;
++                        p5_dl_phys[1] <= p5h_phys0;
++                        p5_pend[p5h_phys0] <= 1'b1;
++                    end
++                    PK_SQRT: begin                  // ST(0) <- sqrt ST(0) (the divider's)
++                        p5_dl_valid[1] <= 1'b1;
++                        p5_dl_arith[1] <= 1'b0;
++                        p5_dl_c1w[1] <= 1'b0;
++                        p5_dl_rnd[1] <= 1'b1;
++                        p5_dl_cc[1] <= {p5_div_rup, p5_div_inexact};
++                        p5_dl_xf[1] <= p5_div_xf;
+                         p5_dl_raw[1] <= x87_to_m80(p5_div_result);
+                         p5_dl_write[1] <= 1'b1;
+                         p5_dl_phys[1] <= p5h_phys0;
+diff --git a/x87/x87_p5_div.sv b/x87/x87_p5_div.sv
+index 213ef44..fd0ab92 100644
+--- a/x87/x87_p5_div.sv
++++ b/x87/x87_p5_div.sv
+@@ -1,104 +1,147 @@
+ //
+ // x87 P5 divider
+-// FDIV/FDIVR of two normal operands (or a zero dividend), two quotient bits
+-// a clock
++// FDIV/FDIVR and FSQRT, two result bits a clock
+ //
+ // The Pentium-like CPU's x87 unit (docs/FPU-P5.md in kr260-pc) starts a
+-// divide here and holds its queue head until the quotient is ready. The
+-// operands carry no significand bits beyond 53 (the caller checks: the
+-// slow engine divides by the divisor's 53-bit significand), so the result
+-// is the correctly rounded quotient, as the slow engine's: restoring
+-// division to 56 quotient bits (q0, the integer bit, to q55), a sticky bit
+-// from the remainder, then rounding to 24 bits (precision control 00) or
+-// 53, as x87_p5_pipe's multiply does. The exponent is ea - eb + 16382,
+-// one more when q0 is set. The caller also checks the exponent range and
+-// a zero divisor (the slow engine raises ZE and IE).
++// divide or a square root here and holds its queue head until the result is
++// ready. Any operands (FPU-P5.md 10, step 3):
+ //
+-//   go:       operands in (a / b)
+-//   28 clocks: two quotient bits each
+-//   done:     result, inexact and rounded_up, for one clock (30 clocks
+-//             after go; a zero dividend two clocks after go)
++//   specials   as x87_executor's classification: NaNs (x87_nan_result; IE
++//              for a signaling one), 0/0 and inf/inf the indefinite value
++//              with IE, x/0 infinity (ZE for a finite x), inf/x infinity,
++//              0/x and x/inf zero; the square root of a NaN, of a negative
++//              value (the indefinite value, IE), of an infinity or a zero
++//              (itself)
++//   DE         a denormal operand, unless a NaN or a zero divisor decides
++//              first (a square root: a positive denormal)
++//   denormals  normalized first (exponent 1 - leading zeros), as the
++//              executor's nx_* operands; the operands' 53-bit significands
++//              (the executor divides those, without G/R/S)
++//   divide     restoring division to 56 quotient bits (q0, the integer bit,
++//              to q55) and a sticky bit from the remainder
++//   sqrt       restoring square root of the radicand {0, sig} (odd biased
++//              exponent) or {sig, 0} to 56 root bits and a sticky bit
++//   result     denormalized first when tiny, rounded to 24 bits (precision
++//              00) or 53, packed as the executor does (x87_pkg pack_ranged:
++//              OE, UE, the masked overflow value, C1)
++//
++//   go:        operands in (a / b, or sqrt a)
++//   28 clocks: two bits each
++//   done:      the result and flags for one clock (30 clocks after go;
++//              a special three clocks after go)
+ //
+ module x87_p5_div
+     import x87_pkg::*, x87_ucode_pkg::*;
+ (
+     input  logic        clk,
+     input  logic        reset,
+-
+     input  logic        go,
+-    input  x87_reg_t    a,                  // the dividend
++    input  logic        sqrt,               // FSQRT of a (b unused)
++    input  x87_reg_t    a,                  // the dividend, or the radicand
+     input  x87_reg_t    b,                  // the divisor
+     input  logic  [1:0] precision_control,
+     input  logic  [1:0] rounding_mode,
+-
+     output logic        busy,               // from go until done
+     output logic        done,
+     output x87_reg_t    result,
+     output logic        inexact,
+-    output logic        rounded_up
++    output logic        rounded_up,
++    output logic        overflow,
++    output logic        underflow,
++    output logic        invalid,
++    output logic        zero_divide,
++    output logic        denormal
+ );
+ 
+-logic [54:0] rem;                           // the partial remainder (< 2 * divisor, shifted)
+-logic [52:0] dsr;
+-logic [55:0] q;                             // quotient bits, q0 first (at the top when done)
++logic [57:0] rem;                           // the partial remainder
++logic [52:0] dsr;                           // the divisor's significand
++logic [55:0] q;                             // result bits, the first at the top when done
++logic [53:0] rad;                           // the radicand (square root)
+ logic  [4:0] steps;                         // pairs of bits left
+-logic        sign, zero, finish;
+-logic [16:0] exp;
++logic        sign, special, finish, is_sqrt;
++logic signed [16:0] exp;
+ logic  [1:0] pc, rc;
++x87_reg_t    spec_val;
++logic        spec_inv, spec_zde;
++
++// one restoring divide step: a quotient bit and the next remainder (shifted)
++function automatic logic [56:0] div_step(input logic [55:0] r, input logic [52:0] d);
++    logic [56:0] diff;
++    begin
++        diff = {1'b0, r} - {4'b0, d};
++        if (diff[56])
++            return {1'b0, r[54:0], 1'b0};
++        return {1'b1, diff[54:0], 1'b0};
++    end
++endfunction
+ 
+-// one restoring step: a quotient bit and the next remainder (shifted)
+-function automatic logic [55:0] div_step(input logic [54:0] r, input logic [52:0] d);
+-    logic [55:0] diff;
++// one restoring square-root step: the remainder with the next radicand pair
++// brought in, against (root << 2) | 1
++function automatic logic [58:0] sqrt_step(input logic [57:0] r, input logic [55:0] root,
++                                          input logic [1:0] pair);
++    logic [59:0] rr, trial, diff;
+     begin
+-        diff = {1'b0, r} - {3'b0, d};
+-        if (diff[55])
+-            return {1'b0, r[53:0], 1'b0};
+-        return {1'b1, diff[53:0], 1'b0};
++        rr = {r, pair};
++        trial = {2'b00, root, 2'b01};
++        diff = rr - trial;
++        if (diff[59])
++            return {1'b0, rr[57:0]};
++        return {1'b1, diff[57:0]};
+     end
+ endfunction
+ 
+-// round and pack (as x87_p5_pipe's multiply)
+-x87_reg_t r_res;
+-logic     r_inexact, r_inc;
++// normalized 53-bit significand and unbounded exponent (x87_executor nx_*)
++function automatic logic [52:0] nsig53(input x87_reg_t v);
++    logic [55:0] s;
++    s = {v.sig, v.guard_bit, v.round_bit, v.sticky_bit};
++    if (v.class_id == X87_DENORMAL) s = s << x87_leading_zeros(v.sig);
++    return s[55:3];
++endfunction
++function automatic logic signed [16:0] nexp(input x87_reg_t v);
++    return (v.class_id == X87_DENORMAL) ? 17'sd1 - 17'(x87_leading_zeros(v.sig))
++                                        : $signed({2'b00, v.exp});
++endfunction
++
++// the radicand's pair for step k (0 first): 27 pairs from rad, then zeros
++function automatic logic [1:0] rad_pair(input logic [53:0] r, input logic [5:0] k);
++    return (k < 6'd27) ? r[6'd53 - {k[4:0], 1'b0} -: 2] : 2'b00;
++endfunction
++
++// round and pack (as the executor's PREP_ROUND_DIVSQRT and PACK_DIVSQRT)
++x87_ranged_t r_packed;
+ always_comb begin
+-    logic [52:0] nsig;
+-    logic        ng, ns, g, st;
++    logic [55:0] w;
++    logic signed [16:0] e;
+     logic [67:0] prepared, rounded;
+-    logic [14:0] e;
+-    if (q[55]) begin
+-        nsig = q[55:3]; ng = q[2]; ns = q[1] || q[0] || (rem != 55'd0);
+-        e = 15'(exp + 17'd1);
++    logic        g, st, inc, tiny, remnz;
++    remnz = rem != 58'd0;
++    if (is_sqrt || q[55]) begin             // (a root is in [1, 2): its exponent as given)
++        w = {q[55:1], q[0] | remnz};
++        e = is_sqrt ? exp : exp + 17'sd1;
+     end else begin
+-        nsig = q[54:2]; ng = q[1]; ns = q[0] || (rem != 55'd0);
+-        e = 15'(exp);
++        w = {q[54:0], remnz};
++        e = exp;
+     end
++    tiny = e <= 17'sd0;
++    if (tiny)
++        w = denormalize56(w, e);
+     if (pc == 2'b00) begin
+-        prepared = {44'h0, nsig[52:29]};
+-        g = nsig[28];
+-        st = |nsig[27:0] || ng || ns;
++        prepared = {44'h0, w[55:32]};
++        g = w[31];
++        st = |w[30:0];
+     end else begin
+-        prepared = {15'h0, nsig};
+-        g = ng;
+-        st = ns;
++        prepared = {15'h0, w[55:3]};
++        g = w[2];
++        st = |w[1:0];
+     end
+     case (rc)
+-        2'b00: r_inc = g && (st || prepared[0]);
+-        2'b01: r_inc = sign && (g || st);
+-        2'b10: r_inc = !sign && (g || st);
+-        default: r_inc = 1'b0;
++        2'b00: inc = g && (st || prepared[0]);
++        2'b01: inc = sign && (g || st);
++        2'b10: inc = !sign && (g || st);
++        default: inc = 1'b0;
+     endcase
+-    rounded = prepared + {67'h0, r_inc};
+-    r_inexact = g || st;
+-    r_res = '0;
+-    r_res.sign = sign;
+-    r_res.class_id = X87_NORMAL;
+-    if (pc == 2'b00) begin
+-        r_res.exp = e + {14'h0, rounded[24]};
+-        r_res.sig = rounded[24] ? {1'b1, 52'h0} : {rounded[23:0], 29'h0};
+-    end else begin
+-        r_res.exp = e + {14'h0, rounded[53]};
+-        r_res.sig = rounded[53] ? {1'b1, 52'h0} : rounded[52:0];
+-    end
++    rounded = prepared + {67'h0, inc};
++    r_packed = pack_ranged(sign, e, tiny, rounded, pc, rc, g || st, inc);
+ end
+ 
+ always_ff @(posedge clk) begin
+@@ -108,24 +151,93 @@ always_ff @(posedge clk) begin
+         finish <= 1'b0;
+         steps <= 5'd0;
+     end else if (go) begin
++        logic a_nan, b_nan, a_den, b_den;
++        logic signed [16:0] ea, eb, ue;
++        logic [52:0] sa;
++        a_nan = a.class_id == X87_NAN;
++        b_nan = b.class_id == X87_NAN;
++        a_den = a.class_id == X87_DENORMAL;
++        b_den = b.class_id == X87_DENORMAL;
+         busy <= 1'b1;
+         finish <= 1'b0;
+-        sign <= a.sign ^ b.sign;
+-        zero <= (a.class_id == X87_ZERO);
+-        exp <= {2'b00, a.exp} - {2'b00, b.exp} + 17'd16382;
++        is_sqrt <= sqrt;
+         pc <= precision_control;
+         rc <= rounding_mode;
+-        rem <= {2'b00, a.sig};
+-        dsr <= b.sig;
+         q <= 56'd0;
+-        steps <= (a.class_id == X87_ZERO) ? 5'd0 : 5'd28;
++        rem <= 58'd0;
++        special <= 1'b1;
++        spec_inv <= 1'b0;
++        spec_zde <= 1'b0;
++        spec_val <= a;
++        steps <= 5'd0;
++        sa = nsig53(a);
++        ea = nexp(a);
++        eb = nexp(b);
++        if (sqrt) begin
++            sign <= a.sign;
++            denormal <= a_den && !a.sign;
++            if (a_nan) begin
++                spec_val <= x87_quiet_nan(a);
++                spec_inv <= x87_is_snan(a);
++            end else if (a.sign && (a.class_id != X87_ZERO)) begin
++                spec_val <= x87_indefinite();
++                spec_inv <= 1'b1;
++            end else if ((a.class_id == X87_INFINITY) || (a.class_id == X87_ZERO)) begin
++                spec_val <= a;
++            end else begin
++                special <= 1'b0;
++                steps <= 5'd28;
++                ue = ea - 17'sd16383;
++                exp <= 17'sd16383 + (ue >>> 1);
++                rad <= ea[0] ? {1'b0, sa} : {sa, 1'b0};
++            end
++        end else begin
++            sign <= a.sign ^ b.sign;
++            denormal <= (a_den || b_den) && !a_nan && !b_nan && (b.class_id != X87_ZERO);
++            if (a_nan || b_nan) begin
++                spec_val <= x87_nan_result(a, b);
++                spec_inv <= x87_is_snan(a) || x87_is_snan(b);
++            end else if (((a.class_id == X87_ZERO) && (b.class_id == X87_ZERO)) ||
++                         ((a.class_id == X87_INFINITY) && (b.class_id == X87_INFINITY))) begin
++                spec_val <= x87_indefinite();
++                spec_inv <= 1'b1;
++            end else if ((b.class_id == X87_ZERO) || (a.class_id == X87_INFINITY)) begin
++                spec_val <= '0;
++                spec_val.sign <= a.sign ^ b.sign;
++                spec_val.exp <= 15'h7fff;
++                spec_val.sig <= {1'b1, 52'h0};
++                spec_val.class_id <= X87_INFINITY;
++                spec_zde <= (b.class_id == X87_ZERO) &&
++                            ((a.class_id == X87_NORMAL) || a_den);
++            end else if ((a.class_id == X87_ZERO) || (b.class_id == X87_INFINITY)) begin
++                spec_val <= x87_zero(a.sign ^ b.sign);
++            end else begin
++                special <= 1'b0;
++                steps <= 5'd28;
++                exp <= ea - eb + 17'sd16382;
++                rem <= {5'b00000, sa};
++                dsr <= nsig53(b);
++            end
++        end
+     end else if (busy && !finish) begin
+         if (steps != 5'd0) begin
+-            logic [55:0] s1, s2;
+-            s1 = div_step(rem, dsr);
+-            s2 = div_step(s1[54:0], dsr);
+-            rem <= s2[54:0];
+-            q <= {q[53:0], s1[55], s2[55]};
++            if (is_sqrt) begin
++                logic [58:0] s1, s2;
++                logic [55:0] root1;
++                logic  [5:0] k;
++                k = 6'd56 - {steps, 1'b0};          // (the first of this clock's two pairs)
++                s1 = sqrt_step(rem, q, rad_pair(rad, k));
++                root1 = {q[54:0], s1[58]};
++                s2 = sqrt_step(s1[57:0], root1, rad_pair(rad, k + 6'd1));
++                rem <= s2[57:0];
++                q <= {root1[54:0], s2[58]};
++            end else begin
++                logic [56:0] s1, s2;
++                s1 = div_step(rem[55:0], dsr);
++                s2 = div_step(s1[55:0], dsr);
++                rem <= {2'b00, s2[55:0]};
++                q <= {q[53:0], s1[56], s2[56]};
++            end
+             steps <= steps - 5'd1;
+             if (steps == 5'd1)
+                 finish <= 1'b1;
+@@ -136,14 +248,23 @@ always_ff @(posedge clk) begin
+         busy <= 1'b0;
+         finish <= 1'b0;
+         done <= 1'b1;
+-        inexact <= zero ? 1'b0 : r_inexact;
+-        rounded_up <= zero ? 1'b0 : r_inc;
+-        if (zero) begin
+-            result <= '0;
+-            result.sign <= sign;
+-            result.class_id <= X87_ZERO;
+-        end else
+-            result <= r_res;
++        if (special) begin
++            result <= spec_val;
++            inexact <= 1'b0;
++            rounded_up <= 1'b0;
++            overflow <= 1'b0;
++            underflow <= 1'b0;
++            invalid <= spec_inv;
++            zero_divide <= spec_zde;
++        end else begin
++            result <= r_packed.value;
++            inexact <= r_packed.inexact;
++            rounded_up <= r_packed.rounded_up;
++            overflow <= r_packed.overflow;
++            underflow <= r_packed.underflow;
++            invalid <= 1'b0;
++            zero_divide <= 1'b0;
++        end
+     end
+ end
+ 

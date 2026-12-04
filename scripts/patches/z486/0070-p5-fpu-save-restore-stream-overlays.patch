@@ -1,0 +1,1758 @@
+P5 only: FNSAVE, FNSTENV, FRSTOR and FLDENV as stream overlays, without the
+387 protocol routines (docs/FPU-P5.md 8.6, step D2).
+
+In the 32-bit protected format (others take the D2 switch to the routine),
+the FOP enters control's queue at issue through the rc_now port as PK_CORE
+(the core makes or takes the image), and D2 holds the instruction until the
+unit can take it (z486.sv x87_sv2, x87_rs2). The image moves in unrolled
+words: a save writes each dword with a store word and steps IND (B21-B56,
+B57-B64); a restore reads each dword, waits, and hands it to the unit
+(B65-BB6, BB7-BCC). The unit counts the dwords itself (no COUNTR) and
+supplies the CPU's pointers for save dwords 3-5 (FIP, FCS | FOP << 16, FDP,
+from data_unit); on a restore it has the CPU load them from dwords 3-6 as
+the 386 routine does (FIP, FDP whole; CS:opcode = FDS's low half above
+FCS's). A restarted restore's FOP may replay while its transfer is still
+open (the core takes it again), and restore words go to control only once
+the FOP has left the queue. Per instruction: FNSAVE 148 -> 81 clocks,
+FRSTOR 169 -> 85, FNSTENV 21, FLDENV 24 (fpusave_timing).
+
+New test x87_env_restore_ptrs (the pointer loads, values from the 486).
+
+diff --git a/z486.sv b/z486.sv
+index 565fe49..05584ab 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -720,6 +720,16 @@ wire       x87_ld2 = (P5 != 0) && (i_bus.entry_point == 12'hB16);
+ wire       x87_sw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1C);
+ // (and FNSTCW m16's, B1E: BITS16, then its store word writes and retires)
+ wire       x87_cw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1E);
++// (and FNSAVE's and FNSTENV's stream overlays, B21 and B57: the 32-bit
++// protected format only, the others switch; D2 holds them until the unit
++// can take them, its FOP entering control's queue at issue)
++wire       x87_sv2 = (P5 != 0) && ((i_bus.entry_point == 12'hB21) || (i_bus.entry_point == 12'hB57));
++wire       x87_sv2_ready;
++// (FRSTOR's and FLDENV's, B65 and BB7, likewise)
++wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB65) || (i_bus.entry_point == 12'hBB7));
++wire [3:0] x87_rs_ptr_we;
++wire       x87_rc_quiet = paging_demand_idle && !(uc_active && uc_is_write);
++wire [31:0] x87_ptr_fip, x87_ptr_fcs, x87_ptr_fdp;
+ // (the unit's own operand-size test, x87_unit direct_data32)
+ wire       x87_d2_data32 = i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+                                            ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
+@@ -727,9 +737,11 @@ wire       x87_d2_data32 = i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bu
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           (x87_d2_fallback != i_bus.entry_point) &&
+                           (!(!CR0[3] && !CR0[2] && !x87_off && x87_queue_safe) ||
+-                           ((x87_st1 || x87_st2 || x87_ld2) && !x87_d2_data32));
++                           ((x87_st1 || x87_st2 || x87_ld2) && !x87_d2_data32) ||
++                           ((x87_sv2 || x87_rs2) && (!i_bus.data32 || !CR0[0] || EFLAGS[17])));
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+-                        (x87_st1 || x87_st2 || x87_sw1 || x87_cw1) && !x87_store_idle;
++                        (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1) && !x87_store_idle) ||
++                         ((x87_sv2 || x87_rs2) && !(x87_sv2_ready && x87_rc_quiet)));
+ // P5: an m32/m16 load the unit takes (the overlays 9C5, A2A) probes the L1
+ // from D2 at its issue, when the data pipeline is quiet (data_access
+ // x87_d2_route), and then does not wait for its operand: its word ends it and
+@@ -758,6 +770,14 @@ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) && (i.entry_point == 12'hB16) &&
+         !x87_direct_load_taken)
+         $fatal(1, "P5 m64 load overlay issued but not taken by the x87 unit");
++always @(posedge clk)
++    if (reset_n && uc_exec && i_first && (P5 != 0) &&
++        ((i.entry_point == 12'hB21) || (i.entry_point == 12'hB57)) && !x87_direct_save_taken)
++        $fatal(1, "P5 save stream overlay issued but not taken by the x87 unit");
++always @(posedge clk)
++    if (reset_n && uc_exec && i_first && (P5 != 0) &&
++        ((i.entry_point == 12'hB65) || (i.entry_point == 12'hBB7)) && !x87_direct_restore_taken)
++        $fatal(1, "P5 restore stream overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+         ((i.entry_point == 12'hB1C) || (i.entry_point == 12'hB1E)) &&
+@@ -3258,6 +3278,11 @@ data_unit #(.P5(P5 != 0), .P5_FPU(ENABLE_X87 != 0)) data_unit_inst (
+     .x87_reg_commit(uc_exec && i_first && x87_direct_reg_taken &&
+                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     // (FLDCW and FNSTCW record no pointers)
++    .x87_ptr_fip(x87_ptr_fip),
++    .x87_ptr_fcs(x87_ptr_fcs),
++    .x87_ptr_fdp(x87_ptr_fdp),
++    .x87_rs_ptr_we(x87_rs_ptr_we),
++    .x87_rs_ptr_data(OPR_R),
+     .x87_load_commit(uc_exec && i_first && x87_direct_load_taken && !x87_cw_insn &&
+                      (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     // at the first word, like the others: the result's arrival is held
+@@ -3439,7 +3464,14 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .ld_busy(x87_ld_busy),
+     // (no write in flight and none in the word beside the issue: nothing older
+     // can fault after a register form's FOP is in control's queue)
+-    .rc_quiet(paging_demand_idle && !(uc_active && uc_is_write)),
++    .rc_quiet(x87_rc_quiet),
++    .direct_sv2(x87_sv2),
++    .ptr_fip(x87_ptr_fip),
++    .ptr_fcs(x87_ptr_fcs),
++    .ptr_fdp(x87_ptr_fdp),
++    .sv2_ready(x87_sv2_ready),
++    .direct_rs2(x87_rs2),
++    .rs_ptr_we(x87_rs_ptr_we),
+     .debug_state(dbg_x87_state),
+     .debug_cw(dbg_x87_cw)
+ );
+diff --git a/ucode.hex b/ucode.hex
+index 5289257..8ff4bb4 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2847,178 +2847,178 @@ BF7FFFFFFF
+ 1FFFFD2FFF
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFF8DA
++1FFFFFFF3F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFF8DA
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFF8FF
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index 49b0c46..fb2fbb4 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2854,178 +2854,178 @@ CONTENT BEGIN
+     B1E : 1FFFFD2FFF;
+     B1F : 1FF1FFF8DA;
+     B20 : 1FFFFFFF3F;
+-    B21 : 1FFFFFFFFF;
+-    B22 : 1FFFFFFFFF;
+-    B23 : 1FFFFFFFFF;
+-    B24 : 1FFFFFFFFF;
+-    B25 : 1FFFFFFFFF;
+-    B26 : 1FFFFFFFFF;
+-    B27 : 1FFFFFFFFF;
+-    B28 : 1FFFFFFFFF;
+-    B29 : 1FFFFFFFFF;
+-    B2A : 1FFFFFFFFF;
+-    B2B : 1FFFFFFFFF;
+-    B2C : 1FFFFFFFFF;
+-    B2D : 1FFFFFFFFF;
+-    B2E : 1FFFFFFFFF;
+-    B2F : 1FFFFFFFFF;
+-    B30 : 1FFFFFFFFF;
+-    B31 : 1FFFFFFFFF;
+-    B32 : 1FFFFFFFFF;
+-    B33 : 1FFFFFFFFF;
+-    B34 : 1FFFFFFFFF;
+-    B35 : 1FFFFFFFFF;
+-    B36 : 1FFFFFFFFF;
+-    B37 : 1FFFFFFFFF;
+-    B38 : 1FFFFFFFFF;
+-    B39 : 1FFFFFFFFF;
+-    B3A : 1FFFFFFFFF;
+-    B3B : 1FFFFFFFFF;
+-    B3C : 1FFFFFFFFF;
+-    B3D : 1FFFFFFFFF;
+-    B3E : 1FFFFFFFFF;
+-    B3F : 1FFFFFFFFF;
+-    B40 : 1FFFFFFFFF;
+-    B41 : 1FFFFFFFFF;
+-    B42 : 1FFFFFFFFF;
+-    B43 : 1FFFFFFFFF;
+-    B44 : 1FFFFFFFFF;
+-    B45 : 1FFFFFFFFF;
+-    B46 : 1FFFFFFFFF;
+-    B47 : 1FFFFFFFFF;
+-    B48 : 1FFFFFFFFF;
+-    B49 : 1FFFFFFFFF;
+-    B4A : 1FFFFFFFFF;
+-    B4B : 1FFFFFFFFF;
+-    B4C : 1FFFFFFFFF;
+-    B4D : 1FFFFFFFFF;
+-    B4E : 1FFFFFFFFF;
+-    B4F : 1FFFFFFFFF;
+-    B50 : 1FFFFFFFFF;
+-    B51 : 1FFFFFFFFF;
+-    B52 : 1FFFFFFFFF;
+-    B53 : 1FFFFFFFFF;
+-    B54 : 1FFFFFFFFF;
+-    B55 : 1FFFFFFFFF;
+-    B56 : 1FFFFFFFFF;
+-    B57 : 1FFFFFFFFF;
+-    B58 : 1FFFFFFFFF;
+-    B59 : 1FFFFFFFFF;
+-    B5A : 1FFFFFFFFF;
+-    B5B : 1FFFFFFFFF;
+-    B5C : 1FFFFFFFFF;
+-    B5D : 1FFFFFFFFF;
+-    B5E : 1FFFFFFFFF;
+-    B5F : 1FFFFFFFFF;
+-    B60 : 1FFFFFFFFF;
+-    B61 : 1FFFFFFFFF;
+-    B62 : 1FFFFFFFFF;
+-    B63 : 1FFFFFFFFF;
+-    B64 : 1FFFFFFFFF;
+-    B65 : 1FFFFFFFFF;
+-    B66 : 1FFFFFFFFF;
+-    B67 : 1FFFFFFFFF;
+-    B68 : 1FFFFFFFFF;
+-    B69 : 1FFFFFFFFF;
+-    B6A : 1FFFFFFFFF;
+-    B6B : 1FFFFFFFFF;
+-    B6C : 1FFFFFFFFF;
+-    B6D : 1FFFFFFFFF;
+-    B6E : 1FFFFFFFFF;
+-    B6F : 1FFFFFFFFF;
+-    B70 : 1FFFFFFFFF;
+-    B71 : 1FFFFFFFFF;
+-    B72 : 1FFFFFFFFF;
+-    B73 : 1FFFFFFFFF;
+-    B74 : 1FFFFFFFFF;
+-    B75 : 1FFFFFFFFF;
+-    B76 : 1FFFFFFFFF;
+-    B77 : 1FFFFFFFFF;
+-    B78 : 1FFFFFFFFF;
+-    B79 : 1FFFFFFFFF;
+-    B7A : 1FFFFFFFFF;
+-    B7B : 1FFFFFFFFF;
+-    B7C : 1FFFFFFFFF;
+-    B7D : 1FFFFFFFFF;
+-    B7E : 1FFFFFFFFF;
+-    B7F : 1FFFFFFFFF;
+-    B80 : 1FFFFFFFFF;
+-    B81 : 1FFFFFFFFF;
+-    B82 : 1FFFFFFFFF;
+-    B83 : 1FFFFFFFFF;
+-    B84 : 1FFFFFFFFF;
+-    B85 : 1FFFFFFFFF;
+-    B86 : 1FFFFFFFFF;
+-    B87 : 1FFFFFFFFF;
+-    B88 : 1FFFFFFFFF;
+-    B89 : 1FFFFFFFFF;
+-    B8A : 1FFFFFFFFF;
+-    B8B : 1FFFFFFFFF;
+-    B8C : 1FFFFFFFFF;
+-    B8D : 1FFFFFFFFF;
+-    B8E : 1FFFFFFFFF;
+-    B8F : 1FFFFFFFFF;
+-    B90 : 1FFFFFFFFF;
+-    B91 : 1FFFFFFFFF;
+-    B92 : 1FFFFFFFFF;
+-    B93 : 1FFFFFFFFF;
+-    B94 : 1FFFFFFFFF;
+-    B95 : 1FFFFFFFFF;
+-    B96 : 1FFFFFFFFF;
+-    B97 : 1FFFFFFFFF;
+-    B98 : 1FFFFFFFFF;
+-    B99 : 1FFFFFFFFF;
+-    B9A : 1FFFFFFFFF;
+-    B9B : 1FFFFFFFFF;
+-    B9C : 1FFFFFFFFF;
+-    B9D : 1FFFFFFFFF;
+-    B9E : 1FFFFFFFFF;
+-    B9F : 1FFFFFFFFF;
+-    BA0 : 1FFFFFFFFF;
+-    BA1 : 1FFFFFFFFF;
+-    BA2 : 1FFFFFFFFF;
+-    BA3 : 1FFFFFFFFF;
+-    BA4 : 1FFFFFFFFF;
+-    BA5 : 1FFFFFFFFF;
+-    BA6 : 1FFFFFFFFF;
+-    BA7 : 1FFFFFFFFF;
+-    BA8 : 1FFFFFFFFF;
+-    BA9 : 1FFFFFFFFF;
+-    BAA : 1FFFFFFFFF;
+-    BAB : 1FFFFFFFFF;
+-    BAC : 1FFFFFFFFF;
+-    BAD : 1FFFFFFFFF;
+-    BAE : 1FFFFFFFFF;
+-    BAF : 1FFFFFFFFF;
+-    BB0 : 1FFFFFFFFF;
+-    BB1 : 1FFFFFFFFF;
+-    BB2 : 1FFFFFFFFF;
+-    BB3 : 1FFFFFFFFF;
+-    BB4 : 1FFFFFFFFF;
+-    BB5 : 1FFFFFFFFF;
+-    BB6 : 1FFFFFFFFF;
+-    BB7 : 1FFFFFFFFF;
+-    BB8 : 1FFFFFFFFF;
+-    BB9 : 1FFFFFFFFF;
+-    BBA : 1FFFFFFFFF;
+-    BBB : 1FFFFFFFFF;
+-    BBC : 1FFFFFFFFF;
+-    BBD : 1FFFFFFFFF;
+-    BBE : 1FFFFFFFFF;
+-    BBF : 1FFFFFFFFF;
+-    BC0 : 1FFFFFFFFF;
+-    BC1 : 1FFFFFFFFF;
+-    BC2 : 1FFFFFFFFF;
+-    BC3 : 1FFFFFFFFF;
+-    BC4 : 1FFFFFFFFF;
+-    BC5 : 1FFFFFFFFF;
+-    BC6 : 1FFFFFFFFF;
+-    BC7 : 1FFFFFFFFF;
+-    BC8 : 1FFFFFFFFF;
+-    BC9 : 1FFFFFFFFF;
+-    BCA : 1FFFFFFFFF;
+-    BCB : 1FFFFFFFFF;
+-    BCC : 1FFFFFFFFF;
++    B21 : 1FF1FFFFDA;
++    B22 : 19FFFFFF1F;
++    B23 : 1FF1FFFFDA;
++    B24 : 19FFFFFF1F;
++    B25 : 1FF1FFFFDA;
++    B26 : 19FFFFFF1F;
++    B27 : 1FF1FFFFDA;
++    B28 : 19FFFFFF1F;
++    B29 : 1FF1FFFFDA;
++    B2A : 19FFFFFF1F;
++    B2B : 1FF1FFFFDA;
++    B2C : 19FFFFFF1F;
++    B2D : 1FF1FFFFDA;
++    B2E : 19FFFFFF1F;
++    B2F : 1FF1FFFFDA;
++    B30 : 19FFFFFF1F;
++    B31 : 1FF1FFFFDA;
++    B32 : 19FFFFFF1F;
++    B33 : 1FF1FFFFDA;
++    B34 : 19FFFFFF1F;
++    B35 : 1FF1FFFFDA;
++    B36 : 19FFFFFF1F;
++    B37 : 1FF1FFFFDA;
++    B38 : 19FFFFFF1F;
++    B39 : 1FF1FFFFDA;
++    B3A : 19FFFFFF1F;
++    B3B : 1FF1FFFFDA;
++    B3C : 19FFFFFF1F;
++    B3D : 1FF1FFFFDA;
++    B3E : 19FFFFFF1F;
++    B3F : 1FF1FFFFDA;
++    B40 : 19FFFFFF1F;
++    B41 : 1FF1FFFFDA;
++    B42 : 19FFFFFF1F;
++    B43 : 1FF1FFFFDA;
++    B44 : 19FFFFFF1F;
++    B45 : 1FF1FFFFDA;
++    B46 : 19FFFFFF1F;
++    B47 : 1FF1FFFFDA;
++    B48 : 19FFFFFF1F;
++    B49 : 1FF1FFFFDA;
++    B4A : 19FFFFFF1F;
++    B4B : 1FF1FFFFDA;
++    B4C : 19FFFFFF1F;
++    B4D : 1FF1FFFFDA;
++    B4E : 19FFFFFF1F;
++    B4F : 1FF1FFFFDA;
++    B50 : 19FFFFFF1F;
++    B51 : 1FF1FFFFDA;
++    B52 : 19FFFFFF1F;
++    B53 : 1FF1FFFFDA;
++    B54 : 19FFFFFF1F;
++    B55 : 1FF1FFF8DA;
++    B56 : 1FFFFFFF3F;
++    B57 : 1FF1FFFFDA;
++    B58 : 19FFFFFF1F;
++    B59 : 1FF1FFFFDA;
++    B5A : 19FFFFFF1F;
++    B5B : 1FF1FFFFDA;
++    B5C : 19FFFFFF1F;
++    B5D : 1FF1FFFFDA;
++    B5E : 19FFFFFF1F;
++    B5F : 1FF1FFFFDA;
++    B60 : 19FFFFFF1F;
++    B61 : 1FF1FFFFDA;
++    B62 : 19FFFFFF1F;
++    B63 : 1FF1FFF8DA;
++    B64 : 1FFFFFFF3F;
++    B65 : 1FFFFFFFD6;
++    B66 : 19FFFFFF1F;
++    B67 : 1FF1FFFF3F;
++    B68 : 1FFFFFFFD6;
++    B69 : 19FFFFFF1F;
++    B6A : 1FF1FFFF3F;
++    B6B : 1FFFFFFFD6;
++    B6C : 19FFFFFF1F;
++    B6D : 1FF1FFFF3F;
++    B6E : 1FFFFFFFD6;
++    B6F : 19FFFFFF1F;
++    B70 : 1FF1FFFF3F;
++    B71 : 1FFFFFFFD6;
++    B72 : 19FFFFFF1F;
++    B73 : 1FF1FFFF3F;
++    B74 : 1FFFFFFFD6;
++    B75 : 19FFFFFF1F;
++    B76 : 1FF1FFFF3F;
++    B77 : 1FFFFFFFD6;
++    B78 : 19FFFFFF1F;
++    B79 : 1FF1FFFF3F;
++    B7A : 1FFFFFFFD6;
++    B7B : 19FFFFFF1F;
++    B7C : 1FF1FFFF3F;
++    B7D : 1FFFFFFFD6;
++    B7E : 19FFFFFF1F;
++    B7F : 1FF1FFFF3F;
++    B80 : 1FFFFFFFD6;
++    B81 : 19FFFFFF1F;
++    B82 : 1FF1FFFF3F;
++    B83 : 1FFFFFFFD6;
++    B84 : 19FFFFFF1F;
++    B85 : 1FF1FFFF3F;
++    B86 : 1FFFFFFFD6;
++    B87 : 19FFFFFF1F;
++    B88 : 1FF1FFFF3F;
++    B89 : 1FFFFFFFD6;
++    B8A : 19FFFFFF1F;
++    B8B : 1FF1FFFF3F;
++    B8C : 1FFFFFFFD6;
++    B8D : 19FFFFFF1F;
++    B8E : 1FF1FFFF3F;
++    B8F : 1FFFFFFFD6;
++    B90 : 19FFFFFF1F;
++    B91 : 1FF1FFFF3F;
++    B92 : 1FFFFFFFD6;
++    B93 : 19FFFFFF1F;
++    B94 : 1FF1FFFF3F;
++    B95 : 1FFFFFFFD6;
++    B96 : 19FFFFFF1F;
++    B97 : 1FF1FFFF3F;
++    B98 : 1FFFFFFFD6;
++    B99 : 19FFFFFF1F;
++    B9A : 1FF1FFFF3F;
++    B9B : 1FFFFFFFD6;
++    B9C : 19FFFFFF1F;
++    B9D : 1FF1FFFF3F;
++    B9E : 1FFFFFFFD6;
++    B9F : 19FFFFFF1F;
++    BA0 : 1FF1FFFF3F;
++    BA1 : 1FFFFFFFD6;
++    BA2 : 19FFFFFF1F;
++    BA3 : 1FF1FFFF3F;
++    BA4 : 1FFFFFFFD6;
++    BA5 : 19FFFFFF1F;
++    BA6 : 1FF1FFFF3F;
++    BA7 : 1FFFFFFFD6;
++    BA8 : 19FFFFFF1F;
++    BA9 : 1FF1FFFF3F;
++    BAA : 1FFFFFFFD6;
++    BAB : 19FFFFFF1F;
++    BAC : 1FF1FFFF3F;
++    BAD : 1FFFFFFFD6;
++    BAE : 19FFFFFF1F;
++    BAF : 1FF1FFFF3F;
++    BB0 : 1FFFFFFFD6;
++    BB1 : 19FFFFFF1F;
++    BB2 : 1FF1FFFF3F;
++    BB3 : 1FFFFFFFD6;
++    BB4 : 19FFFFFF1F;
++    BB5 : 1FF1FFF8FF;
++    BB6 : 1FFFFFFF3F;
++    BB7 : 1FFFFFFFD6;
++    BB8 : 19FFFFFF1F;
++    BB9 : 1FF1FFFF3F;
++    BBA : 1FFFFFFFD6;
++    BBB : 19FFFFFF1F;
++    BBC : 1FF1FFFF3F;
++    BBD : 1FFFFFFFD6;
++    BBE : 19FFFFFF1F;
++    BBF : 1FF1FFFF3F;
++    BC0 : 1FFFFFFFD6;
++    BC1 : 19FFFFFF1F;
++    BC2 : 1FF1FFFF3F;
++    BC3 : 1FFFFFFFD6;
++    BC4 : 19FFFFFF1F;
++    BC5 : 1FF1FFFF3F;
++    BC6 : 1FFFFFFFD6;
++    BC7 : 19FFFFFF1F;
++    BC8 : 1FF1FFFF3F;
++    BC9 : 1FFFFFFFD6;
++    BCA : 19FFFFFF1F;
++    BCB : 1FF1FFF8FF;
++    BCC : 1FFFFFFF3F;
+     BCD : 1FFFFFFFFF;
+     BCE : 1FFFFFFFFF;
+     BCF : 1FFFFFFFFF;
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index f8a2ab1..f8a8e74 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -58,6 +58,30 @@ function automatic logic [11:0] recipe_effective_entry(
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)))
+                 recipe_effective_entry = 12'hA18;
+         end
++        12'h3F0: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6)))
++                recipe_effective_entry = 12'hB21;
++            else if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6)))
++                recipe_effective_entry = 12'hA3E;
++        end
++        12'h3ED: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
++                recipe_effective_entry = 12'hB57;
++            else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
++                recipe_effective_entry = 12'hA30;
++        end
++        12'h45C: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
++                recipe_effective_entry = 12'hB65;
++            else if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
++                recipe_effective_entry = 12'hAAE;
++        end
++        12'h459: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
++                recipe_effective_entry = 12'hBB7;
++            else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
++                recipe_effective_entry = 12'hAA9;
++        end
+         12'h3BD: begin
+             if ((opcode == 8'h9B))
+                 recipe_effective_entry = 12'hA28;
+@@ -76,22 +100,6 @@ function automatic logic [11:0] recipe_effective_entry(
+             if (((modrm[7:6] != 2'b11) && (opcode == 8'hDF) && ((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))))
+                 recipe_effective_entry = 12'hA08;
+         end
+-        12'h3F0: begin
+-            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd6)))
+-                recipe_effective_entry = 12'hA3E;
+-        end
+-        12'h45C: begin
+-            if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
+-                recipe_effective_entry = 12'hAAE;
+-        end
+-        12'h3ED: begin
+-            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
+-                recipe_effective_entry = 12'hA30;
+-        end
+-        12'h459: begin
+-            if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
+-                recipe_effective_entry = 12'hAA9;
+-        end
+         12'h04A: begin
+             if ((modrm[7:6] != 2'b11))
+                 recipe_effective_entry = 12'h9CB;
+@@ -120,6 +128,10 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hA20: recipe_fallback_entry = 12'h3DA;
+         12'hB1C: recipe_fallback_entry = 12'h3DA;
+         12'hB1E: recipe_fallback_entry = 12'h3D9;
++        12'hB21: recipe_fallback_entry = 12'h3F0;
++        12'hB57: recipe_fallback_entry = 12'h3ED;
++        12'hB65: recipe_fallback_entry = 12'h45C;
++        12'hBB7: recipe_fallback_entry = 12'h459;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'hB12: recipe_fallback_entry = 12'h540;
+@@ -148,6 +160,10 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hA20: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB1C: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB1E: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB21: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB57: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB65: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBB7: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB12: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -473,6 +489,22 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hB21: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hB57: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hB65: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hBB7: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA28: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 6f52c79..1c255fd 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -60,6 +60,10 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fnstsw-ax` | `3DA` | `A20` | `X87_OVERLAY` | `A20 A21 A22 A23 A24` | x87-order |
+ | `x87-fnstsw-ax-p5` | `3DA` | `B1C` | `X87_OVERLAY` | `B1C B1D` | x87-order |
+ | `x87-fnstcw-p5` | `3D9` | `B1E` | `X87_OVERLAY` | `B1E B1F B20` | ea, paging, x87-order |
++| `x87-fnsave-p5` | `3F0` | `B21` | `X87_OVERLAY` | `B21 B22 B23` | ea, paging, x87-order |
++| `x87-fnstenv-p5` | `3ED` | `B57` | `X87_OVERLAY` | `B57 B58 B59` | ea, paging, x87-order |
++| `x87-frstor-p5` | `45C` | `B65` | `X87_OVERLAY` | `B65 B66 B67` | ea, paging, x87-order |
++| `x87-fldenv-p5` | `459` | `BB7` | `X87_OVERLAY` | `BB7 BB8 BB9` | ea, paging, x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `x87-st-m64-p5` | `540` | `B12` | `X87_OVERLAY` | `B12 B13 B14 B15` | ea, paging, x87-order |
+@@ -73,4 +77,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 22.
++Qualified overlays: 26.
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index 99b1d4d..614b4cb 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B57 B65 BB7
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+index 3329e34..052ff9b 100644
+--- a/pla_group_entry_p5.hex
++++ b/pla_group_entry_p5.hex
+@@ -679,11 +679,11 @@
+ 1c2744709d11c2744709d1
+ 206c4881b12206c4881b12
+ 1c2744709d11c2744709d1
+-206ab881aae206ab881aae
++206d9481b65206d9481b65
+ 1c2744709d11c2744709d1
+ 001304004c1001304004c1
+ 1c2744709d11c2744709d1
+-2068f881a3e2068f881a3e
++206c8481b21206c8481b21
+ 1c2744709d11c2744709d1
+ 000f64003d9000f64003d9
+ 1c2744709d11c2744709d1
+@@ -695,11 +695,11 @@
+ 1c2744709d11c2744709d1
+ 206c4081b10206c4081b10
+ 1c2744709d11c2744709d1
+-206aa481aa9206aa481aa9
++206edc81bb7206edc81bb7
+ 1c2744709d11c2744709d1
+ 286894a1a25286894a1a25
+ 1c2744709d11c2744709d1
+-2068c081a302068c081a30
++206d5c81b57206d5c81b57
+ 1c2744709d11c2744709d1
+ 202c7880b1e202c7880b1e
+ 1c2744709d11c2744709d1
+diff --git a/data_unit.sv b/data_unit.sv
+index 06445da..f26c83f 100644
+--- a/data_unit.sv
++++ b/data_unit.sv
+@@ -90,6 +90,11 @@ module data_unit
+     // Shorters (US5142635): bypasses around the register file
+     input  gpr_forward_t dly_gpr_forward,        // RNI-delay GPR bypass
+     output logic [31:0] eflags_fwd,               // Current-cycle flag forwarding
++    output logic [31:0] x87_ptr_fip,              // FSVeIP, CSOPCD, OPROFF: the x87 pointers
++    output logic [31:0] x87_ptr_fcs,              //   an FNSAVE/FNSTENV image holds (P5 stream)
++    output logic [31:0] x87_ptr_fdp,
++    input  logic  [3:0] x87_rs_ptr_we,            // P5 FRSTOR/FLDENV stream: load FIP, FCS, FDP, FDS
++    input  logic [31:0] x87_rs_ptr_data,          //   from the dword handed to the x87 (as the routine)
+     output logic        branch_condition_true,    // Selected forwarded Jcc condition
+ 
+     // Segmentation: I-bus base/index reads and address registers
+@@ -180,6 +185,9 @@ logic [31:0] load_wb_forward_data_r;
+ 
+ logic [31:0] tmpb, tmpd, tmpe, tmpf, tmph;
+ logic [31:0] csopcd, fsveip, oproff;
++assign x87_ptr_fip = fsveip;
++assign x87_ptr_fcs = csopcd;
++assign x87_ptr_fdp = oproff;
+ logic [2:0] src_reg_sel_r;           // EX-local copies of issued GPR selectors
+ logic [2:0] dst_reg_sel_r;
+ logic [2:0] recipe_shift_widx;       // Byte-normalized deferred-shift GPR
+@@ -866,6 +874,12 @@ always_ff @(posedge clk) begin
+             oproff <= ea;
+             tmpf   <= {21'd0, instr.fop};
+         end
++        // (the 386 routine's loads: FIP and FDP whole, CSOPCD = FDS's low
++        // half above FCS's)
++        if (x87_rs_ptr_we[0]) fsveip <= x87_rs_ptr_data;
++        if (x87_rs_ptr_we[1]) csopcd[15:0] <= x87_rs_ptr_data[15:0];
++        if (x87_rs_ptr_we[2]) oproff <= x87_rs_ptr_data;
++        if (x87_rs_ptr_we[3]) csopcd[31:16] <= x87_rs_ptr_data[15:0];
+         if (x87_store_commit) begin
+             fsveip <= tmpeip;
+             csopcd <= {5'd0, instr.fop, cs};
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index d27028b..b4df241 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -78,6 +78,16 @@ module x87_unit #(
+     input  logic        direct_d2_accepted, // ...and the L1 took the probe
+     input  logic [1:0]  direct_d2_lane,     // ...its byte lane
+     input  logic        direct_ld_commit,   // the load overlay's word executes: the instruction ends
++    input  logic        direct_sv2,         // FAST: the D2 save is the P5 stream overlay (FNSAVE,
++                                            //   FNSTENV: 32-bit protected format, no routine)
++    input  logic [31:0] ptr_fip,            // ...its pointer dwords 3-5: FIP, FCS | FOP << 16, FDP
++    input  logic [31:0] ptr_fcs,
++    input  logic [31:0] ptr_fdp,
++    output logic        sv2_ready,          // ...would launch now (D2 holds it until then)
++    input  logic        direct_rs2,         // FAST: the D2 restore is the P5 stream overlay (FRSTOR,
++                                            //   FLDENV: 32-bit protected format, no routine)
++    output logic  [3:0] rs_ptr_we,          // ...the dword handed over now (OPR_R) is FIP (0), FCS
++                                            //   (1), FDP (2) or FDS (3): the CPU loads it too
+     input  logic        rc_quiet,           // FAST: nothing older can still fault (no write in
+                                             //   flight): a register form may enter control at issue
+     output logic        ld_busy,            // FAST: a load that probed from D2 still owns the
+@@ -194,6 +204,15 @@ wire         st_now_ready;
+ wire         rc_now_ready;
+ wire         rc_hand_now;
+ wire         rc_take_now;
++// The P5 save overlay (FNSAVE, FNSTENV in the 32-bit protected format): its
++// FOP enters control's queue at issue (rc_now, as PK_CORE: the core makes
++// the image), and each of its store words takes the next image dword and
++// writes it; dwords 3-5 are the CPU's pointers (the image has zeros there).
++logic        sv2_r;
++logic        rs2_r;                // (and the restore overlay: words handed to control)
++logic  [4:0] sv_left_r;            // image dwords not yet taken, the current one included
++wire         sv_more = sv2_r ? (sv_left_r >= 5'd2) : stream_more;
++wire  [4:0]  sv_idx = (direct_fop[10:8] == 3'b101 ? 5'd27 : 5'd7) - sv_left_r;
+ wire         st_hand_now;
+ wire         st_take_now;
+ // With FAST every direct store (m32, m64, FNSTSW AX) posts its command
+@@ -244,9 +263,15 @@ assign       own_dwr = direct_rs_r && store_go && !rs_done_r && !cancel;
+ // not through the bridge, once the bridge is empty (the routine's command,
+ // posted through it, is then in control ahead of the data)
+ logic        ctl_wi_ready;          // control's word_in_ready
+-wire         dwr_open = FAST && br_idle && !posted_pending && ctl_wi_ready;
++// (the restore overlay's: once its FOP has left control's queue for the
++// core, so its words never meet a transfer the restart left open)
++logic        ctl_q_idle;
++wire         dwr_open = FAST && br_idle && !posted_pending && ctl_wi_ready && (!rs2_r || ctl_q_idle);
+ wire         dwr_direct = FAST && own_dwr && br_idle && !posted_pending;
+ wire         own_dwr_br = own_dwr && !FAST;
++wire         rs_post = rs2_r && own_dwr && dwr_open;
++assign       rs_ptr_we = {rs_post && (sv_idx == 5'd6), rs_post && (sv_idx == 5'd5),
++                          rs_post && (sv_idx == 5'd4), rs_post && (sv_idx == 5'd3)};
+ // The unit owns the bridge (paging's x87 cycles wait): from registered terms
+ // and the ROM word only, never the cancel or store_go, which depend on the
+ // stall that paging's acceptance, and so dcmd_sel, feeds. (FRSTOR's port
+@@ -307,7 +332,10 @@ wire   st_go = ENABLE_X87 && direct_candidate && direct_store &&
+                // handoff (st_hand_valid) waits for the bridge to drain)
+                (FAST || !dcmd_pending_r) &&
+                (st_state == ST_IDLE);
+-assign rc_hand_now = FAST && direct_launch && direct_reg_go && rc_quiet && bridge_drained && !cancel;
++assign rc_hand_now = FAST && direct_launch && (direct_reg_go || (sv_go && direct_sv2) ||
++                                               (rs_go && direct_rs2)) && rc_quiet &&
++                     bridge_drained && !cancel;
++assign sv2_ready = FAST && rc_now_ready && bridge_drained && (st_state == ST_IDLE) && !dcmd_pending_r;
+ assign rc_take_now = rc_hand_now && rc_now_ready;
+ assign st_hand_now = FAST && direct_launch && direct_hand_now && st_go && !direct_status &&
+                      queue_safe && bridge_drained && !cancel;
+@@ -368,7 +396,12 @@ if (ENABLE_X87) begin : gen_x87
+     assign rd_complete = dread_ok ? dread_now : br_read_complete;
+     assign rd_data = dread_ok ? read_now_data : br_rdata;
+     assign store_opr_commit = (st_read_req && rd_complete) || pf_hit || pf_hit_now || sw_hit;
+-    assign store_opr_data = sw_hit ? {16'h0, st_cw_r ? ctl_cw_now : ctl_status_now} :
++    wire [31:0] store_opr_raw;
++    assign store_opr_data = !sv2_r ? store_opr_raw :
++                            (sv_idx == 5'd3) ? ptr_fip :
++                            (sv_idx == 5'd4) ? ptr_fcs :
++                            (sv_idx == 5'd5) ? ptr_fdp : store_opr_raw;
++    assign store_opr_raw = sw_hit ? {16'h0, st_cw_r ? ctl_cw_now : ctl_status_now} :
+                             pf_hit ? pf_data_r : rd_data;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+@@ -406,6 +439,7 @@ if (ENABLE_X87) begin : gen_x87
+         .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),
+         .st_now_valid(st_hand_now), .st_now_fop(direct_fop_d2), .st_now_ready(st_now_ready),
+         .rc_now_valid(rc_hand_now), .rc_now_fop(direct_fop_d2), .rc_now_ready(rc_now_ready),
++        .p5_q_idle(ctl_q_idle),
+         .word_in_valid(word_in_valid || dwr_direct), .word_in_be(dwr_direct ? 4'hF : word_in_be),
+         .word_in_data(dwr_direct ? split_rdata : word_in_data), .word_in_ready(word_in_ready),
+         .read_req_valid(read_req_valid || dread_req),
+@@ -422,6 +456,7 @@ end else begin : gen_no_x87
+     assign st_now_ready = 1'b0;
+     assign rc_now_ready = 1'b0;
+     assign ctl_wi_ready = 1'b0;
++    assign ctl_q_idle = 1'b1;
+     assign dread_ok = 1'b0;
+     assign dread_req = 1'b0;
+     assign dread_now = 1'b0;
+@@ -480,6 +515,9 @@ always_ff @(posedge clk) begin
+         direct_reg_r        <= 1'b0;
+         dcmd_pending_r      <= 1'b0;
+         direct_sv_r         <= 1'b0;
++        sv2_r               <= 1'b0;
++        rs2_r               <= 1'b0;
++        sv_left_r           <= 5'd0;
+         direct_rs_r         <= 1'b0;
+         rs_done_r           <= 1'b0;
+         direct_active       <= 1'b0;
+@@ -499,6 +537,8 @@ always_ff @(posedge clk) begin
+             tok_fop_r <= direct_fop;
+         if (tok_r && direct_ld_commit)
+             tok_done_r <= 1'b1;
++        if ((sv2_r && store_opr_commit) || (rs2_r && own_dwr && dwr_open))
++            sv_left_r <= sv_left_r - 5'd1;
+         if (direct_release) begin
+             tok_r               <= 1'b0;
+             tok_done_r          <= 1'b0;
+@@ -535,7 +575,7 @@ always_ff @(posedge clk) begin
+                          // routine's own command write must find the
+                          // bridge free)
+                          st_word2_r <= direct_sv_r;
+-                         pf_state <= (direct_sv_r && stream_more) ? PF_READ : PF_IDLE;
++                         pf_state <= (direct_sv_r && sv_more) ? PF_READ : PF_IDLE;
+                          pf_issued_r <= 1'b0;
+                      end else if (direct_st_r && st_word2_r && store_go && !cancel &&
+                                 (pf_state == PF_IDLE))
+@@ -557,7 +597,7 @@ always_ff @(posedge clk) begin
+                         st_state <= ST_DONE;
+                     st_read_issued_r <= 1'b0;
+                     st_word2_r <= direct_sv_r || (st64_r && !st_word2_r);
+-                    if (FAST && ((st64_r && !st_word2_r) || (direct_sv_r && stream_more))) begin
++                    if (FAST && ((st64_r && !st_word2_r) || (direct_sv_r && sv_more))) begin
+                         pf_state <= PF_READ;
+                         pf_issued_r <= 1'b0;
+                     end
+@@ -599,6 +639,9 @@ always_ff @(posedge clk) begin
+             rs_done_r           <= 1'b0;
+             st_word2_r          <= sv_go;
+             direct_sv_r         <= sv_go;
++            sv2_r               <= FAST && sv_go && direct_sv2;
++            rs2_r               <= FAST && rs_go && direct_rs2;
++            sv_left_r           <= (direct_fop_d2[10:8] == 3'b101) ? 5'd27 : 5'd7;
+             st_cmd_done_r       <= st_take_now;
+             st_word_seen_r      <= 1'b0;
+             st_one_r            <= FAST && direct_one_word;
+@@ -676,6 +719,8 @@ always_ff @(posedge clk) begin
+                 tok_new_r           <= 1'b0;
+             end
+             direct_sv_r         <= 1'b0;
++            sv2_r               <= 1'b0;
++            rs2_r               <= 1'b0;
+             direct_rs_r         <= 1'b0;
+             rs_done_r           <= 1'b0;
+         end
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 6753c8e..d33f341 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -32,6 +32,7 @@ module x87_control
+     input  logic        rc_now_valid,
+     input  logic [10:0] rc_now_fop,
+     output logic        rc_now_ready,
++    output logic        p5_q_idle,              // FAST: no queued or replaying entry (registered)
+ 
+     input  logic        word_in_valid,          // Operand-transfer word is valid.
+     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
+@@ -1453,8 +1454,13 @@ assign status_now_valid = FAST && core_quiet && p5_empty && !p5_replay_valid &&
+                           !fxch_q_valid;
+ assign status_now = status_word;
+ assign cw_now = control_word;
++// (a restore's FOP again, its transfer still open: a restarted FRSTOR or
++// FLDENV, which the core takes again, restartable_rx_command)
++wire p5_head_restart = (p5h_kind == PK_CORE) && (rx_kind != RX_NONE) && (tx_kind == TX_NONE) &&
++                       (transfer_count == 2'd0) && (p5h_fop == last_fop);
+ assign p5_head_c = FAST && (p5q_count != 3'd0) && !p5_replay_valid && !p5_dreplay &&
+-                   core_quiet && !stack_write_a && !stack_write_b && !fxch_q_valid;
++                   (core_quiet || p5_head_restart) && !stack_write_a && !stack_write_b && !fxch_q_valid;
++assign p5_q_idle = FAST && (p5q_count == 3'd0) && !p5_replay_valid && !p5_dreplay;
+ wire p5_head   = p5_head_c;
+ wire p5_issue  = p5_head && !p5h_wait && p5h_can;
+ wire p5_st_push = FAST && p5_issue && (p5h_kind == PK_STM);
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index 5289257..8ff4bb4 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2847,178 +2847,178 @@ BF7FFFFFFF
+ 1FFFFD2FFF
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFF8DA
++1FFFFFFF3F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FF1FFF8DA
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFF8FF
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 0ab9600..3a000ea 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -428,6 +428,58 @@ PATCHES = [
+           copy_from=0x0AE, fields=dict(op=0, dst=DEST_USTEP_X87_STORE)),
+     Patch(0xB20, "x87 FNSTCW overlay (P5): RNI delay slot waits for the write",
+           copy_from=0x047),
++]
++
++# FNSAVE (DD /6) and FNSTENV (D9 /6) in the 32-bit protected format, the
++# Pentium-like CPU's own overlays (FPU-P5.md 8.6, D2): the FOP enters the
++# unit's queue at issue (the core makes the image), and the image is written
++# by unrolled pairs of words, as the m64 store's: a store word that takes the
++# next dword (the unit puts the CPU's pointers in dwords 3-5) and writes it,
++# then IND += 4 after the write. 27 dwords for FNSAVE, 7 for FNSTENV. The D2
++# switch takes the 386 routine for the other formats, and D2 holds the save
++# until the unit takes it (z486.sv x87_sv2).
++def _stream_overlay(base: int, n: int, name: str) -> list:
++    out = []
++    for k in range(n):
++        last = k == n - 1
++        out.append(Patch(base + 2 * k,
++                         f"x87 {name} overlay (P5): store word, write dword {k}" + (" and retire" if last else ""),
++                         copy_from=0x0AE,
++                         fields=dict(op=0, dst=DEST_USTEP_X87_STORE) if last
++                         else dict(dst=DEST_USTEP_X87_STORE)))
++        if last:
++            out.append(Patch(base + 2 * k + 1, f"x87 {name} overlay (P5): RNI delay slot waits for the write",
++                             copy_from=0x047))
++        else:
++            out.append(Patch(base + 2 * k + 1, f"x87 {name} overlay (P5): after the write (DLY), IND += 4",
++                             copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)))
++    return out
++P5_SAVE_PATCHES = _stream_overlay(0xB21, 27, "FNSAVE") + _stream_overlay(0xB57, 7, "FNSTENV")
++PATCHES += P5_SAVE_PATCHES
++
++# FRSTOR (DD /4) and FLDENV (D9 /4) likewise: three words a dword: read it
++# into OPR_R, wait for the read (DLY) with IND += 4, and a store word that
++# hands OPR_R to the unit (the unit also loads the CPU's pointers from
++# dwords 3-6, as the 386 routine does). 27 dwords for FRSTOR, 7 for FLDENV.
++def _restore_overlay(base: int, n: int, name: str) -> list:
++    out = []
++    for k in range(n):
++        a = base + 3 * k
++        last = k == n - 1
++        out.append(Patch(a, f"x87 {name} overlay (P5): read dword {k} into OPR_R",
++                         copy_from=0x030, fields=dict(bus=0x16)))
++        out.append(Patch(a + 1, f"x87 {name} overlay (P5): after the read (DLY), IND += 4",
++                         copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)))
++        out.append(Patch(a + 2, f"x87 {name} overlay (P5): store word, dword {k} to the unit"
++                         + (" and retire" if last else ""),
++                         copy_from=0x030,
++                         fields=dict(dst=DEST_USTEP_X87_STORE, op=0) if last
++                         else dict(dst=DEST_USTEP_X87_STORE, sub=0)))
++    out.append(Patch(base + 3 * n, f"x87 {name} overlay (P5): RNI delay slot", copy_from=0x047))
++    return out
++P5_RESTORE_PATCHES = _restore_overlay(0xB65, 27, "FRSTOR") + _restore_overlay(0xBB7, 7, "FLDENV")
++PATCHES += P5_RESTORE_PATCHES
++PATCHES += [
+ 
+     # FLD m64, FILD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+     # CPU's: both dwords read by microcode (so limits and paging fault before
+@@ -994,6 +1046,22 @@ OVERLAY_RECIPES = [
+                   (0xB1E, 0xB1F, 0xB20), OverlayQualifier.X87_FNSTCW,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True, p5=True),
++    OverlayRecipe("x87-fnsave-p5", 0x3F0, 0xB21, EarlyKind.SEQ,
++                  (0xB21, 0xB22, 0xB23), OverlayQualifier.X87_FNSAVE,
++                  RecipeAction.X87_OVERLAY, "x87-direct-save",
++                  ("ea", "paging", "x87-order"), routine=True, p5=True),
++    OverlayRecipe("x87-fnstenv-p5", 0x3ED, 0xB57, EarlyKind.SEQ,
++                  (0xB57, 0xB58, 0xB59), OverlayQualifier.X87_FNSTENV,
++                  RecipeAction.X87_OVERLAY, "x87-direct-save",
++                  ("ea", "paging", "x87-order"), routine=True, p5=True),
++    OverlayRecipe("x87-frstor-p5", 0x45C, 0xB65, EarlyKind.SEQ,
++                  (0xB65, 0xB66, 0xB67), OverlayQualifier.X87_FRSTOR,
++                  RecipeAction.X87_OVERLAY, "x87-direct-restore",
++                  ("ea", "paging", "x87-order"), routine=True, p5=True),
++    OverlayRecipe("x87-fldenv-p5", 0x459, 0xBB7, EarlyKind.SEQ,
++                  (0xBB7, 0xBB8, 0xBB9), OverlayQualifier.X87_FLDENV,
++                  RecipeAction.X87_OVERLAY, "x87-direct-restore",
++                  ("ea", "paging", "x87-order"), routine=True, p5=True),
+     OverlayRecipe("x87-fwait", 0x3BD, 0xA28, EarlyKind.NONE,
+                   (0xA28, 0xA29), OverlayQualifier.X87_FWAIT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+diff --git a/tests/programs/x87_env_restore_ptrs.asm b/tests/programs/x87_env_restore_ptrs.asm
+new file mode 100644
+index 0000000..79af9f6
+--- /dev/null
++++ b/tests/programs/x87_env_restore_ptrs.asm
+@@ -0,0 +1,52 @@
++; FLDENV and FRSTOR load the instruction and operand pointers from the image
++; as the 386 routine does: FIP and FDP whole, FCS's selector in the low half
++; of CS:opcode and FDS's low half above it (the opcode is lost); FNSTENV
++; then stores them (FDS as 0). The Pentium-like CPU's stream overlays must
++; do the same (values from the 486 build). And FNSAVE's pointer dwords.
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    fld1
++    fnstenv [0x15000]
++    mov dword [0x15000+12], 0x12345678
++    mov dword [0x15000+16], 0x07AB0023
++    mov dword [0x15000+20], 0x9ABCDEF0
++    mov dword [0x15000+24], 0x0000002B
++    fldenv [0x15000]
++    fnstenv [0x15100]
++    cmp dword [0x15100+12], 0x12345678
++    jne bad
++    cmp dword [0x15100+16], 0x002B0023
++    jne bad
++    cmp dword [0x15100+20], 0x9ABCDEF0
++    jne bad
++    cmp dword [0x15100+24], 0
++    jne bad
++    fnsave [0x15200]
++    cmp dword [0x15200+12], 0x12345678
++    jne bad
++    cmp dword [0x15200+16], 0x002B0023
++    jne bad
++    mov dword [0x15200+12], 0x11112222
++    mov dword [0x15200+16], 0x03330044
++    mov dword [0x15200+20], 0x55556666
++    frstor [0x15200]
++    fnstenv [0x15300]
++    cmp dword [0x15300+12], 0x11112222
++    jne bad
++    cmp dword [0x15300+16], 0x00000044
++    jne bad
++    cmp dword [0x15300+20], 0x55556666
++    jne bad
++    fstp st0
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad:
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++times 0x800 - ($ - $$) db 0
+diff --git a/tests/programs/x87_env_restore_ptrs.json b/tests/programs/x87_env_restore_ptrs.json
+new file mode 100644
+index 0000000..74fa89f
+--- /dev/null
++++ b/tests/programs/x87_env_restore_ptrs.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_env_restore_ptrs.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 300000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}

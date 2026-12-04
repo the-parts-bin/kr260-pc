@@ -1,0 +1,2349 @@
+P5 only: the transcendental programs step from the core microcode (FPU-P5.md 9).
+
+FSIN, FCOS, FSINCOS, FPTAN and FPATAN run their program from the core
+microcode instead of the x87 program engine's own counter and case ROM:
+one sequencer, as on the Pentium. A new optimizer-owned step word
+(DEST_USTEP_X87_UOP) takes its program word from a side ROM beside the
+core ROM (ucode_x87.hex, C00-DFF, read with port A's address and loaded
+with the output register); the unit holds the core at each step until it
+has run it. ucode_optimize.py writes the two routines (sine/cosine at CD7,
+arctangent at D13) from x87_poly_rom.svh. The D2 switch takes the
+register overlay (BE4) to them, as it takes the save formats to their
+16-bit overlays; their FOP enters the queue at issue as before. Steps
+after the final word, and every step when the operand needed no program,
+go on once control is quiet; the routine's end word waits for that.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/boards/kv260/Makefile b/boards/kv260/Makefile
+index 0d38032..38fd052 100644
+--- a/boards/kv260/Makefile
++++ b/boards/kv260/Makefile
+@@ -49,7 +49,7 @@ sim-prepare:
+ 	od -An -v -t x4 $(SIM_DIR)/boards/firmware/blink.bin | \
+ 		tr -s ' ' '\n' | sed '/^$$/d' > $(SIM_DIR)/boards/firmware/blink.hex
+ 	test "$$(wc -l < $(SIM_DIR)/boards/firmware/blink.hex)" = 16384
+-	cp $(CPU_DIR)/ucode.hex $(CPU_DIR)/ucode_pd.hex $(CPU_DIR)/pla_entry_rom.hex \
++	cp $(CPU_DIR)/ucode.hex $(CPU_DIR)/ucode_pd.hex $(CPU_DIR)/ucode_x87.hex $(CPU_DIR)/pla_entry_rom.hex \
+ 		$(CPU_DIR)/pla_group_entry.hex $(CPU_DIR)/x87/x87_ucode.mem \
+ 		$(SIM_DIR)/
+ 
+diff --git a/microsequencer.sv b/microsequencer.sv
+index 83174b0..8344c37 100644
+--- a/microsequencer.sv
++++ b/microsequencer.sv
+@@ -5,7 +5,9 @@
+ `include "z486_platform.svh"
+ module microsequencer
+     import z486_pkg::*;
+-(
++#(
++    parameter bit X87_SIDE = 0           // P5: the x87 programs' side ROM (ucode_rom.sv)
++) (
+     // Clock and reset
+     input  logic        clk,
+     input  logic        reset_n,
+@@ -87,6 +89,7 @@ module microsequencer
+     output logic [8:0]  uc_mem_ctrl,
+     output logic [8:0]  uc_ind_ctrl,
+     output logic        uc_fpu_f8,
++    output logic [35:0] uc_x87,               // P5: uc's x87 program word (DEST_USTEP_X87_UOP)
+     output logic        uc_force_word,
+     output logic        uc_ctl_pref
+ );
+@@ -243,7 +246,7 @@ end
+ assign pb_valid = pb_valid_r;
+ assign issue_entry = pb_entry_r;
+ 
+-ucode_rom microcode_rom_inst (
++ucode_rom #(.X87_SIDE(X87_SIDE)) microcode_rom_inst (
+     // Clock
+     .clk(clk),
+     // Port A (EX): the sequencer's address; its word feeds the output register
+@@ -271,7 +274,8 @@ ucode_rom microcode_rom_inst (
+     .q_dly_source(uc_dly_source),
+     .q_mem_ctrl(uc_mem_ctrl),
+     .q_ind_ctrl(uc_ind_ctrl),
+-    .q_fpu_f8(uc_fpu_f8)
++    .q_fpu_f8(uc_fpu_f8),
++    .q_x87(uc_x87)
+ );
+ 
+ assign uc = rom_q;
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 77cc18b..1a4d2e6 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -37,6 +37,7 @@ DEST_USTEP_BSWAP = 0x7C     # Optimizer-owned: byte-swap SRCREG into itself.
+ DEST_USTEP_CPUID = 0x72     # Optimizer-owned: P5 CPUID.
+ DEST_USTEP_RDTSC = 0x73     # Optimizer-owned: P5 RDTSC.
+ DEST_USTEP_MSR = 0x74       # Optimizer-owned: P5 RDMSR/WRMSR.
++DEST_USTEP_X87_UOP = 0x75   # Optimizer-owned: P5 x87 program step (its payload: ucode_x87.hex).
+ ALUJMP_JDESCA = 0x20        # Optimizer-owned: jump if descriptor A bit is set.
+ ALUJMP_USTEP_AAD_SHIFT = 0x21 # Optimizer-owned: AAD barrel result and CF clear.
+ ALUJMP_USTEP_IMUL_FLAGS = 0x1E # Optimizer-owned: IMUL CF/OF from the DSP product.
+@@ -112,6 +113,9 @@ class OverlayQualifier(IntEnum):
+                          # leaves undefined (D9 /1, DB /1, DB /4, DD /1, DD /5, DF /1),
+                          # which 4C1 runs as register forms
+     X87_DF_REG_P5 = 23   # 3DA on the P5: DF E0-FF (E8-FF answer the control word)
++    X87_TRANS_SC = 24    # D9 F2, FB, FE, FF (FPTAN, FSINCOS, FSIN, FCOS): the P5's sine/cosine
++                         # program (switch only: the D2 switch takes BE4 there, z486.sv)
++    X87_TRANS_AT = 25    # D9 F3 (FPATAN): the P5's arctangent program (likewise)
+     X87_REG_DB = 18      # DB E0-E7: FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (and E5-E7,
+                          # which the routine posts as commands too: one decode slot)
+ 
+@@ -1043,6 +1047,75 @@ PATCHES += [
+     Patch(0xAAD, "FLDENV copy of 45B (SMISC1, the jump delay slot)", copy_from=0x45B, from_final=True),
+ ]
+ 
++# The x87's transcendental programs in the core microcode, the Pentium-like
++# CPU's (FPU-P5.md 9): one sequencer. FSIN, FCOS, FSINCOS and FPTAN run the
++# sine/cosine program, FPATAN the arctangent one (build_x87_poly.py's words,
++# read from x87/x87_poly_rom.svh). The D2 switch sends these forms there from
++# the register overlay (BE4, z486.sv x87_d2_trans); their FOP enters the
++# unit's queue at issue as any register form's, and the instruction goes on:
++#   first word   (as BE4's; no RNI: z486.sv x87_reg_rni)
++#   step words   DEST_USTEP_X87_UOP, one program word each in ucode_x87.hex:
++#                held until the unit has done that step (or skips it: its
++#                predicate false, the program over, or no program to run)
++#   end word     DEST_USTEP_X87_UOP with X87_SIDE_LAST: held until the unit
++#                is quiet (the result written)
++#   RNI, delay slot
++# The payload sits in a side ROM beside the core ROM (C00-DFF, X87_SIDE_BASE),
++# read with the same address and pipeline (ucode_rom.sv), so the core's
++# sequencer is the programs' only program counter.
++X87_SIDE_BASE = 0xC00
++X87_SIDE_DEPTH = 512
++X87_SIDE_BITS = 36
++X87_SIDE_LAST = 1 << 34
++X87_PROG_BASE = 0xCD7
++
++
++def _poly_program() -> tuple[list[int], int]:
++    import re
++    svh = (Path(__file__).resolve().parent.parent / "x87" / "x87_poly_rom.svh").read_text()
++    words = [int(m.group(2), 16) for m in
++             re.finditer(r"7'd(\d+): return 34'h([0-9a-fA-F]+);", svh)]
++    atan = int(re.search(r"X87_POLY_ENTRY_ATAN = 7'd(\d+);", svh).group(1))
++    if re.search(r"X87_POLY_ENTRY_SINCOS = 7'd0;", svh) is None:
++        raise ValueError("x87_poly_rom.svh: the sine/cosine program must start at 0")
++    return words, atan
++
++
++X87_SIDE: dict[int, int] = {}
++
++
++def _x87_program(base: int, steps: list[int], name: str) -> list:
++    out = [Patch(base, f"x87 {name} (P5): first word, the FOP enters the unit at issue",
++                 copy_from=0x20E)]
++    for i, w in enumerate(steps):
++        out.append(Patch(base + 1 + i, f"x87 {name} (P5): program step {i}",
++                         copy_from=0x210, fields=dict(dst=DEST_USTEP_X87_UOP)))
++        X87_SIDE[base + 1 + i] = w
++    end = base + 1 + len(steps)
++    out.append(Patch(end, f"x87 {name} (P5): end, the unit quiet",
++                     copy_from=0x210, fields=dict(dst=DEST_USTEP_X87_UOP)))
++    X87_SIDE[end] = X87_SIDE_LAST
++    out.append(Patch(end + 1, f"x87 {name} (P5): RNI", copy_from=0x20F))
++    out.append(Patch(end + 2, f"x87 {name} (P5): RNI delay slot", copy_from=0x210))
++    return out
++
++
++_POLY_WORDS, _POLY_ATAN = _poly_program()
++X87_TRANS_SC_ENTRY = X87_PROG_BASE
++X87_TRANS_AT_ENTRY = X87_TRANS_SC_ENTRY + _POLY_ATAN + 4
++P5_TRANS_PATCHES = (_x87_program(X87_TRANS_SC_ENTRY, _POLY_WORDS[:_POLY_ATAN], "sine/cosine") +
++                    _x87_program(X87_TRANS_AT_ENTRY, _POLY_WORDS[_POLY_ATAN:], "arctangent"))
++PATCHES += P5_TRANS_PATCHES
++
++
++def render_x87_side() -> str:
++    side = [0] * X87_SIDE_DEPTH
++    for addr, w in X87_SIDE.items():
++        if not X87_SIDE_BASE <= addr < X87_SIDE_BASE + X87_SIDE_DEPTH:
++            raise ValueError(f"x87 program word at 0x{addr:03X} outside the side ROM")
++        side[addr - X87_SIDE_BASE] = w
++    return ''.join(f"{w:09X}\n" for w in side)
++
+ 
+ 
+ # Current hardwired routines and their bounded target recipes. `legacy` is
+@@ -1239,6 +1312,14 @@ OVERLAY_RECIPES = [
+                   (0xCC0, 0xCC1, 0xCC2), OverlayQualifier.X87_FLDENV,
+                   RecipeAction.X87_OVERLAY, "x87-direct-restore",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True, switch_only=True),
++    OverlayRecipe("x87-trans-sc-p5", 0x4C1, X87_TRANS_SC_ENTRY, EarlyKind.SEQ,
++                  (X87_TRANS_SC_ENTRY, X87_TRANS_SC_ENTRY + 1), OverlayQualifier.X87_TRANS_SC,
++                  RecipeAction.X87_OVERLAY, "x87-direct-reg",
++                  ("x87-order",), routine=True, p5=True, switch_only=True),
++    OverlayRecipe("x87-trans-at-p5", 0x4C1, X87_TRANS_AT_ENTRY, EarlyKind.SEQ,
++                  (X87_TRANS_AT_ENTRY, X87_TRANS_AT_ENTRY + 1), OverlayQualifier.X87_TRANS_AT,
++                  RecipeAction.X87_OVERLAY, "x87-direct-reg",
++                  ("x87-order",), routine=True, p5=True, switch_only=True),
+     OverlayRecipe("x87-st-m16-p5", 0x544, 0xBE8, EarlyKind.SEQ,
+                   (0xBE8, 0xBE9, 0xBEA), OverlayQualifier.X87_ST_M16,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+@@ -1544,6 +1625,11 @@ def render_recipe_svh(words: list[int]) -> str:
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))"
+         if recipe.qualifier == OverlayQualifier.X87_FWAIT:
+             return "opcode == 8'h9B"
++        if recipe.qualifier == OverlayQualifier.X87_TRANS_SC:
++            return "(opcode == 8'hD9) && ((modrm == 8'hF2) || (modrm == 8'hFB) || " \
++                   "(modrm == 8'hFE) || (modrm == 8'hFF))"
++        if recipe.qualifier == OverlayQualifier.X87_TRANS_AT:
++            return "(opcode == 8'hD9) && (modrm == 8'hF3)"
+         if recipe.qualifier == OverlayQualifier.X87_FNSTSW_AX:
+             return "(opcode == 8'hDF) && (modrm[7:3] == 5'b11100)"
+         if recipe.qualifier == OverlayQualifier.X87_LD_M64:
+@@ -1585,6 +1671,12 @@ def render_recipe_svh(words: list[int]) -> str:
+             lines.append(
+                 f"localparam logic [1:0] RECIPE_ACTION_{action.name} = 2'd{int(action)};"
+             )
++    lines += [
++        "",
++        "// The P5's x87 program routines (FPU-P5.md 9), entered by the D2 switch",
++        f"localparam logic [11:0] UADDR_X87_TRANS_SC = 12'h{X87_TRANS_SC_ENTRY:03X};",
++        f"localparam logic [11:0] UADDR_X87_TRANS_AT = 12'h{X87_TRANS_AT_ENTRY:03X};",
++    ]
+     lines += [
+         "",
+         "// Resolve opcode-qualified overlays during D1 structural decode.",
+@@ -1929,7 +2021,9 @@ def render_recipe_svh(words: list[int]) -> str:
+     for recipe in OVERLAY_RECIPES:
+         if recipe.action == RecipeAction.X87_OVERLAY:
+             uses_ea = "1'b0" if recipe.qualifier in (OverlayQualifier.X87_REG,
+-                                                     OverlayQualifier.X87_REG_DB) else "1'b1"
++                                                     OverlayQualifier.X87_REG_DB,
++                                                     OverlayQualifier.X87_TRANS_SC,
++                                                     OverlayQualifier.X87_TRANS_AT) else "1'b1"
+             lines += [
+                 f"            12'h{recipe.entry:03X}: begin",
+                 "                // Direct x87 transport; normal sequencer retirement.",
+@@ -1970,6 +2064,7 @@ def main() -> int:
+     ap.add_argument("--mif", type=Path, default=here / "ucode.mif")
+     ap.add_argument("--recipe-svh", type=Path, default=here / "ucode_recipes.svh")
+     ap.add_argument("--recipe-manifest", type=Path, default=here / "ucode_recipes.md")
++    ap.add_argument("--x87-hex", type=Path, default=here / "ucode_x87.hex")
+     ap.add_argument("--check", action="store_true",
+                     help="fail if generated microcode or recipe files are stale")
+     args = ap.parse_args()
+@@ -1981,6 +2076,7 @@ def main() -> int:
+     hex_txt, mif_txt = render_hex(rom_words), render_mif(rom_words)
+     recipe_svh_txt = render_recipe_svh(words)
+     recipe_manifest_txt = render_recipe_manifest(words)
++    x87_txt = render_x87_side()
+ 
+     if args.check:
+         stale = (not args.hex.exists() or args.hex.read_text() != hex_txt or
+@@ -1988,7 +2084,8 @@ def main() -> int:
+                  not args.recipe_svh.exists() or
+                  args.recipe_svh.read_text() != recipe_svh_txt or
+                  not args.recipe_manifest.exists() or
+-                 args.recipe_manifest.read_text() != recipe_manifest_txt)
++                 args.recipe_manifest.read_text() != recipe_manifest_txt or
++                 not args.x87_hex.exists() or args.x87_hex.read_text() != x87_txt)
+         if stale:
+             raise SystemExit("generated microcode/recipe files are stale; rerun ucode_optimize.py")
+         print("generated microcode and recipe files are up to date")
+@@ -1998,6 +2095,7 @@ def main() -> int:
+     args.mif.write_text(mif_txt)
+     args.recipe_svh.write_text(recipe_svh_txt)
+     args.recipe_manifest.write_text(recipe_manifest_txt)
++    args.x87_hex.write_text(x87_txt)
+     print(f"wrote {args.hex}, {args.mif}, {args.recipe_svh}, and {args.recipe_manifest}")
+     return 0
+ 
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index daf6334..99d7e9c 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -3285,116 +3285,116 @@ BF7FFFFFFF
+ 18FFFFFF1F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/tests/ucode_pd.hex b/tests/ucode_pd.hex
+index 0107ff7..b14b468 100644
+--- a/tests/ucode_pd.hex
++++ b/tests/ucode_pd.hex
+@@ -3285,116 +3285,116 @@
+ 00802b0084000118ffffff1f
+ 00000b008400001ff1fff8ff
+ 00802b008400001fffffff3f
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode.hex b/ucode.hex
+index daf6334..99d7e9c 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -3285,116 +3285,116 @@ BF7FFFFFFF
+ 18FFFFFF1F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index ccdaac9..d8d23f9 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -3292,116 +3292,116 @@ CONTENT BEGIN
+     CD4 : 18FFFFFF1F;
+     CD5 : 1FF1FFF8FF;
+     CD6 : 1FFFFFFF3F;
+-    CD7 : 1FFFFFFFFF;
+-    CD8 : 1FFFFFFFFF;
+-    CD9 : 1FFFFFFFFF;
+-    CDA : 1FFFFFFFFF;
+-    CDB : 1FFFFFFFFF;
+-    CDC : 1FFFFFFFFF;
+-    CDD : 1FFFFFFFFF;
+-    CDE : 1FFFFFFFFF;
+-    CDF : 1FFFFFFFFF;
+-    CE0 : 1FFFFFFFFF;
+-    CE1 : 1FFFFFFFFF;
+-    CE2 : 1FFFFFFFFF;
+-    CE3 : 1FFFFFFFFF;
+-    CE4 : 1FFFFFFFFF;
+-    CE5 : 1FFFFFFFFF;
+-    CE6 : 1FFFFFFFFF;
+-    CE7 : 1FFFFFFFFF;
+-    CE8 : 1FFFFFFFFF;
+-    CE9 : 1FFFFFFFFF;
+-    CEA : 1FFFFFFFFF;
+-    CEB : 1FFFFFFFFF;
+-    CEC : 1FFFFFFFFF;
+-    CED : 1FFFFFFFFF;
+-    CEE : 1FFFFFFFFF;
+-    CEF : 1FFFFFFFFF;
+-    CF0 : 1FFFFFFFFF;
+-    CF1 : 1FFFFFFFFF;
+-    CF2 : 1FFFFFFFFF;
+-    CF3 : 1FFFFFFFFF;
+-    CF4 : 1FFFFFFFFF;
+-    CF5 : 1FFFFFFFFF;
+-    CF6 : 1FFFFFFFFF;
+-    CF7 : 1FFFFFFFFF;
+-    CF8 : 1FFFFFFFFF;
+-    CF9 : 1FFFFFFFFF;
+-    CFA : 1FFFFFFFFF;
+-    CFB : 1FFFFFFFFF;
+-    CFC : 1FFFFFFFFF;
+-    CFD : 1FFFFFFFFF;
+-    CFE : 1FFFFFFFFF;
+-    CFF : 1FFFFFFFFF;
+-    D00 : 1FFFFFFFFF;
+-    D01 : 1FFFFFFFFF;
+-    D02 : 1FFFFFFFFF;
+-    D03 : 1FFFFFFFFF;
+-    D04 : 1FFFFFFFFF;
+-    D05 : 1FFFFFFFFF;
+-    D06 : 1FFFFFFFFF;
+-    D07 : 1FFFFFFFFF;
+-    D08 : 1FFFFFFFFF;
+-    D09 : 1FFFFFFFFF;
+-    D0A : 1FFFFFFFFF;
+-    D0B : 1FFFFFFFFF;
+-    D0C : 1FFFFFFFFF;
+-    D0D : 1FFFFFFFFF;
+-    D0E : 1FFFFFFFFF;
+-    D0F : 1FFFFFFFFF;
+-    D10 : 1FFFFFFFFF;
+-    D11 : 1FFFFFFFFF;
++    CD7 : 1FFFFFFF3F;
++    CD8 : 1FF5FFFFFF;
++    CD9 : 1FF5FFFFFF;
++    CDA : 1FF5FFFFFF;
++    CDB : 1FF5FFFFFF;
++    CDC : 1FF5FFFFFF;
++    CDD : 1FF5FFFFFF;
++    CDE : 1FF5FFFFFF;
++    CDF : 1FF5FFFFFF;
++    CE0 : 1FF5FFFFFF;
++    CE1 : 1FF5FFFFFF;
++    CE2 : 1FF5FFFFFF;
++    CE3 : 1FF5FFFFFF;
++    CE4 : 1FF5FFFFFF;
++    CE5 : 1FF5FFFFFF;
++    CE6 : 1FF5FFFFFF;
++    CE7 : 1FF5FFFFFF;
++    CE8 : 1FF5FFFFFF;
++    CE9 : 1FF5FFFFFF;
++    CEA : 1FF5FFFFFF;
++    CEB : 1FF5FFFFFF;
++    CEC : 1FF5FFFFFF;
++    CED : 1FF5FFFFFF;
++    CEE : 1FF5FFFFFF;
++    CEF : 1FF5FFFFFF;
++    CF0 : 1FF5FFFFFF;
++    CF1 : 1FF5FFFFFF;
++    CF2 : 1FF5FFFFFF;
++    CF3 : 1FF5FFFFFF;
++    CF4 : 1FF5FFFFFF;
++    CF5 : 1FF5FFFFFF;
++    CF6 : 1FF5FFFFFF;
++    CF7 : 1FF5FFFFFF;
++    CF8 : 1FF5FFFFFF;
++    CF9 : 1FF5FFFFFF;
++    CFA : 1FF5FFFFFF;
++    CFB : 1FF5FFFFFF;
++    CFC : 1FF5FFFFFF;
++    CFD : 1FF5FFFFFF;
++    CFE : 1FF5FFFFFF;
++    CFF : 1FF5FFFFFF;
++    D00 : 1FF5FFFFFF;
++    D01 : 1FF5FFFFFF;
++    D02 : 1FF5FFFFFF;
++    D03 : 1FF5FFFFFF;
++    D04 : 1FF5FFFFFF;
++    D05 : 1FF5FFFFFF;
++    D06 : 1FF5FFFFFF;
++    D07 : 1FF5FFFFFF;
++    D08 : 1FF5FFFFFF;
++    D09 : 1FF5FFFFFF;
++    D0A : 1FF5FFFFFF;
++    D0B : 1FF5FFFFFF;
++    D0C : 1FF5FFFFFF;
++    D0D : 1FF5FFFFFF;
++    D0E : 1FF5FFFFFF;
++    D0F : 1FF5FFFFFF;
++    D10 : 1FF5FFFFFF;
++    D11 : 1FFFFFF8FF;
+     D12 : 1FFFFFFFFF;
+-    D13 : 1FFFFFFFFF;
+-    D14 : 1FFFFFFFFF;
+-    D15 : 1FFFFFFFFF;
+-    D16 : 1FFFFFFFFF;
+-    D17 : 1FFFFFFFFF;
+-    D18 : 1FFFFFFFFF;
+-    D19 : 1FFFFFFFFF;
+-    D1A : 1FFFFFFFFF;
+-    D1B : 1FFFFFFFFF;
+-    D1C : 1FFFFFFFFF;
+-    D1D : 1FFFFFFFFF;
+-    D1E : 1FFFFFFFFF;
+-    D1F : 1FFFFFFFFF;
+-    D20 : 1FFFFFFFFF;
+-    D21 : 1FFFFFFFFF;
+-    D22 : 1FFFFFFFFF;
+-    D23 : 1FFFFFFFFF;
+-    D24 : 1FFFFFFFFF;
+-    D25 : 1FFFFFFFFF;
+-    D26 : 1FFFFFFFFF;
+-    D27 : 1FFFFFFFFF;
+-    D28 : 1FFFFFFFFF;
+-    D29 : 1FFFFFFFFF;
+-    D2A : 1FFFFFFFFF;
+-    D2B : 1FFFFFFFFF;
+-    D2C : 1FFFFFFFFF;
+-    D2D : 1FFFFFFFFF;
+-    D2E : 1FFFFFFFFF;
+-    D2F : 1FFFFFFFFF;
+-    D30 : 1FFFFFFFFF;
+-    D31 : 1FFFFFFFFF;
+-    D32 : 1FFFFFFFFF;
+-    D33 : 1FFFFFFFFF;
+-    D34 : 1FFFFFFFFF;
+-    D35 : 1FFFFFFFFF;
+-    D36 : 1FFFFFFFFF;
+-    D37 : 1FFFFFFFFF;
+-    D38 : 1FFFFFFFFF;
+-    D39 : 1FFFFFFFFF;
+-    D3A : 1FFFFFFFFF;
+-    D3B : 1FFFFFFFFF;
+-    D3C : 1FFFFFFFFF;
+-    D3D : 1FFFFFFFFF;
+-    D3E : 1FFFFFFFFF;
+-    D3F : 1FFFFFFFFF;
+-    D40 : 1FFFFFFFFF;
+-    D41 : 1FFFFFFFFF;
+-    D42 : 1FFFFFFFFF;
+-    D43 : 1FFFFFFFFF;
+-    D44 : 1FFFFFFFFF;
++    D13 : 1FFFFFFF3F;
++    D14 : 1FF5FFFFFF;
++    D15 : 1FF5FFFFFF;
++    D16 : 1FF5FFFFFF;
++    D17 : 1FF5FFFFFF;
++    D18 : 1FF5FFFFFF;
++    D19 : 1FF5FFFFFF;
++    D1A : 1FF5FFFFFF;
++    D1B : 1FF5FFFFFF;
++    D1C : 1FF5FFFFFF;
++    D1D : 1FF5FFFFFF;
++    D1E : 1FF5FFFFFF;
++    D1F : 1FF5FFFFFF;
++    D20 : 1FF5FFFFFF;
++    D21 : 1FF5FFFFFF;
++    D22 : 1FF5FFFFFF;
++    D23 : 1FF5FFFFFF;
++    D24 : 1FF5FFFFFF;
++    D25 : 1FF5FFFFFF;
++    D26 : 1FF5FFFFFF;
++    D27 : 1FF5FFFFFF;
++    D28 : 1FF5FFFFFF;
++    D29 : 1FF5FFFFFF;
++    D2A : 1FF5FFFFFF;
++    D2B : 1FF5FFFFFF;
++    D2C : 1FF5FFFFFF;
++    D2D : 1FF5FFFFFF;
++    D2E : 1FF5FFFFFF;
++    D2F : 1FF5FFFFFF;
++    D30 : 1FF5FFFFFF;
++    D31 : 1FF5FFFFFF;
++    D32 : 1FF5FFFFFF;
++    D33 : 1FF5FFFFFF;
++    D34 : 1FF5FFFFFF;
++    D35 : 1FF5FFFFFF;
++    D36 : 1FF5FFFFFF;
++    D37 : 1FF5FFFFFF;
++    D38 : 1FF5FFFFFF;
++    D39 : 1FF5FFFFFF;
++    D3A : 1FF5FFFFFF;
++    D3B : 1FF5FFFFFF;
++    D3C : 1FF5FFFFFF;
++    D3D : 1FF5FFFFFF;
++    D3E : 1FF5FFFFFF;
++    D3F : 1FF5FFFFFF;
++    D40 : 1FF5FFFFFF;
++    D41 : 1FF5FFFFFF;
++    D42 : 1FF5FFFFFF;
++    D43 : 1FF5FFFFFF;
++    D44 : 1FFFFFF8FF;
+     D45 : 1FFFFFFFFF;
+     D46 : 1FFFFFFFFF;
+     D47 : 1FFFFFFFFF;
+diff --git a/ucode_pd.hex b/ucode_pd.hex
+index 0107ff7..b14b468 100644
+--- a/ucode_pd.hex
++++ b/ucode_pd.hex
+@@ -3285,116 +3285,116 @@
+ 00802b0084000118ffffff1f
+ 00000b008400001ff1fff8ff
+ 00802b008400001fffffff3f
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 2bea1e9..618446c 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -72,6 +72,8 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fnstenv16-p5` | `3ED` | `C40` | `X87_OVERLAY` | `C40 C41 C42` | ea, paging, x87-order |
+ | `x87-frstor16-p5` | `45C` | `C60` | `X87_OVERLAY` | `C60 C61 C62` | ea, paging, x87-order |
+ | `x87-fldenv16-p5` | `459` | `CC0` | `X87_OVERLAY` | `CC0 CC1 CC2` | ea, paging, x87-order |
++| `x87-trans-sc-p5` | `4C1` | `CD7` | `X87_OVERLAY` | `CD7 CD8` | x87-order |
++| `x87-trans-at-p5` | `4C1` | `D13` | `X87_OVERLAY` | `D13 D14` | x87-order |
+ | `x87-st-m16-p5` | `544` | `BE8` | `X87_OVERLAY` | `BE8 BE9 BEA` | ea, paging, x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+@@ -86,4 +88,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 35.
++Qualified overlays: 37.
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index 1cae683..e4061c3 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -13,6 +13,10 @@ localparam logic [1:0] RECIPE_ACTION_X87_OVERLAY = 2'd1;
+ localparam logic [1:0] RECIPE_ACTION_INVLPG = 2'd2;
+ localparam logic [1:0] RECIPE_ACTION_RMW_FAST = 2'd3;
+ 
++// The P5's x87 program routines (FPU-P5.md 9), entered by the D2 switch
++localparam logic [11:0] UADDR_X87_TRANS_SC = 12'hCD7;
++localparam logic [11:0] UADDR_X87_TRANS_AT = 12'hD13;
++
+ // Resolve opcode-qualified overlays during D1 structural decode.
+ function automatic logic [11:0] recipe_effective_entry(
+     input logic [11:0] entry,
+@@ -156,6 +160,8 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hC40: recipe_fallback_entry = 12'h3ED;
+         12'hC60: recipe_fallback_entry = 12'h45C;
+         12'hCC0: recipe_fallback_entry = 12'h459;
++        12'hCD7: recipe_fallback_entry = 12'h4C1;
++        12'hD13: recipe_fallback_entry = 12'h4C1;
+         12'hBE8: recipe_fallback_entry = 12'h544;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+@@ -197,6 +203,8 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hC40: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hC60: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hCC0: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hCD7: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hD13: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hBE8: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -571,6 +579,14 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hCD7: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
++            end
++            12'hD13: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
++            end
+             12'hBE8: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/ucode_rom.sv b/ucode_rom.sv
+index 0b3609e..10c173f 100644
+--- a/ucode_rom.sv
++++ b/ucode_rom.sv
+@@ -8,7 +8,12 @@ module ucode_rom
+ #(
+     // (the predecoded image, scripts/gen_ucode_pd.py from ucode.hex; Quartus's
+     // M10K copy keeps the 40-bit ucode.mif and predecodes after it)
+-    parameter INIT_HEX = "ucode_pd.hex"
++    parameter INIT_HEX = "ucode_pd.hex",
++    // P5: the x87 programs' side ROM (FPU-P5.md 9): a 36-bit word beside each
++    // core word of C00-DFF (ucode_optimize.py X87_SIDE_BASE), read with port
++    // A's address and loaded with the output register, so q_x87 belongs to q
++    parameter bit X87_SIDE = 0,
++    parameter X87_INIT_HEX = "ucode_x87.hex"
+ ) (
+     // Clock
+     input              clk,
+@@ -40,7 +45,8 @@ module ucode_rom
+     output      [2:0]  q_dly_source,
+     output      [8:0]  q_mem_ctrl,
+     output      [8:0]  q_ind_ctrl,
+-    output             q_fpu_f8
++    output             q_fpu_f8,
++    output      [35:0] q_x87         // the side ROM's word for q (zero for port B's word)
+ );
+ 
+ `Z486_KEEP reg [5:0] q_shift_source_r;
+@@ -166,6 +172,25 @@ always_ff @(posedge clk) begin
+     end
+ end
+ 
++generate if (X87_SIDE) begin : g_x87_side
++    `Z486_BLOCK_RAM reg [35:0] x87_side [0:511];
++    reg [35:0] x87_q_mem = 36'h0;
++    reg        x87_q_hit = 1'b0;   // port A's address is in C00-DFF
++    reg [35:0] x87_q_r = 36'h0;
++    initial $readmemh(X87_INIT_HEX, x87_side);
++    always_ff @(posedge clk) begin
++        if (addr_ce) begin
++            x87_q_mem <= x87_side[addr[8:0]];
++            x87_q_hit <= (addr[11:9] == 3'b110);
++        end
++        if (q_ce)
++            x87_q_r <= (q_sel_b || !x87_q_hit) ? 36'h0 : x87_q_mem;
++    end
++    assign q_x87 = x87_q_r;
++end else begin : g_no_x87_side
++    assign q_x87 = 36'h0;
++end endgenerate
++
+ assign q = q_r;
+ assign q_early = {q_mem[89:76], q_mem[36:0]};
+ assign q_kind_early = q_mem_a[92:90];
+diff --git a/ucode_x87.hex b/ucode_x87.hex
+new file mode 100644
+index 0000000..4d52afc
+--- /dev/null
++++ b/ucode_x87.hex
+@@ -0,0 +1,512 @@
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000080280
++202800100
++001082280
++10000A600
++001084280
++001086700
++08281C280
++001088700
++08281C280
++10600A180
++106006700
++10700A680
++001806200
++002094300
++083092300
++003008300
++083090300
++003008300
++08308E300
++003008300
++08308C300
++003008300
++08308A300
++001808280
++00280C280
++08281A280
++08180A400
++0020A0380
++08389E380
++003808380
++08389C380
++003808380
++08389A380
++003808380
++083898380
++003808380
++083896380
++002008280
++00280E280
++00181A700
++10281C280
++0020A2500
++10500A280
++12900A480
++304800284
++304200288
++304A0028C
++304000290
++0440A4294
++0448A4298
++0442A429C
++044AA42A0
++0448A42A4
++0442A42A8
++044AA42AC
++0440A42B0
++400000000
++000000000
++000000000
++000000000
++280900801
++180102DB8
++180900DB4
++2858A6002
++2858A8003
++1058AB600
++0058AB680
++0868A4680
++18601A580
++005816200
++002008700
++0070F4300
++0830F0300
++00301C300
++0830EC300
++00301C300
++0830E8300
++00301C300
++0830E4300
++00301C300
++0830E0300
++003008300
++0070F2780
++0878EE780
++00781C780
++0878EA780
++00781C780
++0878E6780
++00781C780
++0878E2780
++00781C780
++08301E400
++005810400
++1040C9440
++104016440
++12C4101C0
++1040DB44C
++10401644C
++130C101CC
++105810444
++1040CF444
++12DC101C4
++105810448
++1040D5448
++12F4101C8
++041AA42BC
++0418A4280
++400000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
++000000000
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 3a5ff65..bfaabfa 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -38,6 +38,13 @@ module x87_control
+                                                 //   are replayed into the core, never done here)
+     output logic        quiet_issue,            // FAST: nothing queued, replayed or in the core but a
+                                                 //   finished store's commit (careful mode's D2 wait)
++    // FAST: the transcendental programs step from the core's microcode
++    // (FPU-P5.md 9): uop_word is the current core word's program word
++    // (bits 33:0, x87_poly_word_t; bit 34 the routine's end word)
++    input  logic        uop_present,            // the core's word is a program step
++    input  logic        uop_exec,               // ...and executes (goes on) now
++    input  logic [35:0] uop_word,
++    output logic        uop_hold,               // hold the core at the step until done
+ 
+     input  logic        word_in_valid,          // Operand-transfer word is valid.
+     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
+@@ -254,10 +261,31 @@ typedef enum logic [2:0] {
+     POLY_FETCH_A,      // predicate; operand A read
+     POLY_FETCH_B,      // operand B read
+     POLY_ISSUE,        // start the executor operation (or AUX)
+-    POLY_WAIT          // executor result into the scratch / predicates
++    POLY_WAIT,         // executor result into the scratch / predicates
++    POLY_READY         // FAST: the program runs; waiting for the core's next step
+ } poly_phase_t;
+ poly_phase_t     poly_phase;
+ logic [6:0]      poly_pc;
++// FAST: the core's microcode is the programs' sequencer (FPU-P5.md 9). The
++// FOP enters the queue at the routine's issue; its step words wait until the
++// command has classified the operand and armed the program (POLY_READY),
++// then each runs one program word here and is held until it is done
++// (uop_done_r). With no program to run (a special operand, a stack fault),
++// or once the final word has run, the rest go on as soon as control is quiet
++// after the command (prog_skip_r); the routine's end word waits for that too.
++logic            uop_done_r;               // the current step is done
++logic            prog_seen_r;              // the routine's command was dispatched
++logic            prog_skip_r;              // ...and control is quiet after it
++assign uop_hold = uop_present && !prog_skip_r && (uop_word[34] || !uop_done_r);
++// synthesis translate_off
++integer uop_hold_cycles = 0;
++always @(posedge clk) begin
++    uop_hold_cycles <= uop_hold ? uop_hold_cycles + 1 : 0;
++    if (uop_hold_cycles > 200000)
++        $fatal(1, "x87 program step held for 200000 cycles (phase %0d seen %0d skip %0d done %0d)",
++               poly_phase, prog_seen_r, prog_skip_r, uop_done_r);
++end
++// synthesis translate_on
+ x87_poly_word_t  poly_word;
+ logic [1:0]      poly_quadrant;            // n mod 4 of the pi/2 reduction
+ logic            poly_swap;                // atan2: |y| > |x|
+@@ -2140,6 +2168,9 @@ always_ff @(posedge clk) begin
+         poly_denormal <= 1'b0;
+         poly_aux <= x87_one();
+         poly_opa <= x87_empty();
++        uop_done_r <= 1'b0;
++        prog_seen_r <= 1'b0;
++        prog_skip_r <= 1'b0;
+         fprem_phase <= FPREM_IDLE;
+         fprem_nearest <= 1'b0;
+         fyl2xp1_add_pending <= 1'b0;
+@@ -2971,6 +3002,17 @@ always_ff @(posedge clk) begin
+         // operation (round to nearest, 53 bits) and writes the scratch; the
+         // final word rounds per the control word and retires as the TRANS
+         // result (trans_done), with cos(x) in poly_aux.
++        // (FAST: a step executes: the next is not done; the end word ends
++        // the routine)
++        if (FAST && uop_exec) begin
++            uop_done_r <= 1'b0;
++            if (uop_word[34]) begin
++                prog_seen_r <= 1'b0;
++                prog_skip_r <= 1'b0;
++            end
++        end
++        if (FAST && prog_seen_r && quiet_issue && !uop_exec)
++            prog_skip_r <= 1'b1;
+         if (trans_compute) begin
+             poly_phase <= POLY_LOAD_B;
+             poly_pc <= trans_atan2 ? X87_POLY_ENTRY_ATAN : X87_POLY_ENTRY_SINCOS;
+@@ -2985,15 +3027,25 @@ always_ff @(posedge clk) begin
+             command_complete_pulse <= 1'b0;
+         end
+         case (poly_phase)
+-            POLY_LOAD_B: poly_phase <= POLY_DECODE;
++            POLY_LOAD_B: poly_phase <= FAST ? POLY_READY : POLY_DECODE;
+             POLY_DECODE: begin
+-                poly_word <= x87_poly_word_t'(x87_poly_word(poly_pc));
++                if (!FAST)
++                    poly_word <= x87_poly_word_t'(x87_poly_word(poly_pc));
+                 poly_phase <= POLY_FETCH_A;
+             end
++            POLY_READY: begin
++                if (uop_present && !uop_word[34] && !uop_done_r) begin
++                    poly_word <= x87_poly_word_t'(uop_word[33:0]);
++                    poly_phase <= POLY_FETCH_A;
++                end
++            end
+             POLY_FETCH_A: begin
+                 if (x87_poly_pred(poly_word.pred, poly_quadrant, poly_cosine,
+                                   poly_swap, poly_xneg, poly_yneg)) begin
+                     poly_phase <= POLY_FETCH_B;
++                end else if (FAST) begin
++                    uop_done_r <= 1'b1;
++                    poly_phase <= POLY_READY;
+                 end else begin
+                     poly_pc <= poly_pc + 7'd1;
+                     poly_phase <= POLY_DECODE;
+@@ -3011,7 +3063,9 @@ always_ff @(posedge clk) begin
+                 if (poly_word.op == X87_POLY_OP_AUX) begin
+                     poly_aux <= poly_opa;
+                     poly_pc <= poly_pc + 7'd1;
+-                    poly_phase <= POLY_DECODE;
++                    poly_phase <= FAST ? POLY_READY : POLY_DECODE;
++                    if (FAST)
++                        uop_done_r <= 1'b1;
+                 end else begin
+                     arith_operand_a <= poly_opa;
+                     arith_operand_b <= poly_opb_read;
+@@ -3038,6 +3092,8 @@ always_ff @(posedge clk) begin
+                     if (poly_final) begin
+                         poly_final <= 1'b0;
+                         poly_phase <= POLY_IDLE;
++                        if (FAST)
++                            uop_done_r <= 1'b1;
+                     end else begin
+                         if (poly_word.op == X87_POLY_OP_CMP) begin
+                             if (poly_word.setp == X87_POLY_SETP_SWAP)
+@@ -3050,7 +3106,9 @@ always_ff @(posedge clk) begin
+                                 ? 2'd0 - poly_round_low3[1:0]
+                                 : poly_round_low3[1:0];
+                         poly_pc <= poly_pc + 7'd1;
+-                        poly_phase <= POLY_DECODE;
++                        poly_phase <= FAST ? POLY_READY : POLY_DECODE;
++                        if (FAST)
++                            uop_done_r <= 1'b1;
+                     end
+                 end
+             end
+@@ -3193,6 +3251,10 @@ always_ff @(posedge clk) begin
+             tx_byte_offset <= 3'd0;
+             tx_generation_done <= 1'b0;
+ 
++            if (FAST && ((command_decode.action == X87_CMD_TRIG) ||
++                         (command_decode.action == X87_CMD_FPTAN) ||
++                         (command_decode.action == X87_CMD_FPATAN)))
++                prog_seen_r <= 1'b1;
+             case (command_decode.action)
+                 X87_CMD_FNINIT: begin
+                     control_word <= 16'h037f;
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index ff76ef8..cb1c450 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -38,6 +38,12 @@ module x87_unit #(
+     input  logic        store_word,         // The store overlay's command/read word is current.
+     input  logic        store_go,           // ...and its destination check completed (no memory stall).
+     input  logic        store_exec,         // ...and the word executes this cycle.
++    // FAST: the x87 program routines (FPU-P5.md 9): the core's word is a
++    // program step (DEST_USTEP_X87_UOP), its word from the side ROM; held
++    // (store_hold, direct_stall) until control has done the step
++    input  logic        uop_present,
++    input  logic        uop_exec,
++    input  logic [35:0] uop_word,
+     output logic        store_opr_commit,   // The store result arrived: write OPR_R.
+     output logic        store_hold,         // Hold the ROM at the store word until then.
+     output logic [31:0] store_opr_data,
+@@ -333,7 +339,8 @@ assign direct_mem_m16 = direct_m16_r;
+ // from its lane. Crossing reads arrive assembled and zero-extended in OPR_R.
+ wire  [31:0] direct_lane_data = mem_rdata >> {direct_lane_r, 3'b000};
+ // With FAST the store word goes on in the cycle its result arrives.
+-assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE) &&
++logic        ctl_uop_hold;         // control: the program step is not done
++assign store_hold = ctl_uop_hold || (direct_st_r && store_word && (st_state != ST_DONE) &&
+                      !(FAST && store_opr_commit)) || ld64_hold ||
+                     // (FRSTOR's port write: held while the bridge is busy, its
+                     // registered state; an idle bridge takes it now)
+@@ -536,6 +543,8 @@ if (ENABLE_X87) begin : gen_x87
+         .p5_q_idle(ctl_q_idle),
+         .careful(FAST && (direct_careful || careful_r)),
+         .quiet_issue(ctl_quiet_issue),
++        .uop_present(FAST && uop_present), .uop_exec(FAST && uop_exec), .uop_word(uop_word),
++        .uop_hold(ctl_uop_hold),
+         .word_in_valid(word_in_valid || dwr_direct),
+         // (an m80 or BCD load's last word is a word: its other two bytes
+         // would stay in the transfer queue)
+@@ -557,6 +566,7 @@ end else begin : gen_no_x87
+     assign ctl_wi_ready = 1'b0;
+     assign ctl_q_idle = 1'b1;
+     assign ctl_quiet_issue = 1'b1;
++    assign ctl_uop_hold = 1'b0;
+     assign dread_ok = 1'b0;
+     assign dread_req = 1'b0;
+     assign dread_now = 1'b0;
+diff --git a/z486.sv b/z486.sv
+index 87f868a..d44af5b 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -791,12 +791,23 @@ wire [11:0] x87_d2_fmt16 = (i_bus.entry_point == 12'hB21) ? 12'hC00 :
+                            (i_bus.entry_point == 12'hB67) ? 12'hC60 :
+                            (i_bus.entry_point == 12'hBB9) ? 12'hCC0 : 12'h000;
+ wire       x87_d2_to16 = !i_bus.data32 && (x87_d2_fmt16 != 12'h000);
++// P5: FPTAN, FSINCOS, FSIN, FCOS and FPATAN run their x87 program in the core
++// microcode (FPU-P5.md 9): the register overlay (BE4) switches to the
++// program's routine in D2, where the FOP enters the unit's queue at issue as
++// any register form's and the routine's words then step the program
++wire       x87_d2_trans_at = (i_bus.modrm == 8'hF3);
++wire       x87_d2_trans_sc = (i_bus.modrm == 8'hF2) || (i_bus.modrm == 8'hFB) ||
++                             (i_bus.modrm == 8'hFE) || (i_bus.modrm == 8'hFF);
++wire       x87_d2_trans = (P5 != 0) && (i_bus.entry_point == 12'hBE4) && (i_bus.opcode == 8'hD9) &&
++                          (x87_d2_trans_at || x87_d2_trans_sc);
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           !x87_cr0_hold &&
+                           ((x87_d2_routine && (x87_d2_fallback != i_bus.entry_point)) ||
+                            x87_d2_mf ||
+-                           (!x87_d2_routine && !x87_careful_hold && x87_d2_to16));
+-wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_mf ? 12'h3BD : x87_d2_fmt16;
++                           (!x87_d2_routine && !x87_careful_hold && (x87_d2_to16 || x87_d2_trans)));
++wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_mf ? 12'h3BD :
++                            !x87_d2_trans ? x87_d2_fmt16 :
++                            x87_d2_trans_at ? UADDR_X87_TRANS_AT : UADDR_X87_TRANS_SC;
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                         (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1 || x87_st16) && !x87_store_idle) ||
+                          ((x87_sv2 || x87_rs2) && !(x87_sv2_ready && x87_rc_quiet)));
+@@ -847,6 +858,12 @@ always @(posedge clk)
+         ((i.entry_point == 12'hB10) || (i.entry_point == 12'hB12) || (i.entry_point == 12'hBE8)) &&
+         !x87_direct_store_taken)
+         $fatal(1, "P5 m32 store overlay issued but not taken by the x87 unit");
++// (the x87 program routines' first word: the unit must have taken the FOP)
++always @(posedge clk)
++    if (reset_n && uc_exec && i_first && (P5 != 0) &&
++        ((i.entry_point == UADDR_X87_TRANS_SC) || (i.entry_point == UADDR_X87_TRANS_AT)) &&
++        !x87_direct_reg_taken)
++        $fatal(1, "P5 x87 program routine issued but its FOP not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) && (i.entry_point == 12'hB16) &&
+         !x87_direct_load_taken)
+@@ -1055,6 +1072,7 @@ wire [2:0]  uc_dly_source;
+ wire [8:0]  uc_mem_ctrl;
+ wire [8:0]  uc_ind_ctrl;
+ wire        uc_fpu_f8;
++wire [35:0] uc_x87;                 // P5: the x87 program word of uc (DEST_USTEP_X87_UOP)
+ wire        uc_force_word;
+ wire        microcode_rom_ce;
+ wire [2:0]  d2_kind;
+@@ -1499,7 +1517,9 @@ hardwired_control hardwired_control_inst (
+     .issue_hardwired(d2_hardwired),
+     .x87_direct_candidate(x87_direct_candidate),
+     .p5_x87((P5 != 0) && ENABLE_X87 && !x87_off),
+-    .x87_reg_go(x87_direct_reg_go),
++    // (not the x87 program routines: their words go on, FPU-P5.md 9)
++    .x87_reg_go(x87_direct_reg_go && (i_bus.entry_point != UADDR_X87_TRANS_SC) &&
++                (i_bus.entry_point != UADDR_X87_TRANS_AT)),
+     // (dead only in the clock its command leaves: a held word must stay,
+     // and the x87 hold does not freeze the ROM output register)
+     .x87_reg_slot((P5 != 0) && i_first && x87_direct_reg_taken && x87_direct_cmd_free &&
+@@ -2843,7 +2863,7 @@ assign gp_fault_wr_op = rd_fast_valid_r || uc_is_write ||
+ 
+ // The sequencer consumes the execution, fault, and instruction-boundary
+ // commands above and owns the microcode ROM pipeline and address arbitration.
+-microsequencer microsequencer_inst (
++microsequencer #(.X87_SIDE((P5 != 0) && ENABLE_X87)) microsequencer_inst (
+     // Clock and reset
+     .clk(clk),
+     .reset_n(reset_n),
+@@ -2903,7 +2923,9 @@ microsequencer microsequencer_inst (
+     // A one-dword memory operand (the m32 and m16 overlays, 9C5 and A2A)
+     // likewise: its first word is held until the fault-checked operand has
+     // gone to the x87, then ends it.
++    // (not the x87 program routines: their words go on, FPU-P5.md 9)
+     .x87_reg_rni((P5 != 0) && i_first && (i.ucode_action == RECIPE_ACTION_X87_OVERLAY) &&
++                 (i.entry_point != UADDR_X87_TRANS_SC) && (i.entry_point != UADDR_X87_TRANS_AT) &&
+                  (x87_direct_reg_taken ||
+                   (x87_direct_load_taken &&
+                    ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A) ||
+@@ -2929,6 +2951,7 @@ microsequencer microsequencer_inst (
+     .uc_mem_ctrl(uc_mem_ctrl),
+     .uc_ind_ctrl(uc_ind_ctrl),
+     .uc_fpu_f8(uc_fpu_f8),
++    .uc_x87(uc_x87),
+     .uc_force_word(uc_force_word),
+     .uc_ctl_pref(uc_ctl_pref)
+ );
+@@ -3535,6 +3558,9 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .store_word(uc_active && (uc_dest == DEST_USTEP_X87_STORE)),
+     .store_go(uc_active && (uc_dest == DEST_USTEP_X87_STORE) && !stall_mem),
+     .store_exec(uc_exec && (uc_dest == DEST_USTEP_X87_STORE)),
++    .uop_present(uc_active && (uc_dest == DEST_USTEP_X87_UOP)),
++    .uop_exec(uc_exec && (uc_dest == DEST_USTEP_X87_UOP)),
++    .uop_word(uc_x87),
+     .store_opr_commit(x87_store_opr_commit),
+     .store_opr_data(x87_store_opr_data),
+     .store_hold(x87_store_hold),
+diff --git a/z486_pkg.sv b/z486_pkg.sv
+index 8d60b02..60ce1cc 100644
+--- a/z486_pkg.sv
++++ b/z486_pkg.sv
+@@ -883,6 +883,7 @@ localparam DEST_USTEP_X87_STORE = 7'h71; // x87 store overlay: command + result
+ localparam DEST_USTEP_CPUID = 7'h72;     // P5 CPUID: EAX, EBX, ECX, EDX from the leaf in EAX
+ localparam DEST_USTEP_RDTSC = 7'h73;     // P5 RDTSC: EDX:EAX from the time stamp counter
+ localparam DEST_USTEP_MSR = 7'h74;       // P5 RDMSR (EDX:EAX from MSR[ECX]) / WRMSR (opcode bit 1)
++localparam DEST_USTEP_X87_UOP = 7'h75;   // P5 x87 program step: its word in the side ROM (ucode_x87.hex)
+ localparam DEST_LATTTF = 7'h78;  // Faulting linear address (page fault)
+ localparam DEST_PFERRC = 7'h7A;  // Page fault error code
+ localparam DEST_PDBR = 7'h7B;    // Page directory base register (CR3) for LPCR reads

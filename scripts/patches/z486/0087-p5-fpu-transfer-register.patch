@@ -1,0 +1,73 @@
+P5 only: one transfer register in place of the x87 transfer FIFO
+(docs/FPU-P5.md 8.6, D4).
+
+With the bridge gone the transfer queue only carries words between the
+unit's ports and the core, and one register does that: a unit's data word,
+a generated result or image word and an m64 replay's high dword wait for
+it, a core command's operand and a store's first word come only with it
+empty (core_quiet; simulation checks it), and the core takes an operand
+from it in the next clock. Reads take the whole entry (the unit always
+reads dwords from offset 0), so read_now_data needs no byte selection. The
+486 keeps its FIFO. No timing changes (fpusave_timing, x87_ops_timing).
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 808862e..3a5ff65 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1617,7 +1617,9 @@ end
+ // cycle it is accepted (registered state only: the store word's hold waits on
+ // it); the registered read_resp_valid of the next cycle is then not waited for.
+ assign read_now_valid = FAST && read_req_valid && read_req_ready && read_req_data_port;
+-assign read_now_data = select_transfer_bytes(transfer_pop_data[31:0], tx_byte_offset, read_req_be);
++// (FAST: the unit reads whole entries, from offset 0: the entry itself)
++assign read_now_data = FAST ? transfer_pop_data[31:0]
++                            : select_transfer_bytes(transfer_pop_data[31:0], tx_byte_offset, read_req_be);
+ wire [2:0] tx_entry_bytes = transfer_byte_count(transfer_pop_data[35:32]);
+ wire [2:0] tx_request_bytes = transfer_byte_count(read_req_be);
+ wire tx_entry_consumed = tx_byte_offset + tx_request_bytes >= tx_entry_bytes;
+@@ -1793,6 +1795,36 @@ assign command_decode = command_decode_rom;
+ assign v2_exec_op_port = v2_exec_op;
+ `endif
+ 
++generate
++if (FAST) begin : g_transfer_reg
++    // D4 (FPU-P5.md 8.6): with FAST one holding register carries every
++    // transfer. Its producers either wait for it (a unit's data word, a
++    // generated result or image word, an m64 replay's high dword) or come
++    // only with it empty (a core command's operand, a store's first word:
++    // core_quiet), and an operand is taken from it in the next clock.
++    logic        t_valid;
++    logic [35:0] t_data;
++    wire         t_pop = t_valid && transfer_pop_ready;
++    assign transfer_pop_valid = t_valid;
++    assign transfer_pop_data = t_data;
++    assign transfer_push_ready = !t_valid || t_pop;
++    assign transfer_count = {1'b0, t_valid};
++    always_ff @(posedge clk) begin
++        if (reset || (tx_abort && tx_kind != TX_NONE))
++            t_valid <= 1'b0;
++        else if (transfer_push_valid && transfer_push_ready) begin
++            t_valid <= 1'b1;
++            t_data <= transfer_push_data;
++        end else if (t_pop)
++            t_valid <= 1'b0;
++    end
++    // synthesis translate_off
++    always @(posedge clk)
++        if (!reset && !transfer_push_ready &&
++            ((core_cmd_direct && core_cmd_valid && core_cmd_ready) || p5_st_push))
++            $fatal(1, "x87 transfer register: a word that does not wait came while it is full");
++    // synthesis translate_on
++end else begin : g_transfer_fifo
+ x87_transfer_fifo transfer_fifo (
+     .clk(clk),
+     .reset(reset),
+@@ -1805,6 +1837,8 @@ x87_transfer_fifo transfer_fifo (
+     .pop_ready(transfer_pop_ready),
+     .count(transfer_count)
+ );
++end
++endgenerate
+ 
+ // A newly accepted command directly addresses the synchronous read ports. The
+ // registered addresses retain that selection for writes and multiword state.

@@ -1,0 +1,1440 @@
+P5 only: no executor: every x87 operation in a P5 unit (FPU-P5.md 10).
+
+The Pentium-like CPU's build no longer instantiates x87_executor (nor its
+sequencer and control store). What it still did moves to P5 units, each
+checked against the host x87 (tests/tb_x87_ref.sv, units 1, 4 and 5):
+
+- x87_p5_pipe takes denormal operands: aligned with exponent 1 in an add,
+  normalized into a multiply (as the executor's ax_* and nx_*), DE unless a
+  NaN decides. The queue head and the shim send it any non-empty operands.
+- x87_p5_misc (new): compares (C3/C2/C0, IE by the quiet rule, DE), FRNDINT
+  (on the 56-bit {sig, G, R, S}: PE, C1, IE, DE) and the transcendental
+  classification (special and out-of-range results, or no commit and the
+  program), in one clock.
+- x87_p5_cvt (new): FLD m32/m64 (DE for a single or double denormal, IE for
+  a signaling NaN), FILD, FST m32/m64 (rounded, tiny values denormalized
+  first, overflow, OE UE PE C1 IE) and FIST (the integer indefinite with IE
+  out of range), in one clock.
+
+x87_control's shim, which already sent the core's adds, subtracts and
+multiplies to the pipe, now routes every operation the core starts (the
+transcendental programs' steps, FPTAN's divide, careful mode, the slow
+forms) to the pipe, the divider, x87_p5_misc or x87_p5_cvt, handing back
+the executor's commit action and flags; a simulation check stops on any
+operation without a P5 unit. tests/x87_ref_gen.cpp gains FILD m16/m32/m64;
+the testbench's statistics read v2_exec_busy instead of the executor's.
+
+Area (out of context, Z486_XILINX): the P5 x87 unit is 24,211 LUTs, against
+21,799 at 0090; the new units take about what the executor did, the pipe
+and divider grew for the whole range and the special operands.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/boards/common/rtl_sources.f b/boards/common/rtl_sources.f
+index 4db6936..390e9da 100644
+--- a/boards/common/rtl_sources.f
++++ b/boards/common/rtl_sources.f
+@@ -32,6 +32,8 @@ x87/x87_executor.sv
+ x87/x87_p5_pipe.sv
+ x87/x87_p5_div.sv
+ x87/x87_rem.sv
++x87/x87_p5_misc.sv
++x87/x87_p5_cvt.sv
+ x87/x87_transfer_fifo.sv
+ x87/x87_stack_mem.sv
+ x87/x87_command_rom.sv
+diff --git a/tests/Makefile b/tests/Makefile
+index 576683f..4f8454a 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -31,6 +31,8 @@ X87_RTL := $(X87_DIR)/x87_pkg.sv \
+ 			$(X87_DIR)/x87_p5_pipe.sv \
+ 			$(X87_DIR)/x87_p5_div.sv \
+ 			$(X87_DIR)/x87_rem.sv \
++			$(X87_DIR)/x87_p5_misc.sv \
++			$(X87_DIR)/x87_p5_cvt.sv \
+ 			$(X87_DIR)/x87_transfer_fifo.sv \
+ 			$(X87_DIR)/x87_stack_mem.sv \
+ 			$(X87_DIR)/x87_command_rom.sv \
+@@ -273,7 +275,7 @@ obj_dir_x87_testfloat/Vtb_x87_testfloat: \
+ X87_REF_SRCS := $(X87_DIR)/x87_pkg.sv $(X87_DIR)/x87_ucode_pkg.sv tb_x87_ref.sv \
+ 		$(X87_DIR)/x87_ucode_rom.sv $(X87_DIR)/x87_sequencer.sv \
+ 		$(X87_DIR)/x87_executor.sv $(X87_DIR)/x87_p5_pipe.sv $(X87_DIR)/x87_p5_div.sv \
+-		$(X87_DIR)/x87_rem.sv
++		$(X87_DIR)/x87_rem.sv $(X87_DIR)/x87_p5_misc.sv $(X87_DIR)/x87_p5_cvt.sv
+ obj_dir_x87_ref_%/Vtb_x87_ref: $(X87_REF_SRCS) $(X87_UCODE_GEN) sim_main_x87_ref.cpp
+ 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_x87_ref_$* --top-module tb_x87_ref \
+ 		-GFAST=$(if $(filter p5,$*),1,0) $(X87_REF_SRCS) sim_main_x87_ref.cpp
+@@ -290,6 +292,8 @@ test-x87-ref: x87_ref_gen obj_dir_x87_ref_486/Vtb_x87_ref obj_dir_x87_ref_p5/Vtb
+ 	obj_dir_x87_ref_p5/Vtb_x87_ref +VECTORS=x87_ref_vectors.txt +UNIT=1 | grep -E "SUMMARY|BY OP"
+ 	obj_dir_x87_ref_p5/Vtb_x87_ref +VECTORS=x87_ref_vectors.txt +UNIT=2 | grep -E "SUMMARY|BY OP"
+ 	obj_dir_x87_ref_486/Vtb_x87_ref +VECTORS=x87_ref_vectors.txt +UNIT=3 | grep -E "SUMMARY|BY OP"
++	obj_dir_x87_ref_p5/Vtb_x87_ref +VECTORS=x87_ref_vectors.txt +UNIT=4 | grep -E "SUMMARY|BY OP"
++	obj_dir_x87_ref_p5/Vtb_x87_ref +VECTORS=x87_ref_vectors.txt +UNIT=5 | grep -E "SUMMARY|BY OP"
+ 
+ obj_dir_x87_core/Vtb_x87_core: $(X87_DIR)/x87_ucode.svh \
+ 		$(X87_DIR)/x87_entries.svh $(X87_DIR)/x87_pkg.sv \
+diff --git a/tests/m0_profile.svh b/tests/m0_profile.svh
+index 9957206..c97e290 100644
+--- a/tests/m0_profile.svh
++++ b/tests/m0_profile.svh
+@@ -59,7 +59,7 @@ longint m0_esc_total, m0_esc_xbusy;
+ logic   m0_x87_busy;
+ generate
+     if (ENABLE_X87) begin : gen_m0_x87
+-        assign m0_x87_busy = dut.x87.gen_x87.control.executor.busy;
++        assign m0_x87_busy = dut.x87.gen_x87.control.v2_exec_busy;
+     end else begin : gen_m0_nox87
+         assign m0_x87_busy = 1'b0;
+     end
+diff --git a/tests/tb_protected_mode.sv b/tests/tb_protected_mode.sv
+index f7bcdd4..b78fd70 100644
+--- a/tests/tb_protected_mode.sv
++++ b/tests/tb_protected_mode.sv
+@@ -524,12 +524,12 @@ module tb_protected_mode #(
+                 end
+                 if (!dut.x87_busy_n)
+                     x87_control_busy_cycles <= x87_control_busy_cycles + 1;
+-                if (dut.x87.gen_x87.control.executor.busy)
++                if (dut.x87.gen_x87.control.v2_exec_busy)
+                     x87_executor_busy_cycles <= x87_executor_busy_cycles + 1;
+                 if (dut.x87.gen_x87.control.v2_exec_start)
+                     x87_exec_start_count[dut.x87.gen_x87.control.v2_exec_op] <=
+                         x87_exec_start_count[dut.x87.gen_x87.control.v2_exec_op] + 1;
+-                if (dut.x87.gen_x87.control.executor.busy)
++                if (dut.x87.gen_x87.control.v2_exec_busy)
+                     x87_exec_busy_count[dut.x87.gen_x87.control.v2_exec_op] <=
+                         x87_exec_busy_count[dut.x87.gen_x87.control.v2_exec_op] + 1;
+                 if (dut.stall_wio)
+@@ -548,7 +548,7 @@ module tb_protected_mode #(
+                         cpu_x87_wait_reason[4] += 1;
+                         if (!dut.x87_busy_n)
+                             cpu_x87_wait_reason[5] += 1;
+-                        if (dut.x87.gen_x87.control.executor.busy)
++                        if (dut.x87.gen_x87.control.v2_exec_busy)
+                             cpu_x87_wait_reason[6] += 1;
+                         if (dut.x87.gen_x87.control.direct_m32_pending)
+                             cpu_x87_wait_reason[7] += 1;
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index a1c99b0..6be25ce 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -7,6 +7,8 @@
+ //                    +UNIT=1  x87_p5_pipe (add, sub, mul)
+ //                    +UNIT=2  x87_p5_div (div, sqrt)
+ //                    +UNIT=3  x87_rem (FPREM, FPREM1)
++//                    +UNIT=4  x87_p5_misc (FCOM, FUCOM, FRNDINT)
++//                    +UNIT=5  x87_p5_cvt (FST, FIST, FLD, FILD)
+ //   +SHOW=<n>        print the first n mismatches (default 20)
+ //
+ // For the P5 units, the vectors the unit's caller would not send it (the
+@@ -54,14 +56,14 @@ logic         pp_go = 1'b0;
+ logic   [1:0] pp_op;
+ logic         pp_valid, pp_tag;
+ x87_reg_t     pp_result;
+-logic         pp_inx, pp_rup, pp_ovf, pp_unf, pp_inv;
++logic         pp_inx, pp_rup, pp_ovf, pp_unf, pp_inv, pp_den;
+ 
+ x87_p5_pipe #(.TW(1)) pipe (
+     .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .a(opa), .b(opb),
+     .precision_control(pc), .rounding_mode(rc), .tag_in(1'b0),
+     .valid(pp_valid), .tag_out(pp_tag), .result(pp_result),
+     .inexact(pp_inx), .rounded_up(pp_rup), .overflow(pp_ovf),
+-    .underflow(pp_unf), .invalid(pp_inv)
++    .underflow(pp_unf), .invalid(pp_inv), .denormal(pp_den)
+ );
+ 
+ // ---- x87_p5_div ----
+@@ -89,9 +91,40 @@ x87_rem rem (
+     .invalid(rm_inv), .denormal(rm_den)
+ );
+ 
++// ---- x87_p5_misc ----
++logic         ms_go = 1'b0, ms_quiet = 1'b0;
++x87_exec_op_t ms_op;
++logic         ms_done, ms_inv, ms_inx, ms_rup, ms_den, ms_rng, ms_un, ms_lt, ms_eq;
++logic   [2:0] ms_commit;
++x87_reg_t     ms_result;
++
++x87_p5_misc misc (
++    .clk(clk), .go(ms_go), .op(ms_op), .a(opa), .b(opb), .rounding_mode(rc),
++    .quiet_compare(ms_quiet), .trans_cosine(1'b0), .trans_atan2(1'b0),
++    .done(ms_done), .commit(ms_commit), .result(ms_result), .invalid(ms_inv),
++    .inexact(ms_inx), .rounded_up(ms_rup), .denormal(ms_den), .range_incomplete(ms_rng),
++    .unordered(ms_un), .less(ms_lt), .equal(ms_eq)
++);
++
++// ---- x87_p5_cvt ----
++logic         cv_go = 1'b0;
++x87_exec_op_t cv_op;
++logic   [1:0] cv_isize;
++logic         cv_done, cv_inv, cv_inx, cv_rup, cv_ovf, cv_unf, cv_den;
++logic   [2:0] cv_commit;
++x87_reg_t     cv_result;
++logic  [63:0] cv_tout;
++
++x87_p5_cvt cvt (
++    .clk(clk), .go(cv_go), .op(cv_op), .integer_size(cv_isize), .rounding_mode(rc),
++    .a(opa), .transfer_in(ex_tin), .done(cv_done), .commit(cv_commit), .result(cv_result),
++    .transfer_out(cv_tout), .invalid(cv_inv), .inexact(cv_inx), .rounded_up(cv_rup),
++    .overflow(cv_ovf), .underflow(cv_unf), .denormal(cv_den)
++);
++
+ // what x87_control sends each P5 unit (p5_op_class, p5_range_ok)
+ function automatic logic pipe_takes(input x87_reg_t v);
+-    return (v.class_id != X87_EMPTY) && (v.class_id != X87_DENORMAL);
++    return v.class_id != X87_EMPTY;
+ endfunction
+ function automatic logic div_takes(input x87_reg_t a, input x87_reg_t b);
+     return (a.class_id != X87_EMPTY) && (b.class_id != X87_EMPTY);
+@@ -115,7 +148,7 @@ initial begin
+     logic [15:0] exp_sw;
+     logic [9:0] got_f, exp_f;      // {C3, C2, C0, C1, PE, UE, OE, ZE, DE, IE}
+     integer total, taken, bad, bad_res, bad_flag[0:9], skipped, shown, cycles;
+-    integer bad_op[0:16], n_op[0:16];
++    integer bad_op[0:19], n_op[0:19];
+     string fname[0:9];
+     fname[0] = "IE"; fname[1] = "DE"; fname[2] = "ZE"; fname[3] = "OE";
+     fname[4] = "UE"; fname[5] = "PE"; fname[6] = "C1";
+@@ -127,7 +160,7 @@ initial begin
+     if (fd == 0) $fatal(1, "cannot open %s", path);
+     total = 0; taken = 0; bad = 0; bad_res = 0; skipped = 0; shown = 0;
+     for (int i = 0; i < 10; i++) bad_flag[i] = 0;
+-    for (int i = 0; i < 17; i++) begin bad_op[i] = 0; n_op[i] = 0; end
++    for (int i = 0; i < 20; i++) begin bad_op[i] = 0; n_op[i] = 0; end
+     repeat (4) @(negedge clk);
+     reset = 1'b0;
+     @(negedge clk);
+@@ -140,10 +173,13 @@ initial begin
+         rc = pcrc[1:0];
+         opa = x87_from_m80(a);
+         opb = x87_from_m80(b);
+-        if (((unit == 0) && ((op == 5) || (op == 6))) ||
++        if (((unit == 0) && ((op == 5) || (op == 6) || (op >= 17))) ||
++            ((unit == 5) && (op < 10)) ||
+             ((unit == 1) && ((op > 2) || !pipe_takes(opa) || !pipe_takes(opb))) ||
+             ((unit == 2) && (((op != 3) && (op != 4)) || !div_takes(opa, opb))) ||
+-            ((unit == 3) && ((op < 5) || (op > 6)))) begin
++            ((unit == 3) && ((op < 5) || (op > 6))) ||
++            ((unit == 4) && ((op < 7) || (op > 9))) ||
++            ((unit != 0) && (unit != 5) && (op >= 17))) begin
+             skipped++;
+             continue;
+         end
+@@ -200,7 +236,40 @@ initial begin
+             while (!pp_valid) @(posedge clk);
+             @(negedge clk);
+             got = x87_to_m80(pp_result);
+-            got_f = {3'b000, pp_rup && pp_inx, pp_inx, pp_unf, pp_ovf, 1'b0, 1'b0, pp_inv};
++            got_f = {3'b000, pp_rup && pp_inx, pp_inx, pp_unf, pp_ovf, 1'b0, pp_den, pp_inv};
++        end else if (unit == 5) begin
++            ex_tin = a[63:0];
++            cv_isize = ((op == 12) || (op == 17)) ? 2'd0 : ((op == 13) || (op == 18)) ? 2'd1 : 2'd2;
++            case (op)
++                10: cv_op = X87_CONVERT_FST_M32;
++                11: cv_op = X87_CONVERT_FST_M64;
++                12, 13, 14: cv_op = X87_CONVERT_FIST;
++                15: cv_op = X87_CONVERT_FLD_M32;
++                16: cv_op = X87_CONVERT_FLD_M64;
++                default: cv_op = X87_CONVERT_FILD;
++            endcase
++            if (op >= 15) begin
++                opa = x87_zero(1'b0);
++                opb = x87_zero(1'b0);
++            end
++            cv_go = 1'b1;
++            @(negedge clk);
++            cv_go = 1'b0;
++            got = (op >= 15) ? x87_to_m80(cv_result)
++                : {16'h0, (op == 10) ? {32'h0, cv_tout[31:0]} :
++                          (op == 12) ? {48'h0, cv_tout[15:0]} :
++                          (op == 13) ? {32'h0, cv_tout[31:0]} : cv_tout};
++            got_f = {3'b000, cv_rup && cv_inx, cv_inx, cv_unf, cv_ovf, 1'b0, cv_den, cv_inv};
++        end else if (unit == 4) begin
++            ms_quiet = (op == 8);
++            ms_op = (op == 9) ? X87_CONVERT_FRNDINT : X87_ARITH_COMPARE;
++            ms_go = 1'b1;
++            @(negedge clk);
++            ms_go = 1'b0;
++            got = (op == 9) ? x87_to_m80(ms_result) : 80'h0;
++            got_f = {ms_un || ms_eq, ms_un, ms_un || ms_lt, ms_rup && ms_inx, ms_inx, 1'b0,
++                     1'b0, 1'b0, ms_den, ms_inv};
++            if (op == 9) got_f[9:7] = 3'b000;
+         end else if (unit == 3) begin
+             rm_near = (op == 6);
+             rm_start = 1'b1;
+@@ -234,7 +303,8 @@ initial begin
+                           6: opname = "fprem1"; 7: opname = "fcom"; 8: opname = "fucom";
+                           9: opname = "frndint"; 10: opname = "fst32"; 11: opname = "fst64";
+                           12: opname = "fist16"; 13: opname = "fist32"; 14: opname = "fist64";
+-                          15: opname = "fld32"; default: opname = "fld64"; endcase
++                          15: opname = "fld32"; 16: opname = "fld64"; 17: opname = "fild16";
++                          18: opname = "fild32"; default: opname = "fild64"; endcase
+                 $display("MISMATCH %0d %s pc=%0d rc=%0d %s%s a=%h b=%h got=%h exp=%h flags got=%b exp=%b (C3 C2 C0 C1 PE UE OE ZE DE IE)",
+                          total, opname, pc, rc, cls(opa), cls(opb), a, b, got, exp_r, got_f, exp_f);
+             end
+@@ -251,6 +321,8 @@ initial begin
+              bad_op[7], n_op[7], bad_op[8], n_op[8], bad_op[9], n_op[9], bad_op[10], n_op[10],
+              bad_op[11], n_op[11], bad_op[12], n_op[12], bad_op[13], n_op[13], bad_op[14], n_op[14],
+              bad_op[15], n_op[15], bad_op[16], n_op[16]);
++    $display("BY OP fild16 %0d/%0d fild32 %0d/%0d fild64 %0d/%0d",
++             bad_op[17], n_op[17], bad_op[18], n_op[18], bad_op[19], n_op[19]);
+     $finish;
+ end
+ 
+diff --git a/tests/x87_ref_gen.cpp b/tests/x87_ref_gen.cpp
+index 219f9a6..1b8d7a4 100644
+--- a/tests/x87_ref_gen.cpp
++++ b/tests/x87_ref_gen.cpp
+@@ -7,8 +7,9 @@
+ // (A / B), 4 sqrt (of A), 5 FPREM, 6 FPREM1 (A = ST0, B = ST1), 7 FCOM and 8
+ // FUCOM (ST0 = A against B: the result zero, the codes in SW), 9 FRNDINT,
+ // 10 FST m32, 11 FST m64 (RESULT the stored bits, zero-extended), 12-14
+-// FIST m16, m32, m64 (likewise), 15 FLD m32, 16 FLD m64 (A's low bits the
+-// memory operand); PCRC the precision control (bits 3:2, as the
++// FIST m16, m32, m64 (likewise), 15 FLD m32, 16 FLD m64, 17-19 FILD m16, m32,
++// m64 (A's low bits the memory operand; FILD m64's integers have at most 53
++// significant bits, as many as z486 holds); PCRC the precision control (bits 3:2, as the
+ // control word's 9:8) and rounding control (bits 1:0, as 11:10); A, B and
+ // RESULT 80-bit extended values; SW the status word after the operation
+ // (exceptions all masked: IE 0, DE 1, ZE 2, OE 3, UE 4, PE 5, C1 9; for
+@@ -208,12 +209,30 @@ static void compute2(int op, unsigned pcrc, ext80 &a, const ext80 &b,
+                      : "=m"(res), "+m"(v), "+m"(cw), "=a"(sw) : : "memory");
+         break;
+     }
+-    default: {
++    case 16: {
+         uint64_t v = a.sig;
+         asm volatile("fninit\n\tfldcw %2\n\tfnclex\n\tfldl %1\n\tfnstsw %%ax\n\tfstpt %0"
+                      : "=m"(res), "+m"(v), "+m"(cw), "=a"(sw) : : "memory");
+         break;
+     }
++    case 17: {
++        uint16_t v = a.sig;
++        asm volatile("fninit\n\tfldcw %2\n\tfnclex\n\tfilds %1\n\tfnstsw %%ax\n\tfstpt %0"
++                     : "=m"(res), "+m"(v), "+m"(cw), "=a"(sw) : : "memory");
++        break;
++    }
++    case 18: {
++        uint32_t v = a.sig;
++        asm volatile("fninit\n\tfldcw %2\n\tfnclex\n\tfildl %1\n\tfnstsw %%ax\n\tfstpt %0"
++                     : "=m"(res), "+m"(v), "+m"(cw), "=a"(sw) : : "memory");
++        break;
++    }
++    default: {
++        uint64_t v = a.sig;
++        asm volatile("fninit\n\tfldcw %2\n\tfnclex\n\tfildll %1\n\tfnstsw %%ax\n\tfstpt %0"
++                     : "=m"(res), "+m"(v), "+m"(cw), "=a"(sw) : : "memory");
++        break;
++    }
+     }
+     if (op >= 10 && op <= 14) { res.sig = m; res.se = 0; }
+ }
+@@ -222,7 +241,7 @@ int main(int argc, char **argv) {
+     long n = argc > 1 ? atol(argv[1]) : 20000;
+     rng.seed(argc > 2 ? strtoull(argv[2], nullptr, 0) : 1);
+     for (long i = 0; i < n; i++) {
+-        int op = r64() % 17;
++        int op = r64() % 20;
+         unsigned pc = (unsigned[]){0, 2, 3}[r64() % 3];
+         unsigned pcrc = (pc << 2) | (r64() & 3);
+         ext80 a = operand(), b = related(a), res;
+@@ -244,7 +263,15 @@ int main(int argc, char **argv) {
+                 a = near_exp(centers[r64() % 12], 3);
+             }
+         }
+-        if (op >= 15) { a.sig = mem_value(op == 16); a.se = 0; }
++        if (op == 15 || op == 16) { a.sig = mem_value(op == 16); a.se = 0; }
++        if (op >= 17) {                                    // (integers, both signs, all sizes)
++            int bits = (int[]){16, 32, 53}[op - 17];
++            int64_t n = (int64_t)(r64() >> (64 - (1 + r64() % bits)));
++            if (r64() & 1) n = -n;
++            if (r64() % 8 == 0) n = (r64() & 1) ? 0 : (op == 17 ? -32768 : op == 18 ? INT32_MIN : -(1ll << 52));
++            a.sig = (uint64_t)n & (op == 17 ? 0xffffull : op == 18 ? 0xffffffffull : ~0ull);
++            a.se = 0;
++        }
+         if (op >= 7) compute2(op, pcrc, a, b, res, sw);
+         else compute(op, pcrc, a, b, res, sw);
+         printf("%d %x %04x%016llx %04x%016llx %04x%016llx %04x\n", op, pcrc,
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 2069a89..2ab2d3e 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -365,7 +365,18 @@ logic         exe_underflow, exe_denormal_operand, exe_range_incomplete, exe_rou
+ logic         exe_compare_unordered, exe_compare_less, exe_compare_equal;
+ logic   [2:0] exe_commit;
+ x87_reg_t     exe_result;
+-logic         shim_take, shim_busy, shim_last;
++logic         shim_take, shim_busy;
++wire          shim_last;
++wire          shim_pipe_take, shim_div_take, shim_misc_take, shim_cvt_take;   // (the shim's unit, below)
++logic         shim_div_own;             // the divider runs the core's operation
++logic        p5_cvt_done, p5_cvt_inv, p5_cvt_inx, p5_cvt_rup, p5_cvt_ovf, p5_cvt_unf, p5_cvt_den;
++logic  [2:0] p5_cvt_commit;
++x87_reg_t    p5_cvt_result;
++logic [63:0] p5_cvt_tout;
++logic       p5_misc_done, p5_misc_inv, p5_misc_inx, p5_misc_rup, p5_misc_den, p5_misc_rng,
++            p5_misc_un, p5_misc_lt, p5_misc_eq;
++logic [2:0] p5_misc_commit;
++x87_reg_t   p5_misc_result;
+ logic   [1:0] shim_op, shim_pc, shim_rc;
+ x87_reg_t     p5_shim_result;
+ logic         p5_shim_inexact, p5_shim_rup;
+@@ -1286,7 +1297,7 @@ wire        p5_wb_write = p5_dl_valid[3] && p5_dl_write[3];
+ wire  [2:0] p5_wb_phys  = p5_dl_phys[3];
+ x87_reg_t   p5_pipe_result;
+ logic       p5_pipe_valid, p5_pipe_inexact, p5_pipe_rup, p5_pipe_ovf, p5_pipe_unf;
+-logic       p5_shim_ovf, p5_shim_unf, p5_pipe_inv, p5_shim_inv;
++logic       p5_shim_ovf, p5_shim_unf, p5_pipe_inv, p5_shim_inv, p5_pipe_den, p5_shim_den;
+ wire [79:0] p5_wb_raw = p5_dl_arith[3] ? x87_to_m80(p5_pipe_result) : p5_dl_raw[3];
+ logic [2:0] p5_wb_row;                  // the row now holding that physical row
+ always_comb begin
+@@ -1308,11 +1319,10 @@ x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
+-// The pipe takes NaNs and infinities too (their results at its E0:
+-// x87_p5_pipe) for an add, subtract or multiply, not denormals yet; the
+-// divider any non-empty value (x87_p5_div: op 3)
++// The pipe and the divider take any non-empty value (NaN and infinity
++// results, denormal operands: x87_p5_pipe, x87_p5_div)
+ function automatic logic p5_op_class(input logic [1:0] op, input x87_reg_t v);
+-    return (v.class_id != X87_EMPTY) && ((op == 2'd3) || (v.class_id != X87_DENORMAL));
++    return v.class_id != X87_EMPTY;
+ endfunction
+ // (decoded per source and then chosen: the class and the range checks need
+ // not wait for the bypass compare and the 80-bit choice)
+@@ -1555,15 +1565,15 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .clk(clk),
+     .reset(reset),
+     // (the unit's arithmetic, or the slow engine's through the shim, tagged 1)
+-    .go((p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv) || shim_take),
+-    .op(shim_take ? shim_op : p5h_op),
+-    .a(shim_take ? arith_operand_a :
++    .go((p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv) || shim_pipe_take),
++    .op(shim_pipe_take ? shim_op : p5h_op),
++    .a(shim_pipe_take ? arith_operand_a :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+-    .b(shim_take ? arith_operand_b :
++    .b(shim_pipe_take ? arith_operand_b :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
+-    .precision_control(shim_take ? shim_pc : control_word[9:8]),
+-    .rounding_mode(shim_take ? shim_rc : control_word[11:10]),
+-    .tag_in(shim_take),
++    .precision_control(shim_pipe_take ? shim_pc : control_word[9:8]),
++    .rounding_mode(shim_pipe_take ? shim_rc : control_word[11:10]),
++    .tag_in(shim_pipe_take),
+     .valid(p5_pipe_valid),
+     .tag_out(p5_pipe_tag),
+     .result(p5_pipe_result),
+@@ -1571,18 +1581,21 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .rounded_up(p5_pipe_rup),
+     .overflow(p5_pipe_ovf),
+     .underflow(p5_pipe_unf),
+-    .invalid(p5_pipe_inv)
++    .invalid(p5_pipe_inv),
++    .denormal(p5_pipe_den)
+ );
+ x87_p5_div p5_div (
+     .clk(clk),
+     .reset(reset),
+-    .go(p5_div_go),
+-    .sqrt(p5h_kind == PK_SQRT),
+-    .a((p5h_kind == PK_SQRT) ? p5h_op0 :
++    // (the queue head's operation, or the core's through the shim)
++    .go(p5_div_go || shim_div_take),
++    .sqrt(shim_div_take ? (v2_exec_op_port == X87_ARITH_SQRT) : (p5h_kind == PK_SQRT)),
++    .a(shim_div_take ? arith_operand_a : (p5h_kind == PK_SQRT) ? p5h_op0 :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+-    .b((p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
+-    .precision_control(control_word[9:8]),
+-    .rounding_mode(control_word[11:10]),
++    .b(shim_div_take ? arith_operand_b :
++       (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_op0 : p5h_opm) : (p5h_rev ? p5h_op0 : p5h_opi)),
++    .precision_control(shim_div_take ? shim_pc : control_word[9:8]),
++    .rounding_mode(shim_div_take ? shim_rc : control_word[11:10]),
+     .busy(p5_div_busy),
+     .done(p5_div_done),
+     .result(p5_div_result),
+@@ -1598,7 +1611,7 @@ wire  [4:0] p5_div_xf = {p5_div_unf, p5_div_ovf, p5_div_zde, p5_div_den, p5_div_
+ always_ff @(posedge clk)
+     if (reset || !FAST)
+         p5_div_have <= 1'b0;
+-    else if (p5_div_done)
++    else if (p5_div_done && !shim_div_own)
+         p5_div_have <= 1'b1;
+     else if (p5_issue && p5h_usediv)
+         p5_div_have <= 1'b0;
+@@ -1961,92 +1974,239 @@ assign shim_rc = executor_rounding_mode;
+ assign shim_pc = poly_internal ? 2'b11 : control_word[9:8];
+ 
+ // (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
+-x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+-    .clk(clk),
+-    .reset(reset),
+-    .start(v2_exec_start && !shim_take),
+-    .exec_op(v2_exec_op_port),
+-    .integer_size(v2_exec_size),
+-    .precision_control(shim_pc),
+-    .rounding_mode(executor_rounding_mode),
+-    .quiet_compare(arith_quiet_compare),
+-    .trans_cosine(trans_cosine),
+-    .trans_atan2(trans_atan2),
+-    .operand(arith_operand_a),
+-    .operand_b(arith_operand_b),
+-    .transfer_in(v2_exec_transfer),
+-    .busy(exe_busy),
+-    .done(exe_done),
+-    .commit_action(exe_commit),
+-    .result(exe_result),
+-    .transfer_out(v2_exec_transfer_out),
+-    .invalid(exe_invalid),
+-    .inexact(exe_inexact),
+-    .divide_by_zero(exe_divide_by_zero),
+-    .overflow(exe_overflow),
+-    .underflow(exe_underflow),
+-    .denormal_operand(exe_denormal_operand),
+-    .range_incomplete(exe_range_incomplete),
+-    .rounded_up(exe_rounded_up),
+-    .compare_unordered(exe_compare_unordered),
+-    .compare_less(exe_compare_less),
+-    .compare_equal(exe_compare_equal),
+-    .debug_uaddr(v2_exec_uaddr)
+-);
+-// The slow engine's adds, subtracts and multiplies (the transcendental
+-// programs', FPREM's and the rest) run in the P5 unit's pipe when it can
+-// take them (two operands normal or zero, a result in range), as the
+-// executor's own FAST pipelines did before patch 0041 removed them: the
+-// pipe computes what they computed, and is idle whenever the core runs a
+-// command (the unit issues only while the core is quiet). The result comes
+-// back as the executor's: done three clocks after the start, REPLACE_ST0,
+-// PE, OE, UE, IE and C1.
++// (the 486's executor; the P5 build has none: every operation runs in a P5
++// unit through the shim below, FPU-P5.md 10)
++logic  [63:0] exe_transfer_out;
++generate if (!FAST) begin : g_executor
++    x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
++        .clk(clk),
++        .reset(reset),
++        .start(v2_exec_start && !shim_take),
++        .exec_op(v2_exec_op_port),
++        .integer_size(v2_exec_size),
++        .precision_control(shim_pc),
++        .rounding_mode(executor_rounding_mode),
++        .quiet_compare(arith_quiet_compare),
++        .trans_cosine(trans_cosine),
++        .trans_atan2(trans_atan2),
++        .operand(arith_operand_a),
++        .operand_b(arith_operand_b),
++        .transfer_in(v2_exec_transfer),
++        .busy(exe_busy),
++        .done(exe_done),
++        .commit_action(exe_commit),
++        .result(exe_result),
++        .transfer_out(exe_transfer_out),
++        .invalid(exe_invalid),
++        .inexact(exe_inexact),
++        .divide_by_zero(exe_divide_by_zero),
++        .overflow(exe_overflow),
++        .underflow(exe_underflow),
++        .denormal_operand(exe_denormal_operand),
++        .range_incomplete(exe_range_incomplete),
++        .rounded_up(exe_rounded_up),
++        .compare_unordered(exe_compare_unordered),
++        .compare_less(exe_compare_less),
++        .compare_equal(exe_compare_equal),
++        .debug_uaddr(v2_exec_uaddr)
++    );
++end else begin : g_no_executor
++    assign exe_busy = 1'b0;
++    assign exe_done = 1'b0;
++    assign exe_commit = X87_COMMIT_NONE;
++    assign exe_result = x87_empty();
++    assign exe_transfer_out = 64'h0;
++    assign {exe_invalid, exe_inexact, exe_divide_by_zero, exe_overflow, exe_underflow,
++            exe_denormal_operand, exe_range_incomplete, exe_rounded_up,
++            exe_compare_unordered, exe_compare_less, exe_compare_equal} = '0;
++    assign v2_exec_uaddr = 8'h00;
++end endgenerate
++// FAST: the operations the core starts (the transcendental programs' steps,
++// FPTAN's divide, careful mode's replays, the slow forms) run in the P5
++// units instead of the 486's executor (FPU-P5.md 10): adds, subtracts and
++// multiplies in the pipe, divides and square roots in the divider, compares,
++// FRNDINT and the transcendental classification in x87_p5_misc. The units
++// are idle whenever the core runs a command (the queue issues only while the
++// core is quiet). Each result comes back as the executor's would: its
++// commit action (the pipe's and the divider's REPLACE_ST0) and flags, on
++// done; the unit's outputs are held after that (p5_shim_*), as they change
++// with its next operation. Loads and stores convert in x87_p5_cvt: nothing
++// is left for an executor.
++wire   shim_is_pipe = (v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
++                      (v2_exec_op_port == X87_ARITH_MUL);
++wire   shim_is_div  = (v2_exec_op_port == X87_ARITH_DIV) || (v2_exec_op_port == X87_ARITH_SQRT);
++wire   shim_is_misc = (v2_exec_op_port == X87_ARITH_COMPARE) || (v2_exec_op_port == X87_ARITH_TRANS) ||
++                      (v2_exec_op_port == X87_CONVERT_FRNDINT);
++wire   shim_is_cvt  = (v2_exec_op_port == X87_CONVERT_FLD_M32) || (v2_exec_op_port == X87_CONVERT_FLD_M64) ||
++                      (v2_exec_op_port == X87_CONVERT_FILD) || (v2_exec_op_port == X87_CONVERT_FST_M32) ||
++                      (v2_exec_op_port == X87_CONVERT_FST_M64) || (v2_exec_op_port == X87_CONVERT_FIST);
+ assign shim_take = FAST && v2_exec_start &&
+-                   ((v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
+-                    (v2_exec_op_port == X87_ARITH_MUL)) &&
+-                   p5_op_class(shim_op, arith_operand_a) && p5_op_class(shim_op, arith_operand_b);
++                   (shim_is_pipe || shim_is_div || shim_is_misc || shim_is_cvt);
++// synthesis translate_off
++always @(posedge clk)
++    if (FAST && v2_exec_start && !shim_take)
++        $fatal(1, "P5: an x87 operation (%0d) with no P5 unit", v2_exec_op_port);
++// synthesis translate_on
++assign shim_pipe_take = shim_take && shim_is_pipe;
++assign shim_div_take  = shim_take && shim_is_div;
++assign shim_misc_take = shim_take && shim_is_misc;
++assign shim_cvt_take  = shim_take && shim_is_cvt;
+ assign shim_op = (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
+                  (v2_exec_op_port == X87_ARITH_SUB) ? 2'd1 : 2'd0;
+-wire   shim_done = FAST && p5_pipe_valid && p5_pipe_tag;
++logic  [2:0] shim_src;                 // the last operation's: 0 executor, 1 pipe, 2 divider,
++                                       //   3 misc, 4 conversions
++wire   shim_done = FAST && (((shim_src == 3'd1) && p5_pipe_valid && p5_pipe_tag) ||
++                            ((shim_src == 3'd2) && p5_div_done && shim_div_own) ||
++                            ((shim_src == 3'd3) && p5_misc_done) ||
++                            ((shim_src == 3'd4) && p5_cvt_done));
++assign shim_last = shim_src != 3'd0;
+ always_ff @(posedge clk)
+     if (reset || !FAST) begin
+         shim_busy <= 1'b0;
+-        shim_last <= 1'b0;
++        shim_src <= 3'd0;
++        shim_div_own <= 1'b0;
+     end else begin
+         if (shim_take) begin
+             shim_busy <= 1'b1;
+-            shim_last <= 1'b1;
++            shim_src <= shim_pipe_take ? 3'd1 : shim_div_take ? 3'd2 : shim_misc_take ? 3'd3 : 3'd4;
+         end else if (shim_done)
+             shim_busy <= 1'b0;
+         if (v2_exec_start && !shim_take)
+-            shim_last <= 1'b0;
++            shim_src <= 3'd0;
++        if (shim_div_take)
++            shim_div_own <= 1'b1;
++        else if (p5_div_done)
++            shim_div_own <= 1'b0;
+     end
++// the unit's outputs, live in the done clock
++x87_reg_t   shim_live_result;
++logic       shim_live_inx, shim_live_rup, shim_live_inv, shim_live_zde, shim_live_ovf,
++            shim_live_unf, shim_live_den, shim_live_rng, shim_live_un, shim_live_lt, shim_live_eq;
++logic [2:0] shim_live_commit;
++logic [63:0] shim_live_tout;
++always_comb begin
++    shim_live_tout = 64'h0;
++    shim_live_result = p5_pipe_result;
++    shim_live_inx = p5_pipe_inexact;
++    shim_live_rup = p5_pipe_rup;
++    shim_live_inv = p5_pipe_inv;
++    shim_live_zde = 1'b0;
++    shim_live_ovf = p5_pipe_ovf;
++    shim_live_unf = p5_pipe_unf;
++    shim_live_den = p5_pipe_den;
++    shim_live_rng = 1'b0;
++    shim_live_un = 1'b0;
++    shim_live_lt = 1'b0;
++    shim_live_eq = 1'b0;
++    shim_live_commit = X87_COMMIT_REPLACE_ST0;
++    if (shim_src == 3'd2) begin
++        shim_live_result = p5_div_result;
++        shim_live_inx = p5_div_inexact;
++        shim_live_rup = p5_div_rup;
++        shim_live_inv = p5_div_inv;
++        shim_live_zde = p5_div_zde;
++        shim_live_ovf = p5_div_ovf;
++        shim_live_unf = p5_div_unf;
++        shim_live_den = p5_div_den;
++    end else if (shim_src == 3'd4) begin
++        shim_live_result = p5_cvt_result;
++        shim_live_tout = p5_cvt_tout;
++        shim_live_inx = p5_cvt_inx;
++        shim_live_rup = p5_cvt_rup;
++        shim_live_inv = p5_cvt_inv;
++        shim_live_ovf = p5_cvt_ovf;
++        shim_live_unf = p5_cvt_unf;
++        shim_live_den = p5_cvt_den;
++        shim_live_commit = p5_cvt_commit;
++    end else if (shim_src == 3'd3) begin
++        shim_live_result = p5_misc_result;
++        shim_live_inx = p5_misc_inx;
++        shim_live_rup = p5_misc_rup;
++        shim_live_inv = p5_misc_inv;
++        shim_live_ovf = 1'b0;
++        shim_live_unf = 1'b0;
++        shim_live_den = p5_misc_den;
++        shim_live_rng = p5_misc_rng;
++        shim_live_un = p5_misc_un;
++        shim_live_lt = p5_misc_lt;
++        shim_live_eq = p5_misc_eq;
++        shim_live_commit = p5_misc_commit;
++    end
++end
++logic       p5_shim_zde, p5_shim_rng, p5_shim_un, p5_shim_lt, p5_shim_eq;
++logic [2:0] p5_shim_commit;
++logic [63:0] p5_shim_tout;
++assign v2_exec_transfer_out = !shim_last ? exe_transfer_out : shim_done ? shim_live_tout : p5_shim_tout;
+ assign v2_exec_busy = exe_busy || shim_busy;
+ assign v2_exec_done = exe_done || shim_done;
+-assign v2_exec_commit = shim_last ? X87_COMMIT_REPLACE_ST0 : exe_commit;
+-assign v2_exec_result = !shim_last ? exe_result : shim_done ? p5_pipe_result : p5_shim_result;
+-assign v2_exec_inexact = !shim_last ? exe_inexact : shim_done ? p5_pipe_inexact : p5_shim_inexact;
+-assign v2_exec_rounded_up = !shim_last ? exe_rounded_up : shim_done ? p5_pipe_rup : p5_shim_rup;
+-assign v2_exec_invalid = !shim_last ? exe_invalid : shim_done ? p5_pipe_inv : p5_shim_inv;
+-assign v2_exec_divide_by_zero = !shim_last && exe_divide_by_zero;
+-assign v2_exec_overflow = !shim_last ? exe_overflow : shim_done ? p5_pipe_ovf : p5_shim_ovf;
+-assign v2_exec_underflow = !shim_last ? exe_underflow : shim_done ? p5_pipe_unf : p5_shim_unf;
+-assign v2_exec_denormal_operand = !shim_last && exe_denormal_operand;
+-assign v2_exec_range_incomplete = !shim_last && exe_range_incomplete;
+-assign v2_compare_unordered = !shim_last && exe_compare_unordered;
+-assign v2_compare_less = !shim_last && exe_compare_less;
+-assign v2_compare_equal = !shim_last && exe_compare_equal;
+-// (the pipe's outputs change with the unit's next result: keep the shim's)
++assign v2_exec_commit = !shim_last ? exe_commit : shim_done ? shim_live_commit : p5_shim_commit;
++assign v2_exec_result = !shim_last ? exe_result : shim_done ? shim_live_result : p5_shim_result;
++assign v2_exec_inexact = !shim_last ? exe_inexact : shim_done ? shim_live_inx : p5_shim_inexact;
++assign v2_exec_rounded_up = !shim_last ? exe_rounded_up : shim_done ? shim_live_rup : p5_shim_rup;
++assign v2_exec_invalid = !shim_last ? exe_invalid : shim_done ? shim_live_inv : p5_shim_inv;
++assign v2_exec_divide_by_zero = !shim_last ? exe_divide_by_zero : shim_done ? shim_live_zde : p5_shim_zde;
++assign v2_exec_overflow = !shim_last ? exe_overflow : shim_done ? shim_live_ovf : p5_shim_ovf;
++assign v2_exec_underflow = !shim_last ? exe_underflow : shim_done ? shim_live_unf : p5_shim_unf;
++assign v2_exec_denormal_operand = !shim_last ? exe_denormal_operand : shim_done ? shim_live_den : p5_shim_den;
++assign v2_exec_range_incomplete = !shim_last ? exe_range_incomplete : shim_done ? shim_live_rng : p5_shim_rng;
++assign v2_compare_unordered = !shim_last ? exe_compare_unordered : shim_done ? shim_live_un : p5_shim_un;
++assign v2_compare_less = !shim_last ? exe_compare_less : shim_done ? shim_live_lt : p5_shim_lt;
++assign v2_compare_equal = !shim_last ? exe_compare_equal : shim_done ? shim_live_eq : p5_shim_eq;
+ always_ff @(posedge clk)
+     if (shim_done) begin
+-        p5_shim_result <= p5_pipe_result;
+-        p5_shim_inexact <= p5_pipe_inexact;
+-        p5_shim_rup <= p5_pipe_rup;
+-        p5_shim_ovf <= p5_pipe_ovf;
+-        p5_shim_unf <= p5_pipe_unf;
+-        p5_shim_inv <= p5_pipe_inv;
++        p5_shim_result <= shim_live_result;
++        p5_shim_inexact <= shim_live_inx;
++        p5_shim_rup <= shim_live_rup;
++        p5_shim_ovf <= shim_live_ovf;
++        p5_shim_unf <= shim_live_unf;
++        p5_shim_inv <= shim_live_inv;
++        p5_shim_den <= shim_live_den;
++        p5_shim_zde <= shim_live_zde;
++        p5_shim_rng <= shim_live_rng;
++        p5_shim_un <= shim_live_un;
++        p5_shim_lt <= shim_live_lt;
++        p5_shim_eq <= shim_live_eq;
++        p5_shim_commit <= shim_live_commit;
++        p5_shim_tout <= shim_live_tout;
+     end
+ 
++// the conversions (FAST)
++generate if (FAST) begin : g_p5_cvt
++    x87_p5_cvt cvt (
++        .clk(clk), .go(shim_cvt_take), .op(v2_exec_op_port), .integer_size(v2_exec_size),
++        .rounding_mode(shim_rc), .a(arith_operand_a), .transfer_in(v2_exec_transfer),
++        .done(p5_cvt_done), .commit(p5_cvt_commit), .result(p5_cvt_result),
++        .transfer_out(p5_cvt_tout), .invalid(p5_cvt_inv), .inexact(p5_cvt_inx),
++        .rounded_up(p5_cvt_rup), .overflow(p5_cvt_ovf), .underflow(p5_cvt_unf),
++        .denormal(p5_cvt_den)
++    );
++end else begin : g_no_p5_cvt
++    assign p5_cvt_done = 1'b0;
++    assign p5_cvt_commit = X87_COMMIT_NONE;
++    assign p5_cvt_result = x87_empty();
++    assign p5_cvt_tout = 64'h0;
++    assign {p5_cvt_inv, p5_cvt_inx, p5_cvt_rup, p5_cvt_ovf, p5_cvt_unf, p5_cvt_den} = '0;
++end endgenerate
++
++// the single-clock operations (FAST)
++generate if (FAST) begin : g_p5_misc
++    x87_p5_misc misc (
++        .clk(clk), .go(shim_misc_take), .op(v2_exec_op_port),
++        .a(arith_operand_a), .b(arith_operand_b), .rounding_mode(shim_rc),
++        .quiet_compare(arith_quiet_compare), .trans_cosine(trans_cosine),
++        .trans_atan2(trans_atan2), .done(p5_misc_done), .commit(p5_misc_commit),
++        .result(p5_misc_result), .invalid(p5_misc_inv), .inexact(p5_misc_inx),
++        .rounded_up(p5_misc_rup), .denormal(p5_misc_den), .range_incomplete(p5_misc_rng),
++        .unordered(p5_misc_un), .less(p5_misc_lt), .equal(p5_misc_eq)
++    );
++end else begin : g_no_p5_misc
++    assign p5_misc_done = 1'b0;
++    assign p5_misc_commit = X87_COMMIT_NONE;
++    assign p5_misc_result = x87_empty();
++    assign {p5_misc_inv, p5_misc_inx, p5_misc_rup, p5_misc_den, p5_misc_rng,
++            p5_misc_un, p5_misc_lt, p5_misc_eq} = '0;
++end endgenerate
++
+ always_ff @(posedge clk) begin
+     tag_full_we = 1'b0;
+     tag_full_value = 16'h0;
+@@ -2268,6 +2428,8 @@ always_ff @(posedge clk) begin
+                     status_flags[4] <= 1'b1;
+                 if (p5_dl_arith[3] && p5_pipe_inv)
+                     status_flags[0] <= 1'b1;
++                if (p5_dl_arith[3] && p5_pipe_den)
++                    status_flags[1] <= 1'b1;
+                 if (p5_dl_st[3]) begin
+                     store_status_save <= status_flags;
+                     store_status_saved <= 1'b1;
+diff --git a/x87/x87_p5_cvt.sv b/x87/x87_p5_cvt.sv
+new file mode 100644
+index 0000000..52c766b
+--- /dev/null
++++ b/x87/x87_p5_cvt.sv
+@@ -0,0 +1,274 @@
++//
++// x87 P5 conversions
++// FLD m32/m64, FILD, FST m32/m64 and FIST in one clock (FPU-P5.md 10)
++//
++// The Pentium-like CPU's x87 unit does these here instead of in the 486's
++// executor, as the 387/486 (and a host x87, tests/x87_ref_gen.cpp) do them:
++//
++//   FLD m32/m64   (X87_CONVERT_FLD_M32/M64, transfer_in) the value in the
++//                 register format (a single or double denormal is a normal
++//                 value there: DE); a signaling NaN quieted (IE)
++//   FILD          (X87_CONVERT_FILD, integer_size 0/1/2: 16, 32, 64 bits)
++//   FST m32/m64   (X87_CONVERT_FST_M32/M64) rounded by the rounding control,
++//                 a tiny value denormalized before its one rounding (UE when
++//                 inexact), an overflow infinity or the largest value (OE),
++//                 PE, C1 (the magnitude rounded up); a NaN quieted (IE for a
++//                 signaling one)
++//   FIST          (X87_CONVERT_FIST, integer_size) rounded by the rounding
++//                 control; out of range, a NaN or an infinity the integer
++//                 indefinite with IE; PE, C1
++//
++// Results the clock after go, with the executor's commit actions (PUSH for
++// the loads, TRANSFER for the stores).
++//
++module x87_p5_cvt
++    import x87_pkg::*, x87_ucode_pkg::*;
++(
++    input  logic         clk,
++    input  logic         go,
++    input  x87_exec_op_t op,
++    input  logic   [1:0] integer_size,
++    input  logic   [1:0] rounding_mode,
++    input  x87_reg_t     a,                     // the stored value
++    input  logic  [63:0] transfer_in,           // the loaded bits
++    output logic         done,
++    output logic   [2:0] commit,
++    output x87_reg_t     result,
++    output logic  [63:0] transfer_out,
++    output logic         invalid,
++    output logic         inexact,
++    output logic         rounded_up,
++    output logic         overflow,
++    output logic         underflow,
++    output logic         denormal
++);
++
++function automatic logic round_inc(input logic [1:0] rc, input logic sign, input logic lsb,
++                                   input logic g, input logic st);
++    case (rc)
++        2'b00: return g && (st || lsb);
++        2'b01: return sign && (g || st);
++        2'b10: return !sign && (g || st);
++        default: return 1'b0;
++    endcase
++endfunction
++
++// an IEEE m32 or m64 in the register format
++function automatic x87_reg_t from_ieee(input logic [63:0] raw, input logic m64);
++    x87_reg_t v;
++    logic [10:0] e;
++    logic [51:0] f;
++    logic [5:0]  lz;
++    logic        emax;
++    v = '0;
++    if (m64) begin
++        v.sign = raw[63];
++        e = raw[62:52];
++        f = raw[51:0];
++        emax = (e == 11'h7ff);
++    end else begin
++        v.sign = raw[31];
++        e = {3'b000, raw[30:23]};
++        f = {raw[22:0], 29'h0};
++        emax = (e == 11'h0ff);
++    end
++    if (e == 11'h0) begin
++        if (f == 52'h0) begin
++            v.class_id = X87_ZERO;
++        end else begin
++            // (a denormal: normal in the extended range)
++            lz = 6'd0;
++            for (int i = 0; i <= 51; i++)
++                if (f[i]) lz = 6'(51 - i);
++            v.sig = {1'b0, f} << (lz + 6'd1);
++            v.exp = m64 ? 15'(16383 - 1022 - 1 - lz) : 15'(16383 - 126 - 1 - lz);
++            v.class_id = X87_NORMAL;
++        end
++    end else if (emax) begin
++        v.exp = 15'h7fff;
++        v.sig = {1'b1, f};
++        v.class_id = (f == 52'h0) ? X87_INFINITY : X87_NAN;
++    end else begin
++        v.exp = m64 ? 15'(e - 11'd1023 + 15'd16383) : 15'(e - 11'd127 + 15'd16383);
++        v.sig = {1'b1, f};
++        v.class_id = X87_NORMAL;
++    end
++    return v;
++endfunction
++
++always_ff @(posedge clk) begin
++    done <= go;
++    if (go) begin
++        commit <= X87_COMMIT_TRANSFER;
++        result <= a;
++        transfer_out <= 64'h0;
++        invalid <= 1'b0;
++        inexact <= 1'b0;
++        rounded_up <= 1'b0;
++        overflow <= 1'b0;
++        underflow <= 1'b0;
++        denormal <= 1'b0;
++        case (op)
++            X87_CONVERT_FLD_M32, X87_CONVERT_FLD_M64: begin
++                logic m64;
++                x87_reg_t v;
++                m64 = (op == X87_CONVERT_FLD_M64);
++                v = from_ieee(transfer_in, m64);
++                commit <= X87_COMMIT_PUSH;
++                denormal <= m64 ? ((transfer_in[62:52] == 11'h0) && (transfer_in[51:0] != 52'h0))
++                                : ((transfer_in[30:23] == 8'h0) && (transfer_in[22:0] != 23'h0));
++                if ((v.class_id == X87_NAN) && !v.sig[51]) begin
++                    invalid <= 1'b1;
++                    v.sig[51] = 1'b1;
++                end
++                result <= v;
++            end
++            X87_CONVERT_FILD: begin
++                logic signed [63:0] n;
++                case (integer_size)
++                    2'd0: n = {{48{transfer_in[15]}}, transfer_in[15:0]};
++                    2'd1: n = {{32{transfer_in[31]}}, transfer_in[31:0]};
++                    default: n = transfer_in;
++                endcase
++                commit <= X87_COMMIT_PUSH;
++                result <= x87_from_i64(n);
++            end
++            X87_CONVERT_FST_M32, X87_CONVERT_FST_M64: begin
++                logic m64, g, st, inc, tiny;
++                logic [55:0] w;
++                logic signed [16:0] e, te;
++                logic [53:0] r;
++                logic [10:0] emaxv;
++                m64 = (op == X87_CONVERT_FST_M64);
++                case (a.class_id)
++                    X87_ZERO:     transfer_out <= m64 ? {a.sign, 63'h0} : {32'h0, a.sign, 31'h0};
++                    X87_INFINITY: transfer_out <= m64 ? {a.sign, 11'h7ff, 52'h0}
++                                                      : {32'h0, a.sign, 8'hff, 23'h0};
++                    X87_NAN: begin
++                        transfer_out <= m64 ? {a.sign, 11'h7ff, 1'b1, a.sig[50:0]}
++                                            : {32'h0, a.sign, 8'hff, 1'b1, a.sig[50:29]};
++                        invalid <= !a.sig[51];
++                    end
++                    X87_EMPTY: begin
++                        transfer_out <= m64 ? 64'hfff8_0000_0000_0000 : 64'h0000_0000_ffc0_0000;
++                        invalid <= 1'b1;
++                    end
++                    default: begin
++                        w = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
++                        e = (a.class_id == X87_DENORMAL) ? 17'sd1 : $signed({2'b00, a.exp});
++                        te = e - 17'sd16383 + (m64 ? 17'sd1023 : 17'sd127);
++                        tiny = te <= 17'sd0;
++                        if (tiny)
++                            w = denormalize56(w, te);
++                        if (m64) begin
++                            r = {1'b0, w[55:3]};
++                            g = w[2];
++                            st = |w[1:0];
++                        end else begin
++                            r = {30'h0, w[55:32]};
++                            g = w[31];
++                            st = |w[30:0];
++                        end
++                        inc = round_inc(rounding_mode, a.sign, r[0], g, st);
++                        r = r + {53'h0, inc};
++                        inexact <= g || st;
++                        rounded_up <= inc;
++                        underflow <= tiny && (g || st);
++                        emaxv = m64 ? 11'h7ff : 11'h0ff;
++                        if (tiny) begin
++                            // (a denormal, the smallest normal when the rounding
++                            // carried, or a zero)
++                            if (m64)
++                                transfer_out <= {a.sign, 10'h0, r[52], r[51:0]};
++                            else
++                                transfer_out <= {32'h0, a.sign, 7'h0, r[23], r[22:0]};
++                        end else begin
++                            if (m64 ? r[53] : r[24]) begin
++                                r = r >> 1;
++                                te = te + 17'sd1;
++                            end
++                            if (te >= $signed({6'h0, emaxv})) begin
++                                logic to_inf;
++                                to_inf = overflow_to_infinity(a.sign, rounding_mode);
++                                overflow <= 1'b1;
++                                inexact <= 1'b1;
++                                rounded_up <= to_inf;
++                                transfer_out <= m64 ? (to_inf ? {a.sign, 11'h7ff, 52'h0}
++                                                              : {a.sign, 11'h7fe, {52{1'b1}}})
++                                                    : (to_inf ? {32'h0, a.sign, 8'hff, 23'h0}
++                                                              : {32'h0, a.sign, 8'hfe, 23'h7fffff});
++                            end else begin
++                                transfer_out <= m64 ? {a.sign, te[10:0], r[51:0]}
++                                                    : {32'h0, a.sign, te[7:0], r[22:0]};
++                            end
++                        end
++                    end
++                endcase
++            end
++            default: begin                                  // X87_CONVERT_FIST
++                logic [63:0] indef;
++                case (integer_size)
++                    2'd0: indef = 64'h0000_0000_0000_8000;
++                    2'd1: indef = 64'h0000_0000_8000_0000;
++                    default: indef = 64'h8000_0000_0000_0000;
++                endcase
++                if (a.class_id == X87_ZERO) begin
++                    transfer_out <= 64'h0;
++                end else if ((a.class_id == X87_NORMAL) || (a.class_id == X87_DENORMAL)) begin
++                    logic [55:0] w;
++                    logic [64:0] mag;
++                    logic signed [16:0] e;
++                    logic g, st, inc, big;
++                    logic [63:0] lim;
++                    logic [6:0] k;
++                    w = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
++                    e = (a.class_id == X87_DENORMAL) ? -17'sd16382 : $signed({2'b00, a.exp}) - 17'sd16383;
++                    big = 1'b0;
++                    if (e >= 17'sd64) begin
++                        big = 1'b1;
++                        mag = 65'h0; g = 1'b0; st = 1'b0;
++                    end else if (e >= 17'sd55) begin
++                        mag = {9'h0, w} << (e - 17'sd55);
++                        g = 1'b0; st = 1'b0;
++                    end else if (e >= 17'sd0) begin
++                        k = 7'(17'sd55 - e);                // fraction bits: 1..55
++                        mag = {9'h0, w >> k};
++                        g = w[k - 7'd1];
++                        st = |(w & ((56'd1 << (k - 7'd1)) - 56'd1));
++                    end else begin
++                        mag = 65'h0;
++                        g = (e == -17'sd1) && w[55];
++                        st = (e == -17'sd1) ? |w[54:0] : |w;
++                    end
++                    inc = round_inc(rounding_mode, a.sign, mag[0], g, st);
++                    mag = mag + {64'h0, inc};
++                    // (the magnitude limit: 2^(n-1) - 1, or 2^(n-1) when negative)
++                    case (integer_size)
++                        2'd0: lim = a.sign ? 64'h8000 : 64'h7fff;
++                        2'd1: lim = a.sign ? 64'h8000_0000 : 64'h7fff_ffff;
++                        default: lim = a.sign ? 64'h8000_0000_0000_0000 : 64'h7fff_ffff_ffff_ffff;
++                    endcase
++                    if (big || mag[64] || (mag[63:0] > lim)) begin
++                        transfer_out <= indef;
++                        invalid <= 1'b1;
++                    end else begin
++                        logic [63:0] v;
++                        v = a.sign ? (~mag[63:0] + 64'd1) : mag[63:0];
++                        case (integer_size)
++                            2'd0: transfer_out <= {48'h0, v[15:0]};
++                            2'd1: transfer_out <= {32'h0, v[31:0]};
++                            default: transfer_out <= v;
++                        endcase
++                        inexact <= g || st;
++                        rounded_up <= inc;
++                    end
++                end else begin
++                    transfer_out <= indef;
++                    invalid <= 1'b1;
++                end
++            end
++        endcase
++    end
++end
++
++endmodule
+diff --git a/x87/x87_p5_misc.sv b/x87/x87_p5_misc.sv
+new file mode 100644
+index 0000000..9ca0d34
+--- /dev/null
++++ b/x87/x87_p5_misc.sv
+@@ -0,0 +1,235 @@
++//
++// x87 P5 single-clock operations
++// Compare, FRNDINT and the transcendental classification (FPU-P5.md 10)
++//
++// The Pentium-like CPU's x87 unit does these here instead of in the 486's
++// executor: the result comes the clock after go, with the executor's commit
++// action, so x87_control takes it as an executor result.
++//
++//   compare   (X87_ARITH_COMPARE) C3/C2/C0 as unordered/less/equal; IE for
++//             an unordered compare (FUCOM: a signaling NaN only); DE for a
++//             denormal operand unless a NaN decides
++//   FRNDINT   (X87_CONVERT_FRNDINT) the value rounded to an integer by the
++//             rounding control, on the 56-bit {sig, G, R, S}; PE, C1 (the
++//             magnitude rounded up), IE for a signaling NaN, DE for a denormal
++//   TRANS     (X87_ARITH_TRANS) the executor's classification for FSIN,
++//             FCOS, FSINCOS, FPTAN (one operand) and FPATAN (trans_atan2):
++//             special and out-of-range operands give their result (commit
++//             REPLACE_ST0), finite ones no commit (x87_control runs the
++//             program)
++//
++module x87_p5_misc
++    import x87_pkg::*, x87_ucode_pkg::*;
++(
++    input  logic         clk,
++    input  logic         go,
++    input  x87_exec_op_t op,
++    input  x87_reg_t     a,
++    input  x87_reg_t     b,
++    input  logic   [1:0] rounding_mode,
++    input  logic         quiet_compare,
++    input  logic         trans_cosine,
++    input  logic         trans_atan2,
++    output logic         done,
++    output logic   [2:0] commit,
++    output x87_reg_t     result,
++    output logic         invalid,
++    output logic         inexact,
++    output logic         rounded_up,
++    output logic         denormal,
++    output logic         range_incomplete,
++    output logic         unordered,
++    output logic         less,
++    output logic         equal
++);
++
++function automatic x87_reg_t pi_multiple(input logic sign, input logic [1:0] which);
++    x87_reg_t value;
++    value = '0;
++    value.sign = sign;
++    value.class_id = X87_NORMAL;
++    case (which)
++        2'd0: begin value.exp = 15'h3ffe; value.sig = 53'h1921fb54442d18; end
++        2'd1: begin value.exp = 15'h3fff; value.sig = 53'h1921fb54442d18; end
++        2'd2: begin value.exp = 15'h4000; value.sig = 53'h1921fb54442d18; end
++        default: begin value.exp = 15'h4000; value.sig = 53'h12d97c7f3321d2; end
++    endcase
++    return value;
++endfunction
++
++// |a| against |b|: 0 equal, 1 less, 2 greater (x87_executor magnitude_relation)
++function automatic logic [1:0] magnitude(input x87_reg_t x, input x87_reg_t y);
++    logic [55:0] xe, ye;
++    xe = {x.sig, x.guard_bit, x.round_bit, x.sticky_bit};
++    ye = {y.sig, y.guard_bit, y.round_bit, y.sticky_bit};
++    if ((x.class_id == X87_INFINITY) && (y.class_id != X87_INFINITY)) return 2'd2;
++    if ((x.class_id != X87_INFINITY) && (y.class_id == X87_INFINITY)) return 2'd1;
++    if ((x.class_id == X87_ZERO) && (y.class_id == X87_ZERO)) return 2'd0;
++    if (x.exp < y.exp) return 2'd1;
++    if (x.exp > y.exp) return 2'd2;
++    if (xe < ye) return 2'd1;
++    if (xe > ye) return 2'd2;
++    return 2'd0;
++endfunction
++
++always_ff @(posedge clk) begin
++    done <= go;
++    if (go) begin
++        logic a_nan, b_nan;
++        a_nan = a.class_id == X87_NAN;
++        b_nan = b.class_id == X87_NAN;
++        commit <= X87_COMMIT_NONE;
++        result <= a;
++        invalid <= 1'b0;
++        inexact <= 1'b0;
++        rounded_up <= 1'b0;
++        denormal <= 1'b0;
++        range_incomplete <= 1'b0;
++        unordered <= 1'b0;
++        less <= 1'b0;
++        equal <= 1'b0;
++        case (op)
++            X87_ARITH_COMPARE: begin
++                logic [1:0] m;
++                logic un;
++                m = magnitude(a, b);
++                un = a_nan || b_nan || (a.class_id == X87_EMPTY) || (b.class_id == X87_EMPTY);
++                unordered <= un;
++                if (!un) begin
++                    if ((a.class_id == X87_ZERO) && (b.class_id == X87_ZERO))
++                        equal <= 1'b1;
++                    else if (a.sign != b.sign)
++                        less <= a.sign;
++                    else if (m == 2'd0)
++                        equal <= 1'b1;
++                    else
++                        less <= a.sign ? (m == 2'd2) : (m == 2'd1);
++                end
++                invalid <= un && (!quiet_compare || x87_is_snan(a) || x87_is_snan(b));
++                denormal <= ((a.class_id == X87_DENORMAL) || (b.class_id == X87_DENORMAL)) &&
++                            !a_nan && !b_nan;
++            end
++            X87_CONVERT_FRNDINT: begin
++                commit <= X87_COMMIT_REPLACE_ST0;
++                denormal <= a.class_id == X87_DENORMAL;
++                if (a_nan) begin
++                    result <= x87_quiet_nan(a);
++                    invalid <= x87_is_snan(a);
++                end else if ((a.class_id == X87_NORMAL) || (a.class_id == X87_DENORMAL)) begin
++                    logic [55:0] w, fmask, unit, trunc;
++                    logic [56:0] sum;
++                    logic signed [16:0] e;
++                    logic [5:0] k;
++                    logic g, st, inc;
++                    x87_reg_t r;
++                    w = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
++                    e = (a.class_id == X87_DENORMAL) ? -17'sd16382 : $signed({2'b00, a.exp}) - 17'sd16383;
++                    r = '0;
++                    r.sign = a.sign;
++                    if (e >= 17'sd55) begin                     // already an integer
++                        g = 1'b0; st = 1'b0; inc = 1'b0;
++                        r = a;
++                    end else if (e < 17'sd0) begin               // |a| < 1: 0, or 1
++                        g = (e == -17'sd1) && w[55];
++                        st = (e == -17'sd1) ? |w[54:0] : |w;
++                        case (rounding_mode)
++                            2'b00: inc = g && st;
++                            2'b01: inc = a.sign;
++                            2'b10: inc = !a.sign;
++                            default: inc = 1'b0;
++                        endcase
++                        if (inc) begin
++                            r.exp = 15'h3fff;
++                            r.sig = {1'b1, 52'h0};
++                            r.class_id = X87_NORMAL;
++                        end else begin
++                            r.class_id = X87_ZERO;
++                        end
++                    end else begin
++                        k = 6'(17'sd55 - e);                    // fraction bits: 1..55
++                        unit = 56'd1 << k;
++                        fmask = unit - 56'd1;
++                        g = |(w & (unit >> 1));
++                        st = |(w & (fmask >> 1));
++                        case (rounding_mode)
++                            2'b00: inc = g && (st || |(w & unit));
++                            2'b01: inc = a.sign && (g || st);
++                            2'b10: inc = !a.sign && (g || st);
++                            default: inc = 1'b0;
++                        endcase
++                        trunc = w & ~fmask;
++                        sum = {1'b0, trunc} + (inc ? {1'b0, unit} : 57'd0);
++                        r.class_id = X87_NORMAL;
++                        if (sum[56]) begin
++                            r.exp = a.exp + 15'd1;
++                            {r.sig, r.guard_bit, r.round_bit, r.sticky_bit} = {1'b1, 55'h0};
++                        end else begin
++                            r.exp = a.exp;
++                            {r.sig, r.guard_bit, r.round_bit, r.sticky_bit} = sum[55:0];
++                        end
++                    end
++                    result <= r;
++                    inexact <= g || st;
++                    rounded_up <= inc;
++                end
++            end
++            default: begin                                      // X87_ARITH_TRANS
++                logic signed [16:0] ue;
++                logic direct;
++                ue = $signed({2'b00, a.exp}) - 17'sd16383;
++                direct = 1'b1;
++                denormal <= (a.class_id == X87_DENORMAL) ||
++                            (trans_atan2 && (b.class_id == X87_DENORMAL));
++                if (trans_atan2 && (a_nan || b_nan)) begin
++                    result <= a_nan ? x87_quiet_nan(a) : x87_quiet_nan(b);
++                    invalid <= x87_is_snan(a) || x87_is_snan(b);
++                end else if (trans_atan2 && ((a.class_id == X87_EMPTY) || (b.class_id == X87_EMPTY))) begin
++                    result <= x87_indefinite();
++                    invalid <= 1'b1;
++                end else if (trans_atan2 && (a.class_id == X87_ZERO)) begin
++                    if (b.sign) begin
++                        inexact <= 1'b1;
++                        result <= pi_multiple(a.sign, 2'd2);
++                    end else
++                        result <= x87_zero(a.sign);
++                end else if (trans_atan2 && (b.class_id == X87_ZERO)) begin
++                    inexact <= 1'b1;
++                    result <= pi_multiple(a.sign, 2'd1);
++                end else if (trans_atan2 && (a.class_id == X87_INFINITY) && (b.class_id == X87_INFINITY)) begin
++                    inexact <= 1'b1;
++                    result <= pi_multiple(a.sign, b.sign ? 2'd3 : 2'd0);
++                end else if (trans_atan2 && (a.class_id == X87_INFINITY)) begin
++                    inexact <= 1'b1;
++                    result <= pi_multiple(a.sign, 2'd1);
++                end else if (trans_atan2 && (b.class_id == X87_INFINITY)) begin
++                    if (b.sign) begin
++                        inexact <= 1'b1;
++                        result <= pi_multiple(a.sign, 2'd2);
++                    end else
++                        result <= x87_zero(a.sign);
++                end else if (trans_atan2) begin
++                    direct = 1'b0;
++                end else if (a_nan) begin
++                    result <= x87_quiet_nan(a);
++                    invalid <= x87_is_snan(a);
++                end else if ((a.class_id == X87_INFINITY) || (a.class_id == X87_EMPTY)) begin
++                    result <= x87_indefinite();
++                    invalid <= 1'b1;
++                end else if (a.class_id == X87_ZERO) begin
++                    result <= trans_cosine ? x87_one() : a;
++                end else if (ue >= 17'sd63) begin
++                    result <= a;
++                    range_incomplete <= 1'b1;
++                end else if (ue <= -17'sd27) begin
++                    result <= trans_cosine ? x87_one() : a;
++                    inexact <= 1'b1;
++                end else begin
++                    direct = 1'b0;
++                end
++                commit <= direct ? X87_COMMIT_REPLACE_ST0 : X87_COMMIT_NONE;
++            end
++        endcase
++    end
++end
++
++endmodule
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 4f98e89..6d9bac0 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -17,8 +17,10 @@
+ // gives its result at E0, as the executor's classification does (x87_pkg
+ // x87_nan_result, IE for a signaling NaN; infinity minus infinity and zero
+ // times infinity the indefinite value with IE; an infinity otherwise passes
+-// through), carried to the output at the same latency. (Denormal operands:
+-// the caller keeps them for now, FPU-P5.md 10.4.) A zero product is exact, with the XOR of
++// through), carried to the output at the same latency. A denormal operand
++// (its value 0.sig x 2^(1-16383)) aligns with exponent 1 in an add and goes
++// into a multiply normalized (exponent 1 - leading zeros), as the executor's
++// ax_* and nx_* operands; DE unless a NaN operand decides. A zero product is exact, with the XOR of
+ // the signs; 0 + x is x rounded to the precision, as the microprogram does
+ // (the zero aligns to nothing); 0 + 0 keeps a common sign, else +0 (-0
+ // when rounding down). The exponent is unbounded until E2, which handles
+@@ -51,7 +53,8 @@ module x87_p5_pipe
+     output logic          rounded_up,
+     output logic          overflow,
+     output logic          underflow,
+-    output logic          invalid
++    output logic          invalid,
++    output logic          denormal
+ );
+ 
+ localparam logic [1:0] OP_ADD = 2'd0, OP_SUB = 2'd1, OP_MUL = 2'd2;
+@@ -95,6 +98,18 @@ endfunction
+ logic [55:0] sig_a, sig_b;
+ assign sig_a = {a.sig, a.guard_bit, a.round_bit, a.sticky_bit};
+ assign sig_b = {b.sig, b.guard_bit, b.round_bit, b.sticky_bit};
++// denormal operands: the add's exponent (1), the multiply's normalized
++// significand and exponent
++wire         a_den = a.class_id == X87_DENORMAL;
++wire         b_den = b.class_id == X87_DENORMAL;
++wire  [14:0] ax_a = a_den ? 15'd1 : a.exp;
++wire  [14:0] ax_b = b_den ? 15'd1 : b.exp;
++wire   [5:0] lz_a = x87_leading_zeros(a.sig);
++wire   [5:0] lz_b = x87_leading_zeros(b.sig);
++wire  [55:0] msig_a = a_den ? sig_a << lz_a : sig_a;
++wire  [55:0] msig_b = b_den ? sig_b << lz_b : sig_b;
++wire signed [16:0] mx_a = a_den ? 17'sd1 - 17'(lz_a) : $signed({2'b00, a.exp});
++wire signed [16:0] mx_b = b_den ? 17'sd1 - 17'(lz_b) : $signed({2'b00, b.exp});
+ 
+ // add/subtract: order by magnitude and align. Both alignments are made at
+ // once, each straight from the inputs (b to a's exponent, and a to b's),
+@@ -120,19 +135,19 @@ endfunction
+ logic [55:0] e0_big, e0_aligned;
+ logic [14:0] e0_exp;               // (the larger operand's: a normal's, or 0)
+ logic        e0_sign, e0_small_sign, e0_b_sign;
+-wire  [55:0] e0_b_to_a = align_to(sig_b, a.exp - b.exp);
+-wire  [55:0] e0_a_to_b = align_to(sig_a, b.exp - a.exp);
++wire  [55:0] e0_b_to_a = align_to(sig_b, ax_a - ax_b);
++wire  [55:0] e0_a_to_b = align_to(sig_a, ax_b - ax_a);
+ wire         e0_a_small = a_smaller(a, b);
+ always_comb begin
+     e0_b_sign = b.sign ^ (op == OP_SUB);
+     if (!e0_a_small) begin
+         e0_big = sig_a;  e0_aligned = e0_b_to_a;
+         e0_sign = a.sign;  e0_small_sign = e0_b_sign;
+-        e0_exp = a.exp;
++        e0_exp = ax_a;
+     end else begin
+         e0_big = sig_b;  e0_aligned = e0_a_to_b;
+         e0_sign = e0_b_sign;  e0_small_sign = a.sign;
+-        e0_exp = b.exp;
++        e0_exp = ax_b;
+     end
+ end
+ // NaN and infinity operands: the result now (x87_executor X87_CLASSIFY_ADDSUB
+@@ -190,15 +205,15 @@ always_comb begin
+     logic [51:0] p11_core;
+     logic [29:0] p01_tail, p10_tail, p11_cross;
+     logic  [5:0] p11_top;
+-    p00 = sig_a[26:0] * sig_b[26:0];
+-    p01_core = sig_a[26:0] * sig_b[52:27];
+-    p10_core = sig_a[52:27] * sig_b[26:0];
+-    p11_core = sig_a[52:27] * sig_b[52:27];
+-    p01_tail = mul_27x3(sig_a[26:0], sig_b[55:53]);
+-    p10_tail = mul_27x3(sig_b[26:0], sig_a[55:53]);
+-    p11_cross = mul_27x3({1'b0, sig_a[52:27]}, sig_b[55:53]) +
+-                mul_27x3({1'b0, sig_b[52:27]}, sig_a[55:53]);
+-    p11_top = 6'(mul_27x3({24'd0, sig_a[55:53]}, sig_b[55:53]));
++    p00 = msig_a[26:0] * msig_b[26:0];
++    p01_core = msig_a[26:0] * msig_b[52:27];
++    p10_core = msig_a[52:27] * msig_b[26:0];
++    p11_core = msig_a[52:27] * msig_b[52:27];
++    p01_tail = mul_27x3(msig_a[26:0], msig_b[55:53]);
++    p10_tail = mul_27x3(msig_b[26:0], msig_a[55:53]);
++    p11_cross = mul_27x3({1'b0, msig_a[52:27]}, msig_b[55:53]) +
++                mul_27x3({1'b0, msig_b[52:27]}, msig_a[55:53]);
++    p11_top = 6'(mul_27x3({24'd0, msig_a[55:53]}, msig_b[55:53]));
+     p01 = {3'd0, p01_core} + {p01_tail, 26'd0};
+     p10 = {3'd0, p10_core} + {p10_tail, 26'd0};
+     p11 = {6'd0, p11_core} + {2'd0, p11_cross, 26'd0} + {p11_top, 52'd0};
+@@ -210,6 +225,7 @@ end
+ logic          e1_valid, e1_mul;
+ logic          e1_zres, e1_zsign;       // the result is this zero (a zero product, 0 + 0)
+ logic          e1_spec, e1_spec_inv;    // the result is e1_spec_val (a NaN or infinity operand)
++logic          e1_den, e2_den;          // DE (a denormal operand, no NaN)
+ x87_reg_t      e1_spec_val;
+ logic [TW-1:0] e1_tag;
+ logic    [1:0] e1_pc, e1_rc;
+@@ -353,13 +369,14 @@ always_ff @(posedge clk) begin
+         e1_zsign <= (a.sign == e0_b_sign) ? a.sign : (rounding_mode == 2'b01);
+     end
+     e1_spec <= e0_spec;
++    e1_den <= (a_den || b_den) && (a.class_id != X87_NAN) && (b.class_id != X87_NAN);
+     e1_spec_inv <= e0_spec_inv;
+     e1_spec_val <= e0_spec_val;
+     e1_tag <= tag_in;
+     e1_pc <= precision_control;
+     e1_rc <= rounding_mode;
+     if (op == OP_MUL) begin
+-        e1_exp <= {2'b00, a.exp} + {2'b00, b.exp} - 17'sh3fff;
++        e1_exp <= mx_a + mx_b - 17'sh3fff;
+         e1_sign <= a.sign ^ b.sign;
+     end else begin
+         e1_exp <= {2'b00, e0_exp};
+@@ -381,6 +398,7 @@ always_ff @(posedge clk) begin
+     e2_zres <= e1_zres;
+     e2_zsign <= e1_zsign;
+     e2_spec <= e1_spec;
++    e2_den <= e1_den;
+     e2_spec_inv <= e1_spec_inv;
+     e2_spec_val <= e1_spec_val;
+     e2_tag <= e1_tag;
+@@ -398,6 +416,7 @@ always_ff @(posedge clk) begin
+     // E2 -> out
+     tag_out <= e2_tag;
+     invalid <= e2_spec && e2_spec_inv;
++    denormal <= e2_den;
+     if (e2_spec) begin
+         result <= e2_spec_val;
+         inexact <= 1'b0;

@@ -1,0 +1,574 @@
+x87: FSCALE rounded as the 387, FXTRACT without a barrel shifter.
+
+FSCALE gives a denormal or the masked overflow response with UE/OE/PE/C1
+instead of flushing to zero or infinity with no flags. The P5 runs it in
+x87_p5_pipe as a new scale operation (a x 2^n, one rounding to 53 bits);
+special ST(1) values go into the same multiply (NaN, +infinity as
+themselves, -infinity as +0). The 486 keeps its exact path for results
+in range and multiplies in its executor otherwise (ST(0) pre-scaled
+against 2^16383 or 2^-16382; a denormal ST(0) with an ST(1) above 16383
+is left short). Both CPUs: DE for denormal operands, C1 from rounding,
+a NaN ST(1) gives the NaN.
+
+FXTRACT of a denormal normalizes a bit a clock in FSCALE's shift register
+instead of a leading-zero count and a 53-bit shifter.
+
+Host reference: op 20 FSCALE (pipe unit), exact on 28k vectors.
+P5 x87_unit OOC 20,795 -> 20,490 LUTs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index 149b74e..1f75885 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -54,12 +54,13 @@ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) exec (
+ // ---- x87_p5_pipe ----
+ logic         pp_go = 1'b0;
+ logic   [1:0] pp_op;
++logic signed [16:0] pp_scale = 17'sd0;
+ logic         pp_valid, pp_tag;
+ x87_reg_t     pp_result;
+ logic         pp_inx, pp_rup, pp_ovf, pp_unf, pp_inv, pp_den;
+ 
+ x87_p5_pipe #(.TW(1)) pipe (
+-    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .a(opa), .b(opb),
++    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .scale_n(pp_scale), .a(opa), .b(opb),
+     .precision_control(pc), .rounding_mode(rc), .tag_in(1'b0),
+     .valid(pp_valid), .tag_out(pp_tag), .result(pp_result),
+     .inexact(pp_inx), .rounded_up(pp_rup), .overflow(pp_ovf),
+@@ -148,7 +149,7 @@ initial begin
+     logic [15:0] exp_sw;
+     logic [9:0] got_f, exp_f;      // {C3, C2, C0, C1, PE, UE, OE, ZE, DE, IE}
+     integer total, taken, bad, bad_res, bad_flag[0:9], skipped, shown, cycles;
+-    integer bad_op[0:19], n_op[0:19];
++    integer bad_op[0:20], n_op[0:20];
+     string fname[0:9];
+     fname[0] = "IE"; fname[1] = "DE"; fname[2] = "ZE"; fname[3] = "OE";
+     fname[4] = "UE"; fname[5] = "PE"; fname[6] = "C1";
+@@ -160,7 +161,7 @@ initial begin
+     if (fd == 0) $fatal(1, "cannot open %s", path);
+     total = 0; taken = 0; bad = 0; bad_res = 0; skipped = 0; shown = 0;
+     for (int i = 0; i < 10; i++) bad_flag[i] = 0;
+-    for (int i = 0; i < 20; i++) begin bad_op[i] = 0; n_op[i] = 0; end
++    for (int i = 0; i < 21; i++) begin bad_op[i] = 0; n_op[i] = 0; end
+     repeat (4) @(negedge clk);
+     reset = 1'b0;
+     @(negedge clk);
+@@ -174,12 +175,12 @@ initial begin
+         opa = x87_from_m80(a);
+         opb = x87_from_m80(b);
+         if (((unit == 0) && ((op == 5) || (op == 6) || (op >= 17))) ||
+-            ((unit == 5) && (op < 10)) ||
+-            ((unit == 1) && ((op > 2) || !pipe_takes(opa) || !pipe_takes(opb))) ||
++            ((unit == 5) && ((op < 10) || (op == 20))) ||
++            ((unit == 1) && (((op > 2) && (op != 20)) || !pipe_takes(opa) || !pipe_takes(opb))) ||
+             ((unit == 2) && (((op != 3) && (op != 4)) || !div_takes(opa, opb))) ||
+             ((unit == 3) && ((op < 5) || (op > 6))) ||
+             ((unit == 4) && ((op < 7) || (op > 9))) ||
+-            ((unit != 0) && (unit != 5) && (op >= 17))) begin
++            ((unit != 0) && (unit != 5) && (op >= 17) && !((unit == 1) && (op == 20)))) begin
+             skipped++;
+             continue;
+         end
+@@ -229,14 +230,32 @@ initial begin
+                               (op == 12) ? {48'h0, ex_tout[15:0]} :
+                               (op == 13) ? {32'h0, ex_tout[31:0]} : ex_tout};
+         end else if (unit == 1) begin
++            logic fs_de;
+             pp_op = op[1:0];
++            fs_de = 1'b0;
++            if (op == 20) begin
++                // (as x87_control's FSCALE: ST1 special or below 1, or
++                // trunc(ST1) within +-33024; 53-bit precision)
++                pp_op = 2'd3;
++                pc = 2'b11;
++                pp_scale = 17'sd0;
++                fs_de = (opb.class_id == X87_DENORMAL) && (opa.class_id != X87_NAN);
++                if ((opb.class_id == X87_NORMAL) && (opb.exp >= 15'd16383)) begin
++                    longint t;
++                    t = (opb.exp > 15'd16413) ? 33024 : longint'({11'b0, opb.sig} >> (16435 - opb.exp));
++                    if (t > 33024) t = 33024;
++                    pp_scale = opb.sign ? -17'(t) : 17'(t);
++                end
++                if ((opb.class_id == X87_INFINITY) && opb.sign) opb = x87_zero(1'b0);
++                else if ((opb.class_id != X87_NAN) && (opb.class_id != X87_INFINITY)) opb = x87_one();
++            end
+             pp_go = 1'b1;
+             @(negedge clk);
+             pp_go = 1'b0;
+             while (!pp_valid) @(posedge clk);
+             @(negedge clk);
+             got = x87_to_m80(pp_result);
+-            got_f = {3'b000, pp_rup && pp_inx, pp_inx, pp_unf, pp_ovf, 1'b0, pp_den, pp_inv};
++            got_f = {3'b000, pp_rup && pp_inx, pp_inx, pp_unf, pp_ovf, 1'b0, pp_den || fs_de, pp_inv};
+         end else if (unit == 5) begin
+             ex_tin = a[63:0];
+             cv_isize = ((op == 12) || (op == 17)) ? 2'd0 : ((op == 13) || (op == 18)) ? 2'd1 : 2'd2;
+@@ -306,7 +325,7 @@ initial begin
+                           9: opname = "frndint"; 10: opname = "fst32"; 11: opname = "fst64";
+                           12: opname = "fist16"; 13: opname = "fist32"; 14: opname = "fist64";
+                           15: opname = "fld32"; 16: opname = "fld64"; 17: opname = "fild16";
+-                          18: opname = "fild32"; default: opname = "fild64"; endcase
++                          18: opname = "fild32"; 19: opname = "fild64"; default: opname = "fscale"; endcase
+                 $display("MISMATCH %0d %s pc=%0d rc=%0d %s%s a=%h b=%h got=%h exp=%h flags got=%b exp=%b (C3 C2 C0 C1 PE UE OE ZE DE IE)",
+                          total, opname, pc, rc, cls(opa), cls(opb), a, b, got, exp_r, got_f, exp_f);
+             end
+@@ -323,8 +342,8 @@ initial begin
+              bad_op[7], n_op[7], bad_op[8], n_op[8], bad_op[9], n_op[9], bad_op[10], n_op[10],
+              bad_op[11], n_op[11], bad_op[12], n_op[12], bad_op[13], n_op[13], bad_op[14], n_op[14],
+              bad_op[15], n_op[15], bad_op[16], n_op[16]);
+-    $display("BY OP fild16 %0d/%0d fild32 %0d/%0d fild64 %0d/%0d",
+-             bad_op[17], n_op[17], bad_op[18], n_op[18], bad_op[19], n_op[19]);
++    $display("BY OP fild16 %0d/%0d fild32 %0d/%0d fild64 %0d/%0d fscale %0d/%0d",
++             bad_op[17], n_op[17], bad_op[18], n_op[18], bad_op[19], n_op[19], bad_op[20], n_op[20]);
+     $finish;
+ end
+ 
+diff --git a/tests/x87_ref_gen.cpp b/tests/x87_ref_gen.cpp
+index 1b8d7a4..18fc9ca 100644
+--- a/tests/x87_ref_gen.cpp
++++ b/tests/x87_ref_gen.cpp
+@@ -9,7 +9,8 @@
+ // 10 FST m32, 11 FST m64 (RESULT the stored bits, zero-extended), 12-14
+ // FIST m16, m32, m64 (likewise), 15 FLD m32, 16 FLD m64, 17-19 FILD m16, m32,
+ // m64 (A's low bits the memory operand; FILD m64's integers have at most 53
+-// significant bits, as many as z486 holds); PCRC the precision control (bits 3:2, as the
++// significant bits, as many as z486 holds), 20 FSCALE (ST0 = A, ST1 = B;
++// see fscale_ref); PCRC the precision control (bits 3:2, as the
+ // control word's 9:8) and rounding control (bits 1:0, as 11:10); A, B and
+ // RESULT 80-bit extended values; SW the status word after the operation
+ // (exceptions all masked: IE 0, DE 1, ZE 2, OE 3, UE 4, PE 5, C1 9; for
+@@ -237,11 +238,52 @@ static void compute2(int op, unsigned pcrc, ext80 &a, const ext80 &b,
+     if (op >= 10 && op <= 14) { res.sig = m; res.se = 0; }
+ }
+ 
++// FSCALE as z486 computes it: ST0 x 2^trunc(ST1), rounded once to 53 bits
++// (FSCALE ignores the precision control; z486's registers hold 53). The
++// host's FSCALE is exact while its result is normal, so: FSCALE by k to a
++// normal value, then FMUL by 2^m (precision 53) for the one rounding, with
++// k + m = trunc(ST1) (m within the normal range: past it the result
++// overflows or underflows completely either way). Special operands, and an
++// ST1 below 1 in magnitude, are the host's FSCALE as it is (exact).
++static void fscale_ref(unsigned pcrc, const ext80 &a, const ext80 &b,
++                       ext80 &res, uint16_t &sw) {
++    unsigned rc = pcrc & 3;
++    uint16_t cw = (0x037f & ~0x0f00) | (2 << 8) | (rc << 10);
++    ext80 aa = a, bb = b;
++    unsigned ea = a.se & 0x7fff, eb = b.se & 0x7fff;
++    bool a_fin = (ea != 0x7fff) && a.sig != 0;
++    bool b_big = (eb != 0x7fff) && eb >= 0x3fff && (b.sig >> 63);
++    if (!a_fin || !b_big) {
++        asm volatile("fninit\n\tfldcw %3\n\tfldt %2\n\tfldt %1\n\tfnclex\n\t"
++                     "fscale\n\tfnstsw %%ax\n\tfstpt %0\n\tfstp %%st(0)"
++                     : "=m"(res), "+m"(aa), "+m"(bb), "+m"(cw), "=a"(sw) : : "memory");
++        return;
++    }
++    long n;
++    if (eb > 0x3fff + 30) n = 33024;
++    else n = (long)(b.sig >> (63 - (eb - 0x3fff)));
++    if (n > 33024) n = 33024;
++    if (b.se & 0x8000) n = -n;
++    long ex = ea ? (long)ea : 1 - (long)__builtin_clzll(a.sig);    // a's normalized exponent
++    long k = n;
++    if (k < 1 - ex) k = 1 - ex;
++    if (k > 0x7ffe - ex) k = 0x7ffe - ex;
++    long m = n - k;
++    if (m < -16382) m = -16382;
++    if (m > 16383) m = 16383;
++    int32_t k32 = (int32_t)k;
++    ext80 pm; pm.sig = 1ull << 63; pm.se = 0x3fff + m;
++    asm volatile("fninit\n\tfldcw %4\n\tfildl %2\n\tfldt %1\n\tfnclex\n\t"
++                 "fscale\n\tfstp %%st(1)\n\tfldt %3\n\tfmulp\n\t"
++                 "fnstsw %%ax\n\tfstpt %0"
++                 : "=m"(res), "+m"(aa), "+m"(k32), "+m"(pm), "+m"(cw), "=a"(sw) : : "memory");
++}
++
+ int main(int argc, char **argv) {
+     long n = argc > 1 ? atol(argv[1]) : 20000;
+     rng.seed(argc > 2 ? strtoull(argv[2], nullptr, 0) : 1);
+     for (long i = 0; i < n; i++) {
+-        int op = r64() % 20;
++        int op = r64() % 21;
+         unsigned pc = (unsigned[]){0, 2, 3}[r64() % 3];
+         unsigned pcrc = (pc << 2) | (r64() & 3);
+         ext80 a = operand(), b = related(a), res;
+@@ -264,7 +306,14 @@ int main(int argc, char **argv) {
+             }
+         }
+         if (op == 15 || op == 16) { a.sig = mem_value(op == 16); a.se = 0; }
+-        if (op >= 17) {                                    // (integers, both signs, all sizes)
++        if (op == 20 && r64() % 4) {                      // (ST1: scale factors of all sizes)
++            static const long mags[] = {3, 70, 1100, 16400, 16500, 33000, 40000, 1000000};
++            long n = (long)(r64() % mags[r64() % 8]);
++            long double v = (long double)n + (long double)(r64() % 4) * 0.25L;
++            if (r64() & 1) v = -v;
++            memcpy(&b, &v, 10);
++        }
++        if (op >= 17 && op <= 19) {                        // (integers, both signs, all sizes)
+             int bits = (int[]){16, 32, 53}[op - 17];
+             int64_t n = (int64_t)(r64() >> (64 - (1 + r64() % bits)));
+             if (r64() & 1) n = -n;
+@@ -272,7 +321,8 @@ int main(int argc, char **argv) {
+             a.sig = (uint64_t)n & (op == 17 ? 0xffffull : op == 18 ? 0xffffffffull : ~0ull);
+             a.se = 0;
+         }
+-        if (op >= 7) compute2(op, pcrc, a, b, res, sw);
++        if (op == 20) fscale_ref(pcrc, a, b, res, sw);
++        else if (op >= 7) compute2(op, pcrc, a, b, res, sw);
+         else compute(op, pcrc, a, b, res, sw);
+         printf("%d %x %04x%016llx %04x%016llx %04x%016llx %04x\n", op, pcrc,
+                a.se, (unsigned long long)a.sig, b.se, (unsigned long long)b.sig,
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 2ab2d3e..997763f 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -318,7 +318,8 @@ logic [2:0]   fxtract_exp_index;
+ typedef enum logic [1:0] {
+     FSCALE_IDLE,
+     FSCALE_SHIFT,
+-    FSCALE_APPLY
++    FSCALE_APPLY,
++    FXTRACT_NORM                    // FXTRACT of a denormal: its significand normalized, a bit a clock
+ } fscale_phase_t;
+ fscale_phase_t fscale_phase;
+ x87_reg_t      fscale_value;
+@@ -326,6 +327,15 @@ logic   [52:0] fscale_shift;
+ logic    [5:0] fscale_shift_count;
+ logic          fscale_sign;
+ logic signed [31:0] fscale_delta;
++logic          fscale_mul;                 // FAST: FSCALE runs as the pipe's scale (op 3)
++logic signed [16:0] fscale_n;
++// (FAST: trunc(ST1) within +-33024, past which every finite ST0 overflows or
++// underflows all the same)
++function automatic logic signed [16:0] fscale_clamp(input logic signed [31:0] d);
++    if (d > 32'sd33024) return 17'sd33024;
++    if (d < -32'sd33024) return -17'sd33024;
++    return d[16:0];
++endfunction
+ typedef enum logic [3:0] {
+     LOGEXP_IDLE,
+     LOGEXP_ARGUMENT_SHIFT,
+@@ -1567,6 +1577,7 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     // (the unit's arithmetic, or the slow engine's through the shim, tagged 1)
+     .go((p5_issue && ((p5h_kind == PK_ARITH) || (p5h_kind == PK_MARITH)) && !p5h_isdiv) || shim_pipe_take),
+     .op(shim_pipe_take ? shim_op : p5h_op),
++    .scale_n(fscale_n),
+     .a(shim_pipe_take ? arith_operand_a :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+     .b(shim_pipe_take ? arith_operand_b :
+@@ -1971,7 +1982,7 @@ wire [1:0] executor_rounding_mode = poly_internal ? 2'b00 : control_word[11:10];
+ assign shim_rc = executor_rounding_mode;
+ // (the precision: 64 bits for the transcendental programs' internal steps,
+ // the control word's for the rest)
+-assign shim_pc = poly_internal ? 2'b11 : control_word[9:8];
++assign shim_pc = (poly_internal || fscale_mul) ? 2'b11 : control_word[9:8];
+ 
+ // (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
+ // (the 486's executor; the P5 build has none: every operation runs in a P5
+@@ -2051,7 +2062,8 @@ assign shim_pipe_take = shim_take && shim_is_pipe;
+ assign shim_div_take  = shim_take && shim_is_div;
+ assign shim_misc_take = shim_take && shim_is_misc;
+ assign shim_cvt_take  = shim_take && shim_is_cvt;
+-assign shim_op = (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
++assign shim_op = fscale_mul ? 2'd3 :
++                 (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
+                  (v2_exec_op_port == X87_ARITH_SUB) ? 2'd1 : 2'd0;
+ logic  [2:0] shim_src;                 // the last operation's: 0 executor, 1 pipe, 2 divider,
+                                        //   3 misc, 4 conversions
+@@ -2349,6 +2361,8 @@ always_ff @(posedge clk) begin
+         fscale_shift_count <= '0;
+         fscale_sign <= 1'b0;
+         fscale_delta <= '0;
++        fscale_mul <= 1'b0;
++        fscale_n <= '0;
+         logexp_phase <= LOGEXP_IDLE;
+         logexp_fyl2x <= 1'b0;
+         logexp_input <= x87_empty();
+@@ -3033,21 +3047,93 @@ always_ff @(posedge clk) begin
+                               :  $signed({1'b0, fscale_shift[31:1]});
+                 fscale_phase <= FSCALE_APPLY;
+             end
++        end else if (fscale_phase == FXTRACT_NORM) begin
++            if (fscale_shift[52]) begin
++                // the pushed significand (ST0 now), then the exponent
++                // -16382 - shifts through FILD into the old ST0's slot
++                result_write_index <= top;
++                result_write_raw <= {fscale_sign, 15'h3fff, fscale_shift, 11'h0};
++                result_write_pending <= 1'b1;
++                fxtract_exp_pending <= 1'b1;
++                v2_exec_op <= X87_CONVERT_FILD;
++                v2_exec_owner <= EXEC_LOAD;
++                v2_exec_size <= 2'd0;                  // 16-bit integer
++                v2_exec_transfer <= {48'h0, 16'(-16'sd16382 - $signed({10'b0, fscale_shift_count}))};
++                v2_exec_pending <= 1'b1;
++                fscale_phase <= FSCALE_IDLE;
++            end else begin
++                fscale_shift <= {fscale_shift[51:0], 1'b0};
++                fscale_shift_count <= fscale_shift_count + 6'd1;
++            end
++        end else if (FAST && (fscale_phase == FSCALE_APPLY)) begin
++            arith_operand_a <= fscale_value;
++            arith_operand_b <= x87_one();
++            fscale_n <= fscale_clamp(fscale_delta);
++            fscale_mul <= 1'b1;
++            arith_compare <= 1'b0;
++            arith_write_result <= 1'b1;
++            arith_pop_count <= 2'd0;
++            arith_dest_index <= st0_index;
++            v2_exec_op <= X87_ARITH_MUL;
++            v2_exec_owner <= EXEC_MATH;
++            v2_exec_size <= 2'd0;
++            v2_exec_transfer <= 64'h0;
++            v2_exec_pending <= 1'b1;
++            fscale_phase <= FSCALE_IDLE;
+         end else if (fscale_phase == FSCALE_APPLY) begin
++            status_flags[9] <= 1'b0;                   // C1 (an exact result)
+             result_write_index <= st0_index;
+             if ((fscale_value.class_id != X87_NORMAL) &&
+                 (fscale_value.class_id != X87_DENORMAL))
+                 result_write_raw <= x87_to_m80(fscale_value);
+-            else if (fscale_scaled_exp >= 33'sh7fff)
+-                result_write_raw <= {fscale_value.sign, 15'h7fff,
+-                                     64'h8000_0000_0000_0000};
+-            else if (fscale_scaled_exp <= 0)
+-                result_write_raw <= {fscale_value.sign, 79'h0};
+             else
+                 result_write_raw <= {fscale_value.sign,
+                                      fscale_scaled_exp[14:0],
+                                      fscale_value.sig, 11'h0};
+-            result_write_pending <= 1'b1;
++            if ((fscale_value.class_id == X87_DENORMAL) || (fscale_value.class_id == X87_NAN) ||
++                ((fscale_value.class_id == X87_NORMAL) &&
++                 ((fscale_scaled_exp >= 33'sh7fff) || (fscale_scaled_exp <= 0)))) begin
++                // Out of the normal range (or a denormal ST0): one multiply
++                // in the executor rounds it, as the 387 does (a denormal or
++                // the masked overflow response; UE/OE/PE/C1). A normal ST0's
++                // exponent moves to within one factor 2^16383 or 2^-16382
++                // of the result (clamped where it overflows or underflows
++                // completely either way); a denormal ST0 multiplies by
++                // 2^trunc(ST1) itself (clamped to that range: an ST1 above
++                // 16383 leaves it short, a 486 limit).
++                x87_reg_t fa, fb;
++                fa = fscale_value;
++                fb = x87_one();
++                if (fscale_value.class_id == X87_DENORMAL) begin
++                    fb.exp = (fscale_delta > 32'sd16383) ? 15'h7ffe :
++                             (fscale_delta < -32'sd16382) ? 15'h0001 :
++                             15'(fscale_delta + 32'sd16383);
++                end else if (fscale_value.class_id == X87_NAN) begin
++                    // (x 1.0: quieted, IE for a signaling one)
++                end else if (fscale_scaled_exp > 0) begin
++                    fa.exp = (fscale_scaled_exp > 33'sd16383 + 33'sh7ffe) ? 15'h7ffe :
++                             15'(fscale_scaled_exp - 33'sd16383);
++                    fb.exp = 15'h7ffe;
++                end else begin
++                    fa.exp = (fscale_scaled_exp < -33'sd16381) ? 15'h0001 :
++                             15'(fscale_scaled_exp + 33'sd16382);
++                    fb.exp = 15'h0001;
++                end
++                arith_operand_a <= fa;
++                arith_operand_b <= fb;
++                fscale_mul <= 1'b1;                    // (53-bit precision)
++                arith_compare <= 1'b0;
++                arith_write_result <= 1'b1;
++                arith_pop_count <= 2'd0;
++                arith_dest_index <= st0_index;
++                v2_exec_op <= X87_ARITH_MUL;
++                v2_exec_owner <= EXEC_MATH;
++                v2_exec_size <= 2'd0;
++                v2_exec_transfer <= 64'h0;
++                v2_exec_pending <= 1'b1;
++            end else begin
++                result_write_pending <= 1'b1;
++            end
+             fscale_phase <= FSCALE_IDLE;
+         end
+ 
+@@ -3311,6 +3397,7 @@ always_ff @(posedge clk) begin
+ 
+         if (math_done) begin
+             command_complete_pulse <= 1'b1;
++            fscale_mul <= 1'b0;
+             // (C1: the result was rounded up, a quotient's and a root's
+             // too, as the 387/486)
+             status_flags[9] <= v2_exec_math_done && v2_exec_rounded_up;
+@@ -3733,10 +3820,57 @@ always_ff @(posedge clk) begin
+                         raise_stack_fault(1'b0);
+                         if (control_word[0])
+                             write_stack(st0_index, x87_indefinite());
++                    end else if ((stack_read_data_b.class_id == X87_NAN) ||
++                                 (stack_read_data_b.class_id == X87_INFINITY) ||
++                                 (FAST && ((stack_read_data_b.class_id == X87_ZERO) ||
++                                          (stack_read_data_b.class_id == X87_DENORMAL) ||
++                                          (stack_read_data_b.exp < 15'd16383) ||
++                                          (stack_read_data_b.exp > 15'd16413)))) begin
++                        // A NaN or infinite ST(1) (both CPUs; the 486's
++                        // executor multiplies), or FAST and ST(1) another
++                        // special or no shifting: the pipe now,
++                        // ST(0) x 2^n (FSCALE_APPLY's multiply). A NaN or
++                        // +infinity ST(1) multiplies as itself (the NaN rule;
++                        // infinity, or 0 x inf invalid), -infinity as +0
++                        // (zero, or inf x 0 invalid). A denormal ST(1): DE,
++                        // unless ST(0) is a NaN.
++                        if ((stack_read_data_b.class_id == X87_DENORMAL) &&
++                            (stack_read_data_a.class_id != X87_NAN))
++                            status_flags[1] <= 1'b1;
++                        arith_operand_a <= stack_read_data_a;
++                        arith_operand_b <= ((stack_read_data_b.class_id == X87_INFINITY) &&
++                                            stack_read_data_b.sign) ? x87_zero(1'b0) :
++                                           ((stack_read_data_b.class_id == X87_NAN) ||
++                                            (stack_read_data_b.class_id == X87_INFINITY))
++                                           ? stack_read_data_b : x87_one();
++                        fscale_n <= ((stack_read_data_b.class_id == X87_NORMAL) &&
++                                     (stack_read_data_b.exp > 15'd16413))
++                                    ? (stack_read_data_b.sign ? -17'sd33024 : 17'sd33024) : 17'sd0;
++                        fscale_mul <= 1'b1;
++                        arith_compare <= 1'b0;
++                        arith_write_result <= 1'b1;
++                        arith_pop_count <= 2'd0;
++                        arith_dest_index <= st0_index;
++                        v2_exec_op <= X87_ARITH_MUL;
++                        v2_exec_owner <= EXEC_MATH;
++                        v2_exec_size <= 2'd0;
++                        v2_exec_transfer <= 64'h0;
++                        v2_exec_pending <= 1'b1;
++                        command_complete_pulse <= 1'b0;
+                     end else begin
+                         fscale_value <= stack_read_data_a;
+                         fscale_sign <= stack_read_data_b.sign;
+-                        if ((stack_read_data_a.class_id != X87_NORMAL) &&
++                        // (the 486: DE for a denormal operand, unless a NaN)
++                        if (!FAST && ((stack_read_data_a.class_id == X87_DENORMAL) ||
++                                      (stack_read_data_b.class_id == X87_DENORMAL)) &&
++                            (stack_read_data_a.class_id != X87_NAN) &&
++                            (stack_read_data_b.class_id != X87_NAN))
++                            status_flags[1] <= 1'b1;
++                        if (FAST) begin
++                            fscale_shift <= stack_read_data_b.sig;
++                            fscale_shift_count <= 6'(15'd16435 - stack_read_data_b.exp);
++                            fscale_phase <= FSCALE_SHIFT;
++                        end else if ((stack_read_data_a.class_id != X87_NORMAL) &&
+                             (stack_read_data_a.class_id != X87_DENORMAL)) begin
+                             fscale_delta <= 32'sd0;
+                             fscale_phase <= FSCALE_APPLY;
+@@ -3829,14 +3963,14 @@ always_ff @(posedge clk) begin
+                     x87_reg_t fx_sig;
+                     logic fx_write;
+                     logic fx_convert;
+-                    logic [5:0] fx_lead;
++                    logic fx_norm;
+ 
+                     new_top = top - 3'd1;
+                     fx_write = control_word[0];
+                     fx_convert = 1'b0;
++                    fx_norm = 1'b0;
+                     fx_exp = x87_indefinite();
+                     fx_sig = x87_indefinite();
+-                    fx_lead = x87_leading_zeros(stack_read_data_a.sig);
+                     if (stack_empty(st0_index)) begin
+                         raise_stack_fault(1'b0);
+                     end else if (!stack_empty(new_top)) begin
+@@ -3860,9 +3994,11 @@ always_ff @(posedge clk) begin
+                                 fx_exp = fx_sig;
+                             end
+                             X87_DENORMAL: begin
++                                // (the significand normalized in
++                                // FXTRACT_NORM, then rewritten; the
++                                // exponent converted after that)
+                                 status_flags[1] <= 1'b1;        // DE
+-                                fx_convert = 1'b1;
+-                                fx_sig.sig = stack_read_data_a.sig << fx_lead;
++                                fx_norm = 1'b1;
+                                 fx_sig.exp = 15'h3fff;
+                                 fx_sig.class_id = X87_NORMAL;
+                             end
+@@ -3873,7 +4009,14 @@ always_ff @(posedge clk) begin
+                         endcase
+                     end
+                     if (fx_write) begin
+-                        if (fx_convert) begin
++                        if (fx_norm) begin
++                            command_complete_pulse <= 1'b0;
++                            fxtract_exp_index <= top;
++                            fscale_sign <= stack_read_data_a.sign;
++                            fscale_shift <= stack_read_data_a.sig;
++                            fscale_shift_count <= 6'd0;
++                            fscale_phase <= FXTRACT_NORM;
++                        end else if (fx_convert) begin
+                             command_complete_pulse <= 1'b0;
+                             fxtract_exp_pending <= 1'b1;
+                             fxtract_exp_index <= top;
+@@ -3881,10 +4024,7 @@ always_ff @(posedge clk) begin
+                             v2_exec_owner <= EXEC_LOAD;
+                             v2_exec_size <= 2'd0;              // 16-bit integer
+                             v2_exec_transfer <= {48'h0,
+-                                ((stack_read_data_a.class_id == X87_DENORMAL)
+-                                     ? 16'(-16'sd16382 - $signed({10'b0, fx_lead}))
+-                                     : 16'($signed({1'b0, stack_read_data_a.exp}) -
+-                                           16'sd16383))};
++                                16'($signed({1'b0, stack_read_data_a.exp}) - 16'sd16383)};
+                             v2_exec_pending <= 1'b1;
+                         end else begin
+                             write_stack(top, fx_exp);
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 4c6e828..740a264 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -39,7 +39,8 @@ module x87_p5_pipe
+     input  logic          reset,
+ 
+     input  logic          go,               // start an operation
+-    input  logic    [1:0] op,               // 0 add, 1 subtract, 2 multiply
++    input  logic    [1:0] op,               // 0 add, 1 subtract, 2 multiply, 3 scale
++    input  logic signed [16:0] scale_n,     // scale: a x 2^scale_n (b 1.0, or FSCALE's special)
+     input  x87_reg_t      a,                // the first operand (ST(0) side)
+     input  x87_reg_t      b,                // the second
+     input  logic    [1:0] precision_control,
+@@ -57,7 +58,10 @@ module x87_p5_pipe
+     output logic          denormal
+ );
+ 
+-localparam logic [1:0] OP_ADD = 2'd0, OP_SUB = 2'd1, OP_MUL = 2'd2;
++localparam logic [1:0] OP_ADD = 2'd0, OP_SUB = 2'd1, OP_MUL = 2'd2, OP_SCALE = 2'd3;
++// (FSCALE: a multiply whose product exponent is a's plus scale_n; the caller
++// passes b = 1.0 for a finite ST(1), and its value for the special ones)
++wire is_mul = op[1];
+ 
+ function automatic logic directed_increment(
+     input logic sign,
+@@ -167,7 +171,7 @@ always_comb begin
+         e0_spec = 1'b1;
+         e0_spec_val = x87_nan_result(a, b);
+         e0_spec_inv = x87_is_snan(a) || x87_is_snan(b);
+-    end else if (op == OP_MUL) begin
++    end else if (is_mul) begin
+         if ((a_inf && (b.class_id == X87_ZERO)) || ((a.class_id == X87_ZERO) && b_inf)) begin
+             e0_spec = 1'b1;
+             e0_spec_val = x87_indefinite();
+@@ -339,8 +343,8 @@ always_ff @(posedge clk) begin
+     end
+ 
+     // E0 -> E1
+-    e1_mul <= op == OP_MUL;
+-    if (op == OP_MUL) begin
++    e1_mul <= is_mul;
++    if (is_mul) begin
+         e1_zres <= (a.class_id == X87_ZERO) || (b.class_id == X87_ZERO);
+         e1_zsign <= a.sign ^ b.sign;
+     end else begin
+@@ -354,7 +358,13 @@ always_ff @(posedge clk) begin
+     e1_tag <= tag_in;
+     e1_pc <= precision_control;
+     e1_rc <= rounding_mode;
+-    if (op == OP_MUL) begin
++    if (op == OP_SCALE) begin
++        // (scale_n within +-33024: past 40000 is an overflow all the same)
++        logic signed [17:0] sx;
++        sx = 18'(mx_a) + 18'(scale_n);
++        e1_exp <= (sx > 18'sd40000) ? 17'sd40000 : sx[16:0];
++        e1_sign <= a.sign ^ b.sign;
++    end else if (op == OP_MUL) begin
+         e1_exp <= mx_a + mx_b - 17'sh3fff;
+         e1_sign <= a.sign ^ b.sign;
+     end else begin

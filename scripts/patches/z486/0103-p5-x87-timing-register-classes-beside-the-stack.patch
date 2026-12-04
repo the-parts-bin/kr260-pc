@@ -1,0 +1,258 @@
+P5 x87: timing: register classes beside the stack, loads converted a clock later.
+
+The queue head's issue check read its operands' classes decoded from the
+80-bit register file read, behind the rename, and fed the tag word in the
+same clock (p85 -0.76 ns). A 2-bit class per physical row ({denormal,
+exponent 7FFF}) is written with the register file and read instead.
+
+A memory operand's conversion (m32, m64, integers) sat between the load's
+data and the queue write. The operand is now registered as it enters and
+converted the next clock into its entry; a head that is that entry waits
+the clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index a827182..c1f49c6 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1326,18 +1326,6 @@ wire        p5h_ready0 = !p5_pend[p5h_phys0] || p5_byp0;
+ wire        p5h_readyi = !p5_pend[p5h_physi] || p5_bypi;
+ x87_reg_t   p5h_op0, p5h_opi;
+ x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or the memory one
+-// (compares: normal values and zeros)
+-function automatic logic p5_pipe_class(input x87_reg_t v);
+-    return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+-endfunction
+-// The pipe and the divider take any non-empty value (NaN and infinity
+-// results, denormal operands: x87_p5_pipe, x87_p5_div), but a multiply's
+-// denormal operand replays into the core: the pipe normalizes only the
+-// operands the core starts (arith_operand_*, registers), not the queue's
+-// (its normalizer behind the stack read missed timing by 3 ns)
+-function automatic logic p5_op_class(input logic [1:0] op, input x87_reg_t v);
+-    return (v.class_id != X87_EMPTY) && ((op != 2'd2) || (v.class_id != X87_DENORMAL));
+-endfunction
+ // (decoded per source and then chosen: the class and the range checks need
+ // not wait for the bypass compare and the 80-bit choice)
+ x87_reg_t   p5_wb_op, p5_prf_op0, p5_prf_opi;
+@@ -1346,6 +1334,19 @@ assign p5_prf_op0 = x87_from_m80(p5_prf_c);
+ assign p5_prf_opi = x87_from_m80(p5_prf_d);
+ assign p5h_op0 = p5_byp0 ? p5_wb_op : p5_prf_op0;
+ assign p5h_opi = p5_bypi ? p5_wb_op : p5_prf_opi;
++// The issue check's classes come from p5_cls, kept beside the register file,
++// not decoded from the 80-bit read (that decode behind the read and the
++// rename missed timing into the tag word): {denormal, exponent 7FFF}
++function automatic logic [1:0] p5_cls_of(input logic [79:0] raw);
++    return {(raw[78:64] == 15'h0) && (raw[63:0] != 64'h0), raw[78:64] == 15'h7fff};
++endfunction
++logic [1:0] p5_cls [8];
++wire  [1:0] p5_wb_cls = p5_cls_of(p5_wb_raw);
++wire  [1:0] p5h_cls0 = p5_byp0 ? p5_wb_cls : p5_cls[p5h_phys0];
++wire  [1:0] p5h_clsi = p5_bypi ? p5_wb_cls : p5_cls[p5h_physi];
++// Compares take normal values and zeros (not denormals, NaNs, infinities).
++wire        p5h_pipe0 = p5h_cls0 == 2'b00;
++wire        p5h_pipei = p5h_clsi == 2'b00;
+ wire        p5h_empty0 = tag_word[p5h_row0*2 +: 2] == 2'b11;
+ wire        p5h_emptyi = tag_word[p5h_rowi*2 +: 2] == 2'b11;
+ wire        p5h_full   = tag_word[p5h_newtop*2 +: 2] != 2'b11;
+@@ -1357,6 +1358,13 @@ wire        p5h_rev      = (p5h_fop[5:3] == 3'd5) || (p5h_fop[5:3] == 3'd7);  //
+ wire  [1:0] p5h_op       = (p5h_fop[5:3] == 3'd0) ? 2'd0 : (p5h_fop[5:3] == 3'd1) ? 2'd2 :
+                            p5h_fop[5] && p5h_fop[4] ? 2'd3 : 2'd1;
+ wire  [2:0] p5h_dest_row = p5h_dest_sti ? p5h_rowi : p5h_row0;
++// The pipe and the divider take any non-empty value (NaN and infinity
++// results, denormal operands: x87_p5_pipe, x87_p5_div), but a multiply's
++// denormal operand replays into the core: the pipe normalizes only the
++// operands the core starts (arith_operand_*, registers), not the queue's
++// (its normalizer behind the stack read missed timing by 3 ns)
++wire        p5h_opok0 = (p5h_op != 2'd2) || !p5h_cls0[1];
++wire        p5h_opoki = (p5h_op != 2'd2) || !p5h_clsi[1];
+ // a compare of two normal values (x87_executor's compare_relation): {equal, less}
+ wire  [1:0] p5h_cmp_pops = (p5h_kind == PK_MCMP) ? {1'b0, p5h_fop[3]} :
+                            ((p5h_fop == 11'h6D9) || (p5h_fop == 11'h2E9)) ? 2'd2 :
+@@ -1378,43 +1386,50 @@ always_comb begin
+     else
+         p5h_cc = {1'b0, p5h_op0.sign ? !mag_lt : mag_lt};
+ end
+-// a load's value (the core's one-step conversions), converted as the operand
+-// enters the queue: the head reads it converted
++// a load's value (the core's one-step conversions), converted the clock after
++// the operand enters the queue (the converter: p5c_*), written into its entry
++// then; a head that is that entry waits the clock (the conversion behind the
++// memory read data and the queue write missed timing)
++logic        p5c_v;
++logic  [1:0] p5c_slot;
++logic  [4:0] p5c_kind;
++logic [10:0] p5c_fop;
++logic [31:0] p5c_lo, p5c_hi;
+ logic [79:0] p5d_ld_raw;
+ logic        p5d_ld_ok;
+ always_comb begin
+     p5d_ld_raw = 80'h0;
+     p5d_ld_ok = 1'b1;
+-    case (p5_kind_direct)
++    case (p5c_kind)
+         PK_LDM32: begin
+-            p5d_ld_ok = m32_is_normal(direct_m32_data) || (direct_m32_data[30:0] == 31'h0);
+-            p5d_ld_raw = (direct_m32_data[30:0] == 31'h0) ? {direct_m32_data[31], 79'h0} : normal_m32_to_m80(direct_m32_data);
++            p5d_ld_ok = m32_is_normal(p5c_lo) || (p5c_lo[30:0] == 31'h0);
++            p5d_ld_raw = (p5c_lo[30:0] == 31'h0) ? {p5c_lo[31], 79'h0} : normal_m32_to_m80(p5c_lo);
+         end
+         PK_LDM64: begin
+-            p5d_ld_ok = m64_is_normal({direct_m64_hi, direct_m32_data}) || ({direct_m64_hi[30:0], direct_m32_data} == 63'h0);
+-            p5d_ld_raw = ({direct_m64_hi[30:0], direct_m32_data} == 63'h0) ? {direct_m64_hi[31], 79'h0} :
+-                         normal_m64_to_m80({direct_m64_hi, direct_m32_data});
++            p5d_ld_ok = m64_is_normal({p5c_hi, p5c_lo}) || ({p5c_hi[30:0], p5c_lo} == 63'h0);
++            p5d_ld_raw = ({p5c_hi[30:0], p5c_lo} == 63'h0) ? {p5c_hi[31], 79'h0} :
++                         normal_m64_to_m80({p5c_hi, p5c_lo});
+         end
+-        PK_LDI16: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
++        PK_LDI16: p5d_ld_raw = int32_to_m80({{16{p5c_lo[15]}}, p5c_lo[15:0]});
+         PK_LDI64: begin                     // (as the slow engine's only within 53 bits)
+-            p5d_ld_raw = int64_to_m80({direct_m64_hi, direct_m32_data});
++            p5d_ld_raw = int64_to_m80({p5c_hi, p5c_lo});
+             p5d_ld_ok = (p5d_ld_raw[10:0] == 11'd0);
+         end
+-        PK_LDI32: p5d_ld_raw = int32_to_m80(direct_m32_data);
++        PK_LDI32: p5d_ld_raw = int32_to_m80(p5c_lo);
+         PK_MARITH, PK_MCMP:                 // the operand, as the core converts it
+-            case (direct_m32_fop[10:9])
++            case (p5c_fop[10:9])
+                 2'b00: begin
+-                    p5d_ld_ok = m32_is_normal(direct_m32_data) || (direct_m32_data[30:0] == 31'h0);
+-                    p5d_ld_raw = (direct_m32_data[30:0] == 31'h0) ? {direct_m32_data[31], 79'h0} :
+-                                 normal_m32_to_m80(direct_m32_data);
++                    p5d_ld_ok = m32_is_normal(p5c_lo) || (p5c_lo[30:0] == 31'h0);
++                    p5d_ld_raw = (p5c_lo[30:0] == 31'h0) ? {p5c_lo[31], 79'h0} :
++                                 normal_m32_to_m80(p5c_lo);
+                 end
+-                2'b01: p5d_ld_raw = int32_to_m80(direct_m32_data);          // (0 is +0)
++                2'b01: p5d_ld_raw = int32_to_m80(p5c_lo);          // (0 is +0)
+                 2'b10: begin
+-                    p5d_ld_ok = m64_is_normal({direct_m64_hi, direct_m32_data}) || ({direct_m64_hi[30:0], direct_m32_data} == 63'h0);
+-                    p5d_ld_raw = ({direct_m64_hi[30:0], direct_m32_data} == 63'h0) ? {direct_m64_hi[31], 79'h0} :
+-                                 normal_m64_to_m80({direct_m64_hi, direct_m32_data});
++                    p5d_ld_ok = m64_is_normal({p5c_hi, p5c_lo}) || ({p5c_hi[30:0], p5c_lo} == 63'h0);
++                    p5d_ld_raw = ({p5c_hi[30:0], p5c_lo} == 63'h0) ? {p5c_hi[31], 79'h0} :
++                                 normal_m64_to_m80({p5c_hi, p5c_lo});
+                 end
+-                default: p5d_ld_raw = int32_to_m80({{16{direct_m32_data[15]}}, direct_m32_data[15:0]});
++                default: p5d_ld_raw = int32_to_m80({{16{p5c_lo[15]}}, p5c_lo[15:0]});
+             endcase
+         default: ;
+     endcase
+@@ -1451,8 +1466,7 @@ always_comb begin
+     case (p5h_kind)
+         PK_ARITH: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+-            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_op_class(p5h_op, p5h_op0) &&
+-                      p5_op_class(p5h_op, p5h_opi);
++            p5h_can = !p5h_empty0 && !p5h_emptyi && p5h_opok0 && p5h_opoki;
+         end
+         PK_FLDST: begin
+             p5h_wait = !p5h_readyi;
+@@ -1495,19 +1509,22 @@ always_comb begin
+         end
+         PK_CMP: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+-            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi);
++            p5h_can = !p5h_empty0 && !p5h_emptyi && p5h_pipe0 && p5h_pipei;
+         end
+         PK_MCMP: begin
+             p5h_wait = !p5h_ready0;
+-            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opm);
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5h_pipe0;   // (ld_ok: a normal or zero)
+         end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+-            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_op_class(p5h_op, p5h_op0);
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5h_opok0;
+         end
+         PK_CORE: p5h_can = 1'b0;                            // replayed into the core
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
++    // (its memory operand not yet converted)
++    if (p5c_v && (p5c_slot == p5q_head))
++        p5h_wait = 1'b1;
+     // (an exception unmasked or pending: the core does every form, with its
+     // exception rules; FLDCW still loads the control word here)
+     if (FAST && !queue_safe && (p5h_kind != PK_FLDCW))
+@@ -1910,13 +1927,23 @@ always_comb begin
+     end
+ end
+ 
++wire  [2:0] stack_mem_addr_a = p5_wb_write ? p5_wb_phys : FAST ? rmap[stack_port_addr_a] : stack_port_addr_a;
++wire  [2:0] stack_mem_addr_b = FAST ? rmap[stack_port_addr_b] : stack_port_addr_b;
++// (written as the register file is: port b last)
++always_ff @(posedge clk) begin
++    if (stack_write_a || p5_wb_write)
++        p5_cls[stack_mem_addr_a] <= p5_wb_write ? p5_wb_cls : p5_cls_of(stack_write_data_a);
++    if (stack_write_b)
++        p5_cls[stack_mem_addr_b] <= p5_cls_of(stack_write_data_b);
++end
++
+ x87_stack_mem stack_mem (
+     .clk(clk),
+-    .addr_a(p5_wb_write ? p5_wb_phys : FAST ? rmap[stack_port_addr_a] : stack_port_addr_a),
++    .addr_a(stack_mem_addr_a),
+     .write_a(stack_write_a || p5_wb_write),
+     .write_data_a(p5_wb_write ? p5_wb_raw : stack_write_data_a),
+     .read_data_a(stack_ram_q_a),
+-    .addr_b(FAST ? rmap[stack_port_addr_b] : stack_port_addr_b),
++    .addr_b(stack_mem_addr_b),
+     .write_b(stack_write_b),
+     .write_data_b(stack_write_data_b),
+     .read_data_b(stack_ram_q_b),
+@@ -2254,6 +2281,7 @@ always_ff @(posedge clk) begin
+             rmap[r] <= 3'(r);
+         p5q_head <= 2'd0;
+         p5q_count <= 3'd0;
++        p5c_v <= 1'b0;
+         p5_pend <= 8'h00;
+         for (int k = 1; k < 4; k++) begin
+             p5_dl_valid[k] <= 1'b0;
+@@ -2473,32 +2501,37 @@ always_ff @(posedge clk) begin
+                 p5q_kind[tail] <= p5_kind_cmd;
+                 p5q_lo[tail] <= 32'h0;
+                 p5q_hi[tail] <= 32'h0;
+-                p5q_ldraw[tail] <= 80'h0;
+-                p5q_ldok[tail] <= 1'b1;
+             end
+             if (p5_take_rc) begin
+                 p5q_fop[tail] <= rc_now_fop;
+                 p5q_kind[tail] <= p5_kind_rc;
+                 p5q_lo[tail] <= 32'h0;
+                 p5q_hi[tail] <= 32'h0;
+-                p5q_ldraw[tail] <= 80'h0;
+-                p5q_ldok[tail] <= 1'b1;
+             end
+             if (p5_take_st_now) begin
+                 p5q_fop[tail] <= st_now_fop;
+                 p5q_kind[tail] <= p5_kind_mem(st_now_fop);
+                 p5q_lo[tail] <= 32'h0;
+                 p5q_hi[tail] <= 32'h0;
+-                p5q_ldraw[tail] <= 80'h0;
+-                p5q_ldok[tail] <= 1'b1;
+             end
+             if (p5_take_direct) begin
+                 p5q_fop[tail] <= direct_m32_fop;
+                 p5q_kind[tail] <= p5_kind_direct;
+                 p5q_lo[tail] <= direct_m32_data;
+                 p5q_hi[tail] <= direct_m64_hi;
+-                p5q_ldraw[tail] <= p5d_ld_raw;
+-                p5q_ldok[tail] <= p5d_ld_ok;
++            end
++            // (FLDCW reads its word raw: p5h_lo)
++            p5c_v <= p5_take_direct && (p5_kind_direct != PK_FLDCW);
++            if (p5_take_direct) begin
++                p5c_slot <= tail;
++                p5c_kind <= p5_kind_direct;
++                p5c_fop <= direct_m32_fop;
++                p5c_lo <= direct_m32_data;
++                p5c_hi <= direct_m64_hi;
++            end
++            if (p5c_v) begin
++                p5q_ldraw[p5c_slot] <= p5d_ld_raw;
++                p5q_ldok[p5c_slot] <= p5d_ld_ok;
+             end
+             // the head issues
+             if (p5_issue) begin

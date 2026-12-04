@@ -188,7 +188,7 @@ module tb_at #(
         .m_axi_rready(rready)
     );
     // (the PCI board's shadow RAM after the extended memory: 256K more)
-    axi_mem #(.BYTES(DDR_KB * 1024 + (PCI ? 262144 : 0))) ddr_mem (
+    axi_mem #(.BYTES(DDR_KB * 1024 + (PCI ? 262144 + 655360 : 0))) ddr_mem (   // (+ the shadow RAM, the base memory)
         .clk(clk), .rst(rst),
         .awaddr(awaddr - 40'h0002000000), .awvalid(awvalid), .awready(awready),
         .wdata(wdata), .wstrb(wstrb), .wvalid(wvalid), .wready(wready),

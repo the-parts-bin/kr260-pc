@@ -11,6 +11,21 @@ if {[llength $refs]} {
     update_module_reference $refs
 }
 reset_run synth_1
+# The Pentium-like CPU's x87 unit is synthesized for area (BLOCK_SYNTH on
+# that one instance, constraints/x87_area.xdc): some 1,700 fewer LUTs, which
+# the P5 PCI machines need to place. The shell is synthesized in its own run,
+# which the project's constraint files don't reach, so a hook of that run
+# reads the constraint before synth_design. (Set here, after
+# update_module_reference, which recreates the run.)
+set defs [get_property verilog_define [current_fileset]]
+if {[lsearch $defs PC_PCI] >= 0 && [lsearch $defs PC_NO_P5] < 0} {
+    if {![llength [get_runs -quiet system_shell_0_synth_1]]} {
+        generate_target all [get_files system.bd]
+        create_ip_run [get_files system.bd]
+    }
+    set_property STEPS.SYNTH_DESIGN.TCL.PRE $root/scripts/x87_area.tcl \
+        [get_runs system_shell_0_synth_1]
+}
 # IMPL_STRATEGY: another implementation strategy, for a build that misses
 # timing narrowly (e.g. Performance_ExplorePostRoutePhysOpt); set first, as
 # it resets the steps' options

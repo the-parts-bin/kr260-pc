@@ -1,0 +1,280 @@
+P5 only: the P5 pipe takes NaN and infinity operands (FPU-P5.md 10, step 2).
+
+A NaN or infinity operand of an add, subtract or multiply gets its result at
+the pipe's E0, by x87_executor's classification (the first NaN quieted, IE
+for a signaling one; infinity minus infinity and zero times infinity the
+indefinite value with IE; an infinity otherwise passes through), carried to
+the output at the same latency. The queue head and the shim send these to
+the pipe instead of the slow engine; the writeback sets IE and the shim
+passes it on. x87_pkg gains x87_is_snan and x87_quiet_nan (the executor's
+own helpers, for the pipe). Denormal operands still go to the slow engine:
+the datapaths read a denormal's exponent field (0) as its exponent, where
+the value's is 1 (FPU-P5.md 10.4).
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 92a9f0c..9e6e262 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1292,7 +1292,7 @@ wire        p5_wb_write = p5_dl_valid[3] && p5_dl_write[3];
+ wire  [2:0] p5_wb_phys  = p5_dl_phys[3];
+ x87_reg_t   p5_pipe_result;
+ logic       p5_pipe_valid, p5_pipe_inexact, p5_pipe_rup, p5_pipe_ovf, p5_pipe_unf;
+-logic       p5_shim_ovf, p5_shim_unf;
++logic       p5_shim_ovf, p5_shim_unf, p5_pipe_inv, p5_shim_inv;
+ wire [79:0] p5_wb_raw = p5_dl_arith[3] ? x87_to_m80(p5_pipe_result) : p5_dl_raw[3];
+ logic [2:0] p5_wb_row;                  // the row now holding that physical row
+ always_comb begin
+@@ -1310,10 +1310,18 @@ wire        p5h_ready0 = !p5_pend[p5h_phys0] || p5_byp0;
+ wire        p5h_readyi = !p5_pend[p5h_physi] || p5_bypi;
+ x87_reg_t   p5h_op0, p5h_opi;
+ x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or the memory one
+-// the pipe takes normal values and zeros
++// the divider takes normal values and zeros
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
++// ...the pipe NaNs and infinities too (their results at its E0:
++// x87_p5_pipe), for an add, subtract or multiply (op 3, a divide, the
++// divider's classes). Not denormals yet: the datapath reads their exponent
++// field (0) as the exponent, where a denormal's is 1 (FPU-P5.md 10.4)
++function automatic logic p5_op_class(input logic [1:0] op, input x87_reg_t v);
++    return (op == 2'd3) ? p5_pipe_class(v) :
++           ((v.class_id != X87_EMPTY) && (v.class_id != X87_DENORMAL));
++endfunction
+ // ...and a divide only where the quotient stays in the exponent range (the
+ // divider does not check it): else the slow engine computes it. The pipe
+ // handles the range itself, tiny and overflowing sums and products included
+@@ -1448,7 +1456,8 @@ always_comb begin
+     case (p5h_kind)
+         PK_ARITH: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+-            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_pipe_class(p5h_op0) && p5_pipe_class(p5h_opi) &&
++            p5h_can = !p5h_empty0 && !p5h_emptyi && p5_op_class(p5h_op, p5h_op0) &&
++                      p5_op_class(p5h_op, p5h_opi) &&
+                       p5_range_ok(p5h_op, p5h_rev ? p5h_opi : p5h_op0, p5h_rev ? p5h_op0 : p5h_opi);
+         end
+         PK_FLDST: begin
+@@ -1496,7 +1505,7 @@ always_comb begin
+         end
+         PK_MARITH: begin
+             p5h_wait = !p5h_ready0;
+-            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) &&
++            p5h_can = !p5h_empty0 && p5h_ld_ok && p5_op_class(p5h_op, p5h_op0) &&
+                       p5_range_ok(p5h_op, p5h_rev ? p5h_opm : p5h_op0, p5h_rev ? p5h_op0 : p5h_opm);
+         end
+         PK_CORE: p5h_can = 1'b0;                            // replayed into the core
+@@ -1588,7 +1597,8 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .inexact(p5_pipe_inexact),
+     .rounded_up(p5_pipe_rup),
+     .overflow(p5_pipe_ovf),
+-    .underflow(p5_pipe_unf)
++    .underflow(p5_pipe_unf),
++    .invalid(p5_pipe_inv)
+ );
+ x87_p5_div p5_div (
+     .clk(clk),
+@@ -2004,11 +2014,11 @@ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+ // pipe computes what they computed, and is idle whenever the core runs a
+ // command (the unit issues only while the core is quiet). The result comes
+ // back as the executor's: done three clocks after the start, REPLACE_ST0,
+-// PE, OE, UE and C1.
++// PE, OE, UE, IE and C1.
+ assign shim_take = FAST && v2_exec_start &&
+                    ((v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
+                     (v2_exec_op_port == X87_ARITH_MUL)) &&
+-                   p5_pipe_class(arith_operand_a) && p5_pipe_class(arith_operand_b) &&
++                   p5_op_class(shim_op, arith_operand_a) && p5_op_class(shim_op, arith_operand_b) &&
+                    p5_range_ok(shim_op, arith_operand_a, arith_operand_b);
+ assign shim_op = (v2_exec_op_port == X87_ARITH_MUL) ? 2'd2 :
+                  (v2_exec_op_port == X87_ARITH_SUB) ? 2'd1 : 2'd0;
+@@ -2032,7 +2042,7 @@ assign v2_exec_commit = shim_last ? X87_COMMIT_REPLACE_ST0 : exe_commit;
+ assign v2_exec_result = !shim_last ? exe_result : shim_done ? p5_pipe_result : p5_shim_result;
+ assign v2_exec_inexact = !shim_last ? exe_inexact : shim_done ? p5_pipe_inexact : p5_shim_inexact;
+ assign v2_exec_rounded_up = !shim_last ? exe_rounded_up : shim_done ? p5_pipe_rup : p5_shim_rup;
+-assign v2_exec_invalid = !shim_last && exe_invalid;
++assign v2_exec_invalid = !shim_last ? exe_invalid : shim_done ? p5_pipe_inv : p5_shim_inv;
+ assign v2_exec_divide_by_zero = !shim_last && exe_divide_by_zero;
+ assign v2_exec_overflow = !shim_last ? exe_overflow : shim_done ? p5_pipe_ovf : p5_shim_ovf;
+ assign v2_exec_underflow = !shim_last ? exe_underflow : shim_done ? p5_pipe_unf : p5_shim_unf;
+@@ -2049,6 +2059,7 @@ always_ff @(posedge clk)
+         p5_shim_rup <= p5_pipe_rup;
+         p5_shim_ovf <= p5_pipe_ovf;
+         p5_shim_unf <= p5_pipe_unf;
++        p5_shim_inv <= p5_pipe_inv;
+     end
+ 
+ always_ff @(posedge clk) begin
+@@ -2271,6 +2282,8 @@ always_ff @(posedge clk) begin
+                     status_flags[3] <= 1'b1;
+                 if (p5_dl_arith[3] && p5_pipe_unf)
+                     status_flags[4] <= 1'b1;
++                if (p5_dl_arith[3] && p5_pipe_inv)
++                    status_flags[0] <= 1'b1;
+                 if (p5_dl_st[3]) begin
+                     store_status_save <= status_flags;
+                     store_status_saved <= 1'b1;
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 1275878..58dee13 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -13,8 +13,12 @@
+ //   E2:       round and pack, into the output registers
+ //   out:      valid three clocks after go, in order, with its tag
+ //
+-// Two normal operands, or zeros (the caller checks the class): anything
+-// else goes to the slow engine. A zero product is exact, with the XOR of
++// Any operands but empty ones (the caller checks). A NaN or an infinity
++// gives its result at E0, as the executor's classification does (the first
++// NaN quieted, IE for a signaling one; infinity minus infinity and zero
++// times infinity the indefinite value with IE; an infinity otherwise passes
++// through), carried to the output at the same latency. (Denormal operands:
++// the caller keeps them for now, FPU-P5.md 10.4.) A zero product is exact, with the XOR of
+ // the signs; 0 + x is x rounded to the precision, as the microprogram does
+ // (the zero aligns to nothing); 0 + 0 keeps a common sign, else +0 (-0
+ // when rounding down). The exponent is unbounded until E2, which handles
+@@ -46,7 +50,8 @@ module x87_p5_pipe
+     output logic          inexact,
+     output logic          rounded_up,
+     output logic          overflow,
+-    output logic          underflow
++    output logic          underflow,
++    output logic          invalid
+ );
+ 
+ localparam logic [1:0] OP_ADD = 2'd0, OP_SUB = 2'd1, OP_MUL = 2'd2;
+@@ -130,6 +135,52 @@ always_comb begin
+         e0_exp = b.exp;
+     end
+ end
++// NaN and infinity operands: the result now (x87_executor X87_CLASSIFY_ADDSUB
++// and X87_CLASSIFY_MUL)
++logic     e0_spec, e0_spec_inv;
++x87_reg_t e0_spec_val;
++always_comb begin
++    logic a_nan, b_nan, a_inf, b_inf;
++    a_nan = a.class_id == X87_NAN;
++    b_nan = b.class_id == X87_NAN;
++    a_inf = a.class_id == X87_INFINITY;
++    b_inf = b.class_id == X87_INFINITY;
++    e0_spec = 1'b0;
++    e0_spec_inv = 1'b0;
++    e0_spec_val = a;
++    if (a_nan || b_nan) begin
++        e0_spec = 1'b1;
++        e0_spec_val = a_nan ? x87_quiet_nan(a) : x87_quiet_nan(b);
++        e0_spec_inv = x87_is_snan(a) || x87_is_snan(b);
++    end else if (op == OP_MUL) begin
++        if ((a_inf && (b.class_id == X87_ZERO)) || ((a.class_id == X87_ZERO) && b_inf)) begin
++            e0_spec = 1'b1;
++            e0_spec_val = x87_indefinite();
++            e0_spec_inv = 1'b1;
++        end else if (a_inf || b_inf) begin
++            e0_spec = 1'b1;
++            e0_spec_val = '0;
++            e0_spec_val.sign = a.sign ^ b.sign;
++            e0_spec_val.exp = 15'h7fff;
++            e0_spec_val.sig = {1'b1, 52'h0};
++            e0_spec_val.class_id = X87_INFINITY;
++        end
++    end else begin
++        if (a_inf && b_inf && (a.sign != e0_b_sign)) begin
++            e0_spec = 1'b1;
++            e0_spec_val = x87_indefinite();
++            e0_spec_inv = 1'b1;
++        end else if (a_inf) begin
++            e0_spec = 1'b1;
++            e0_spec_val = a;
++        end else if (b_inf) begin
++            e0_spec = 1'b1;
++            e0_spec_val = b;
++            e0_spec_val.sign = e0_b_sign;
++        end
++    end
++end
++
+ // multiply: partial products
+ logic [53:0] p00;
+ logic [55:0] p01, p10;
+@@ -158,6 +209,8 @@ end
+ 
+ logic          e1_valid, e1_mul;
+ logic          e1_zres, e1_zsign;       // the result is this zero (a zero product, 0 + 0)
++logic          e1_spec, e1_spec_inv;    // the result is e1_spec_val (a NaN or infinity operand)
++x87_reg_t      e1_spec_val;
+ logic [TW-1:0] e1_tag;
+ logic    [1:0] e1_pc, e1_rc;
+ logic   [55:0] e1_big, e1_small;
+@@ -202,6 +255,8 @@ assign e1_limb2 = {2'b0, e1_p01_hi} + {2'b0, e1_p10_hi} +
+ 
+ logic          e2_valid, e2_mul;
+ logic          e2_zres, e2_zsign;
++logic          e2_spec, e2_spec_inv;
++x87_reg_t      e2_spec_val;
+ logic [TW-1:0] e2_tag;
+ logic    [1:0] e2_pc, e2_rc;
+ logic   [55:0] e2_work;         // add: the normalized sum
+@@ -297,6 +352,9 @@ always_ff @(posedge clk) begin
+         e1_zres <= (a.class_id == X87_ZERO) && (b.class_id == X87_ZERO);
+         e1_zsign <= (a.sign == e0_b_sign) ? a.sign : (rounding_mode == 2'b01);
+     end
++    e1_spec <= e0_spec;
++    e1_spec_inv <= e0_spec_inv;
++    e1_spec_val <= e0_spec_val;
+     e1_tag <= tag_in;
+     e1_pc <= precision_control;
+     e1_rc <= rounding_mode;
+@@ -322,6 +380,9 @@ always_ff @(posedge clk) begin
+     e2_mul <= e1_mul;
+     e2_zres <= e1_zres;
+     e2_zsign <= e1_zsign;
++    e2_spec <= e1_spec;
++    e2_spec_inv <= e1_spec_inv;
++    e2_spec_val <= e1_spec_val;
+     e2_tag <= e1_tag;
+     e2_pc <= e1_pc;
+     e2_rc <= e1_rc;
+@@ -336,7 +397,14 @@ always_ff @(posedge clk) begin
+ 
+     // E2 -> out
+     tag_out <= e2_tag;
+-    if (e2_zres || (!e2_mul && e2_zero)) begin
++    invalid <= e2_spec && e2_spec_inv;
++    if (e2_spec) begin
++        result <= e2_spec_val;
++        inexact <= 1'b0;
++        rounded_up <= 1'b0;
++        overflow <= 1'b0;
++        underflow <= 1'b0;
++    end else if (e2_zres || (!e2_mul && e2_zero)) begin
+         result <= x87_zero(e2_zres ? e2_zsign : (e2_rc == 2'b01));
+         inexact <= 1'b0;
+         rounded_up <= 1'b0;
+diff --git a/x87/x87_pkg.sv b/x87/x87_pkg.sv
+index 13da944..72d8eff 100644
+--- a/x87/x87_pkg.sv
++++ b/x87/x87_pkg.sv
+@@ -579,4 +579,21 @@ function automatic logic overflow_to_infinity(
+     endcase
+ endfunction
+ 
++// NaN helpers (as x87_executor's is_signaling_nan and quiet_nan; the P5
++// unit's pipe uses these)
++function automatic logic x87_is_snan(input x87_reg_t value);
++    return (value.class_id == X87_NAN) && !value.sig[51];
++endfunction
++
++function automatic x87_reg_t x87_quiet_nan(input x87_reg_t value);
++    x87_reg_t quiet;
++    begin
++        quiet = value;
++        quiet.exp = 15'h7fff;
++        quiet.sig[52:51] = 2'b11;
++        quiet.class_id = X87_NAN;
++        return quiet;
++    end
++endfunction
++
+ endpackage

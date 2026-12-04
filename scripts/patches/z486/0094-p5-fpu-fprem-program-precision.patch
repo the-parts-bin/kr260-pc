@@ -1,0 +1,34 @@
+P5 only: FPREM's program divides at the control word's precision.
+
+The executor's precision was poly_internal ? 64 : the control word's, so
+FPREM's program (0090), whose steps poly_internal marks, divided and
+rounded at 64 bits where the FSM it replaced uses the control word's: at
+24-bit precision the remainder came out different (an x87 chain, found
+with the chains' new 24- and 53-bit control words). The executor now takes
+shim_pc, as the pipe does.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 98ebc76..70a3c87 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1972,6 +1972,8 @@ wire [1:0] executor_rounding_mode =
+     (fprem_phase == FPREM_ROUND) ? (fprem_nearest ? 2'b00 : 2'b11)
+                                  : control_word[11:10];
+ assign shim_rc = executor_rounding_mode;
++// (the precision: 64 bits for the transcendental programs' internal steps,
++// the control word's for the rest, FPREM's program included)
+ assign shim_pc = (poly_internal && !poly_fprem) ? 2'b11 : control_word[9:8];
+ 
+ // (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
+@@ -1981,7 +1983,7 @@ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+     .start(v2_exec_start && !shim_take),
+     .exec_op(v2_exec_op_port),
+     .integer_size(v2_exec_size),
+-    .precision_control(poly_internal ? 2'b11 : control_word[9:8]),
++    .precision_control(shim_pc),
+     .rounding_mode(executor_rounding_mode),
+     .quiet_compare(arith_quiet_compare),
+     .trans_cosine(trans_cosine),

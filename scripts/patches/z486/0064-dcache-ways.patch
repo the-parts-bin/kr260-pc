@@ -1,0 +1,452 @@
+The data cache's ways as a parameter (WAYS, 4 or 8; z486's DCACHE_WAYS):
+the Pentium-like machines' 32KB data cache, eight ways of 256 sets. The
+index stays in the page offset (the VIPT probe indexes with it), so more
+than 16KB takes more ways, not more sets.
+
+Each way's tag and data RAM is a generate block, read and written in one
+process (as the four were, which Vivado needs to infer them); the hit
+vectors, the way encoder and the data mux follow WAYS. The pseudo-LRU is a
+tree in heap order, WAYS-1 bits: with four ways the former encoding, bit
+for bit. Tests: obj_dir_p5w (the Pentium-like CPU with the 32KB cache) and
+obj_dir_l1w (the unit test with eight ways); the suite passes on x87, p5x
+and p5w.
+
+diff --git a/cache_unit.sv b/cache_unit.sv
+index d0c2c38..1c561f9 100644
+--- a/cache_unit.sv
++++ b/cache_unit.sv
+@@ -8,6 +8,7 @@ module cache_unit
+     parameter PROTECT_UMA_ROM = 0,
+     parameter ENABLE_SHARED_MAILBOX = 0,
+     parameter DCACHE_SET_BITS = 7,
++    parameter DCACHE_WAYS = 4,
+     parameter DCACHE_LINE_WRAP = 0,
+     parameter ICACHE_SET_BITS = 7,
+     parameter ENABLE_DEVICE_MMIO = 0,
+@@ -249,6 +250,7 @@ l1_cache #(
+     .PROTECT_UMA_ROM(PROTECT_UMA_ROM),
+     .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
+     .SET_BITS(DCACHE_SET_BITS),
++    .WAYS(DCACHE_WAYS),
+     .LINE_WRAP(DCACHE_LINE_WRAP)
+ ) dcache_inst (
+     .clk(clk),
+diff --git a/l1_cache.sv b/l1_cache.sv
+index f61d139..3085961 100644
+--- a/l1_cache.sv
++++ b/l1_cache.sv
+@@ -4,9 +4,12 @@
+ //
+ `include "z486_platform.svh"
+ module l1_cache #(
+-    // Four ways, 16 bytes per line. SET_BITS=7 gives the default 8KB data
+-    // cache (128 sets x 4 ways x 16 B); use 8 for 16KB.
++    // WAYS ways (4 or 8), 16 bytes per line. SET_BITS=7 gives the default 8KB
++    // data cache (128 sets x 4 ways x 16 B); 8 for 16KB. The index stays in
++    // the page offset (SET_BITS <= 8: the VIPT probe indexes with it), so a
++    // larger cache takes more ways: 8 ways of 256 sets are 32KB.
+     parameter integer SET_BITS = 7,
++    parameter integer WAYS = 4,
+     parameter PROTECT_UMA_ROM = 0,
+     parameter ENABLE_SHARED_MAILBOX = 0,
+     // 1: a line fill requests the missing dword first and memory returns the
+@@ -105,6 +108,8 @@ localparam integer STOREQ_CNT_BITS = $clog2(STOREQ_DEPTH + 1);
+ localparam [STOREQ_CNT_BITS-1:0] STOREQ_DEPTH_VALUE = STOREQ_CNT_BITS'(STOREQ_DEPTH);
+ localparam [STOREQ_IDX_BITS-1:0] STOREQ_LAST_IDX = STOREQ_IDX_BITS'(STOREQ_DEPTH - 1);
+ localparam [SET_BITS-1:0] LAST_SET = SET_BITS'(NUM_SETS - 1);
++localparam integer WAY_BITS = $clog2(WAYS);
++localparam integer PLRU_BITS = WAYS - 1;  // a tree, heap order (plru_* below)
+ 
+ // Address decomposition. Include the complete physical tag so larger SDRAM
+ // configurations cannot alias cache lines at 32MB boundaries.
+@@ -145,33 +150,17 @@ wire cpu_protect_write = PROTECT_UMA_ROM && !sim_uma_rom_writable && cpu_write &
+ // Keep validity in the otherwise under-filled tag RAM word. This removes four
+ // asynchronously indexed 256-bit register arrays from the preread address
+ // path without changing the synchronous lookup boundary.
+-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way0 [0:NUM_SETS-1];
+-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way1 [0:NUM_SETS-1];
+-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way2 [0:NUM_SETS-1];
+-`Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_way3 [0:NUM_SETS-1];
+-reg [2:0] plru_set [0:NUM_SETS-1];
+-
+-`Z486_BLOCK_RAM reg [31:0] data_way0 [0:(NUM_SETS << WORD_OFFSET_BITS)-1];
+-`Z486_BLOCK_RAM reg [31:0] data_way1 [0:(NUM_SETS << WORD_OFFSET_BITS)-1];
+-`Z486_BLOCK_RAM reg [31:0] data_way2 [0:(NUM_SETS << WORD_OFFSET_BITS)-1];
+-`Z486_BLOCK_RAM reg [31:0] data_way3 [0:(NUM_SETS << WORD_OFFSET_BITS)-1];
++// (per way in g_way below: tag_mem, data_mem)
++reg [PLRU_BITS-1:0] plru_set [0:NUM_SETS-1];
+ 
+ // Synchronous cache read result for the request accepted in the previous cycle.
+ // Register each complete tag word as one RAM read; Quartus 17 otherwise treats
+ // separate tag and valid slices as independent read ports and implements the
+ // arrays in logic.
+-reg [TAG_RAM_BITS-1:0] rd_tag_entry0_r, rd_tag_entry1_r;
+-reg [TAG_RAM_BITS-1:0] rd_tag_entry2_r, rd_tag_entry3_r;
+-wire [TAG_BITS-1:0] rd_tag0_r = rd_tag_entry0_r[TAG_BITS-1:0];
+-wire [TAG_BITS-1:0] rd_tag1_r = rd_tag_entry1_r[TAG_BITS-1:0];
+-wire [TAG_BITS-1:0] rd_tag2_r = rd_tag_entry2_r[TAG_BITS-1:0];
+-wire [TAG_BITS-1:0] rd_tag3_r = rd_tag_entry3_r[TAG_BITS-1:0];
+-wire rd_valid0_r = rd_tag_entry0_r[TAG_VALID_BIT];
+-wire rd_valid1_r = rd_tag_entry1_r[TAG_VALID_BIT];
+-wire rd_valid2_r = rd_tag_entry2_r[TAG_VALID_BIT];
+-wire rd_valid3_r = rd_tag_entry3_r[TAG_VALID_BIT];
+-reg [31:0] rd_data0_r, rd_data1_r, rd_data2_r, rd_data3_r;
+-reg [2:0] rd_plru_r;
++// (per way: rd_tag_entry_r, rd_data_r, registered in g_way)
++wire [TAG_RAM_BITS-1:0] rd_tag_entry_r [0:WAYS-1];
++wire [31:0] rd_data_r [0:WAYS-1];
++reg [PLRU_BITS-1:0] rd_plru_r;
+ 
+ // Accepted request register.
+ reg        req_valid_r;
+@@ -233,8 +222,8 @@ reg [WORD_OFFSET_BITS-1:0] fill_count;
+ reg [WORD_OFFSET_BITS-1:0] fill_target_word;
+ reg [SET_BITS-1:0] fill_set;
+ reg [TAG_BITS-1:0] fill_tag;
+-reg [1:0] fill_way;
+-reg [2:0] fill_plru_r;
++reg [WAY_BITS-1:0] fill_way;
++reg [PLRU_BITS-1:0] fill_plru_r;
+ reg fill_requested;
+ reg fill_target_returned;
+ reg [127:0] wide_fill_line;
+@@ -322,66 +311,59 @@ begin
+ end
+ endfunction
+ 
+-function automatic [1:0] way_encode(input [3:0] hit_vec);
+-begin
+-    way_encode = hit_vec[0] ? 2'd0 :
+-                 hit_vec[1] ? 2'd1 :
+-                 hit_vec[2] ? 2'd2 : 2'd3;
+-end
+-endfunction
+-
+-function automatic [31:0] way_data_mux(
+-    input [1:0] way,
+-    input [31:0] data0,
+-    input [31:0] data1,
+-    input [31:0] data2,
+-    input [31:0] data3
+-);
++// The lowest way hit (a line is in one way at most)
++function automatic [WAY_BITS-1:0] way_encode(input [WAYS-1:0] hit_vec);
+ begin
+-    case (way)
+-        2'd0: way_data_mux = data0;
+-        2'd1: way_data_mux = data1;
+-        2'd2: way_data_mux = data2;
+-        default: way_data_mux = data3;
+-    endcase
++    way_encode = WAY_BITS'(WAYS - 1);
++    for (int w = WAYS - 2; w >= 0; w--)
++        if (hit_vec[w])
++            way_encode = WAY_BITS'(w);
+ end
+ endfunction
+ 
+-function automatic [2:0] plru_update(input [2:0] plru, input [1:0] way);
++// Tree pseudo-LRU, nodes in heap order (node n's children 2n+1, 2n+2; the
++// last level's nodes choose between two ways): a node's bit names the half
++// to replace next, 0 the lower. The victim is the path of bits from the root,
++// most significant first; an access points every node on its way away from
++// it. With four ways this is the former {node2, node1, root} encoding.
++function automatic [PLRU_BITS-1:0] plru_update(input [PLRU_BITS-1:0] plru, input [WAY_BITS-1:0] way);
++    automatic int n;
+ begin
+-    case (way)
+-        2'd0: plru_update = {plru[2], 1'b1, 1'b1};
+-        2'd1: plru_update = {plru[2], 1'b0, 1'b1};
+-        2'd2: plru_update = {1'b1, plru[1], 1'b0};
+-        default: plru_update = {1'b0, plru[1], 1'b0};
+-    endcase
++    plru_update = plru;
++    n = 0;
++    for (int l = 0; l < WAY_BITS; l++) begin
++        plru_update[n] = !way[WAY_BITS - 1 - l];
++        n = 2 * n + 1 + int'(way[WAY_BITS - 1 - l]);
++    end
+ end
+ endfunction
+ 
+-function automatic [1:0] plru_victim(input [2:0] plru);
++function automatic [WAY_BITS-1:0] plru_victim(input [PLRU_BITS-1:0] plru);
++    automatic int n;
+ begin
+-    if (!plru[0])
+-        plru_victim = plru[1] ? 2'd1 : 2'd0;
+-    else
+-        plru_victim = plru[2] ? 2'd3 : 2'd2;
++    plru_victim = '0;
++    n = 0;
++    for (int l = 0; l < WAY_BITS; l++) begin
++        plru_victim[WAY_BITS - 1 - l] = plru[n];
++        n = 2 * n + 1 + int'(plru[n]);
++    end
+ end
+ endfunction
+ 
+-wire [3:0] lookup_hit_vec = {
+-    rd_valid3_r && (rd_tag3_r == req_tag_r),
+-    rd_valid2_r && (rd_tag2_r == req_tag_r),
+-    rd_valid1_r && (rd_tag1_r == req_tag_r),
+-    rd_valid0_r && (rd_tag0_r == req_tag_r)
+-};
++logic [WAYS-1:0] lookup_hit_vec;
++always_comb
++    for (int w = 0; w < WAYS; w++)
++        lookup_hit_vec[w] = rd_tag_entry_r[w][TAG_VALID_BIT] &&
++                            (rd_tag_entry_r[w][TAG_BITS-1:0] == req_tag_r);
+ wire lookup_hit = |lookup_hit_vec;
+-wire [1:0] lookup_way = way_encode(lookup_hit_vec);
+-wire [31:0] lookup_way_ram_data = way_data_mux(lookup_way, rd_data0_r, rd_data1_r, rd_data2_r, rd_data3_r);
++wire [WAY_BITS-1:0] lookup_way = way_encode(lookup_hit_vec);
++wire [31:0] lookup_way_ram_data = rd_data_r[lookup_way];
+ // A read may preread its dword in the cycle a store patches the data RAM (a
+ // pipelined store, or a VIPT probe below). When both name the same dword and
+ // way, take the registered patch value rather than the RAM read that raced it;
+ // a read that came after the patch merges the same bytes harmlessly.
+ reg         patch_fwd_valid_r;
+-reg  [1:0]  patch_fwd_way_r;
++reg  [WAY_BITS-1:0] patch_fwd_way_r;
+ reg  [31:0] patch_fwd_data_r;
+ reg  [SET_BITS+WORD_OFFSET_BITS-1:0] patch_fwd_addr_r;
+ wire patch_fwd_hit = patch_fwd_valid_r && (patch_fwd_way_r == lookup_way) &&
+@@ -392,16 +374,14 @@ wire [TAG_BITS-1:0] vipt_resolve_tag =
+ // A probe that preread during a fill must not hit the way being refilled in
+ // that set: its old tag stays valid until the last dword while the data RAM
+ // already holds part of the new line (fill_probe_mask_r, set at the preread).
+-reg  [3:0] fill_probe_mask_r;
+-wire [3:0] vipt_hit_vec = ~fill_probe_mask_r & {
+-    rd_valid3_r && (rd_tag3_r == vipt_resolve_tag),
+-    rd_valid2_r && (rd_tag2_r == vipt_resolve_tag),
+-    rd_valid1_r && (rd_tag1_r == vipt_resolve_tag),
+-    rd_valid0_r && (rd_tag0_r == vipt_resolve_tag)
+-};
+-wire [1:0] vipt_hit_way = way_encode(vipt_hit_vec);
+-wire [31:0] vipt_way_ram_data = way_data_mux(
+-    vipt_hit_way, rd_data0_r, rd_data1_r, rd_data2_r, rd_data3_r);
++reg  [WAYS-1:0] fill_probe_mask_r;
++logic [WAYS-1:0] vipt_hit_vec;
++always_comb
++    for (int w = 0; w < WAYS; w++)
++        vipt_hit_vec[w] = !fill_probe_mask_r[w] && rd_tag_entry_r[w][TAG_VALID_BIT] &&
++                          (rd_tag_entry_r[w][TAG_BITS-1:0] == vipt_resolve_tag);
++wire [WAY_BITS-1:0] vipt_hit_way = way_encode(vipt_hit_vec);
++wire [31:0] vipt_way_ram_data = rd_data_r[vipt_hit_way];
+ // A probe may preread in the cycle a store patches the same dword (the probe
+ // shares the read port with a store's S_LOOKUP). Take the registered patch
+ // value over the RAM read that raced it; set/word bits are page-offset bits.
+@@ -574,15 +554,15 @@ wire data_store_write = (state == S_LOOKUP) && req_valid_r && req_write_r &&
+                         !req_protect_write_r && lookup_hit;
+ wire data_fill_write = (state == S_FILL) &&
+                        (mem_resp_valid || wide_fill_install);
+-wire [1:0] data_write_way = data_store_write ? lookup_way : fill_way;
++wire [WAY_BITS-1:0] data_write_way = data_store_write ? lookup_way : fill_way;
+ 
+ always_ff @(posedge clk) begin
+     if (reset) begin
+-        fill_probe_mask_r <= 4'h0;
++        fill_probe_mask_r <= '0;
+         probe_in_fill_r <= 1'b0;
+     end else if (vipt_probe_fire) begin
+         fill_probe_mask_r <= (fill_probe_open && (vipt_probe_set == fill_set))
+-                           ? (4'h1 << fill_way) : 4'h0;
++                           ? (WAYS'(1) << fill_way) : '0;
+         probe_in_fill_r <= fill_probe_open;
+     end
+ end
+@@ -627,48 +607,35 @@ wire [SET_BITS-1:0] tag_clear_set = (state == S_RESET_INIT) ?
+                                     init_set : snoop_set_r;
+ wire [TAG_RAM_BITS-1:0] tag_fill_entry =
+     {{(TAG_RAM_BITS-TAG_BITS-1){1'b0}}, 1'b1, fill_tag};
+-wire tag_fill_way0 = tag_fill_write && (fill_way == 2'd0);
+-wire tag_fill_way1 = tag_fill_write && (fill_way == 2'd1);
+-wire tag_fill_way2 = tag_fill_write && (fill_way == 2'd2);
+-wire tag_fill_way3 = tag_fill_write && (fill_way == 2'd3);
++wire preread_en = idle_preread || lookup_wr_preread || vipt_probe_fire;
+ 
+-always_ff @(posedge clk) begin
+-    if (idle_preread || lookup_wr_preread || vipt_probe_fire) begin
+-        rd_tag_entry0_r <= tag_way0[preread_set];
+-        rd_tag_entry1_r <= tag_way1[preread_set];
+-        rd_tag_entry2_r <= tag_way2[preread_set];
+-        rd_tag_entry3_r <= tag_way3[preread_set];
+-        rd_data0_r <= data_way0[preread_bram_addr];
+-        rd_data1_r <= data_way1[preread_bram_addr];
+-        rd_data2_r <= data_way2[preread_bram_addr];
+-        rd_data3_r <= data_way3[preread_bram_addr];
++always_ff @(posedge clk)
++    if (preread_en)
+         rd_plru_r <= plru_set[preread_set];
+-    end
+ 
+-    // A single process for both ports is recognized as simple dual-port RAM
+-    // by Vivado and Quartus. The former split-process task form mapped the
+-    // cache storage to registers in Vivado.
+-    if (data_store_write || data_fill_write) begin
+-        case (data_write_way)
+-            2'd0: data_way0[data_write_addr] <= data_write_value;
+-            2'd1: data_way1[data_write_addr] <= data_write_value;
+-            2'd2: data_way2[data_write_addr] <= data_write_value;
+-            default: data_way3[data_write_addr] <= data_write_value;
+-        endcase
++// Each way's tag and data RAM, read and written in a single process: one
++// process for both ports is recognized as simple dual-port RAM by Vivado and
++// Quartus (the former split-process task form mapped the cache storage to
++// registers in Vivado).
++for (genvar gw = 0; gw < WAYS; gw++) begin : g_way
++    `Z486_BLOCK_RAM reg [TAG_RAM_BITS-1:0] tag_mem [0:NUM_SETS-1];
++    `Z486_BLOCK_RAM reg [31:0] data_mem [0:(NUM_SETS << WORD_OFFSET_BITS)-1];
++    reg [TAG_RAM_BITS-1:0] rd_tag_q;
++    reg [31:0] rd_data_q;
++    wire tag_fill_this = tag_fill_write && (fill_way == WAY_BITS'(gw));
++    always_ff @(posedge clk) begin
++        if (preread_en) begin
++            rd_tag_q <= tag_mem[preread_set];
++            rd_data_q <= data_mem[preread_bram_addr];
++        end
++        if ((data_store_write || data_fill_write) && data_write_way == WAY_BITS'(gw))
++            data_mem[data_write_addr] <= data_write_value;
++        if (tag_clear_all || tag_fill_this)
++            tag_mem[tag_fill_this ? fill_set : tag_clear_set] <=
++                tag_fill_this ? tag_fill_entry : '0;
+     end
+-
+-    if (tag_clear_all || tag_fill_way0)
+-        tag_way0[tag_fill_way0 ? fill_set : tag_clear_set] <=
+-            tag_fill_way0 ? tag_fill_entry : '0;
+-    if (tag_clear_all || tag_fill_way1)
+-        tag_way1[tag_fill_way1 ? fill_set : tag_clear_set] <=
+-            tag_fill_way1 ? tag_fill_entry : '0;
+-    if (tag_clear_all || tag_fill_way2)
+-        tag_way2[tag_fill_way2 ? fill_set : tag_clear_set] <=
+-            tag_fill_way2 ? tag_fill_entry : '0;
+-    if (tag_clear_all || tag_fill_way3)
+-        tag_way3[tag_fill_way3 ? fill_set : tag_clear_set] <=
+-            tag_fill_way3 ? tag_fill_entry : '0;
++    assign rd_tag_entry_r[gw] = rd_tag_q;
++    assign rd_data_r[gw] = rd_data_q;
+ end
+ 
+ always_ff @(posedge clk) begin
+@@ -737,7 +704,7 @@ always_ff @(posedge clk) begin
+ 
+         case (state)
+             S_RESET_INIT: begin
+-                plru_set[init_set] <= 3'b000;
++                plru_set[init_set] <= '0;
+                 if (init_set == LAST_SET) begin
+                     state <= S_IDLE;
+                     ready_r <= ready_when_idle;
+diff --git a/memory.sv b/memory.sv
+index 83b43a8..adf66bd 100644
+--- a/memory.sv
++++ b/memory.sv
+@@ -6,6 +6,7 @@ module memory #(
+     parameter PROTECT_UMA_ROM = 0,
+     parameter ENABLE_SHARED_MAILBOX = 0,
+     parameter DCACHE_SET_BITS = 7,
++    parameter DCACHE_WAYS = 4,
+     parameter DCACHE_LINE_WRAP = 0,
+     parameter ICACHE_SET_BITS = 7,
+     parameter ENABLE_X87 = 0,
+@@ -128,7 +129,7 @@ wire dcache_read_pending;
+ wire direct_rd_pending;
+ wire ext_valid_r;
+ wire icache_read_pending;
+-cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX), .DCACHE_SET_BITS(DCACHE_SET_BITS), .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP), .ICACHE_SET_BITS(ICACHE_SET_BITS), .ENABLE_DEVICE_MMIO(ENABLE_DEVICE_MMIO), .DEVICE_MMIO_MASK(DEVICE_MMIO_MASK)) cache_unit_inst (
++cache_unit #(.PROTECT_UMA_ROM(PROTECT_UMA_ROM), .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX), .DCACHE_SET_BITS(DCACHE_SET_BITS), .DCACHE_WAYS(DCACHE_WAYS), .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP), .ICACHE_SET_BITS(ICACHE_SET_BITS), .ENABLE_DEVICE_MMIO(ENABLE_DEVICE_MMIO), .DEVICE_MMIO_MASK(DEVICE_MMIO_MASK)) cache_unit_inst (
+     // Clock, reset and board configuration
+     .clk(clk),
+     .reset_n(reset_n),
+diff --git a/tests/Makefile b/tests/Makefile
+index 77dd25b..66261c4 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -146,6 +146,12 @@ obj_dir_p5x/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PRO
+ 	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_p5x -GP5=1 -GENABLE_X87=1 --top-module tb_protected_mode \
+ 		$(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
+ 
++# ... with the board's 32KB data cache (256 sets x 8 ways)
++obj_dir_p5w/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
++	cp -f ../*.hex .
++	$(VERILATOR) $(VFLAGS) --Mdir obj_dir_p5w -GP5=1 -GENABLE_X87=1 -GDCACHE_SET_BITS=8 -GDCACHE_WAYS=8 \
++		--top-module tb_protected_mode $(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
++
+ # The P5 additions (CPUID, RDTSC, the MSRs): Z486_TESTBENCH=obj_dir_p5/Vtb_protected_mode
+ obj_dir_p5/Vtb_protected_mode: $(RTL_SRCS) $(RTL_DEPS) $(TB_PROT_SRCS) $(TB_PROT_DEPS) $(CPP_PROT_SRCS)
+ 	@echo "Building P5 protected mode testbench with Verilator..."
+@@ -333,6 +339,10 @@ obj_dir_l1_shared/Vtb_l1_cache: tb_l1_cache.sv ../l1_cache.sv sim_main_l1_cache.
+ 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_l1_shared \
+ 		-GENABLE_SHARED_MAILBOX=1 --top-module tb_l1_cache $^
+ 
++# The data cache with eight ways
++obj_dir_l1w/Vtb_l1_cache: tb_l1_cache.sv ../l1_cache.sv sim_main_l1_cache.cpp
++	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_l1w -GWAYS=8 --top-module tb_l1_cache $^
++
+ obj_dir_l1i_shared/Vtb_l1_icache: tb_l1_icache.sv ../l1_icache.sv sim_main_l1_icache.cpp
+ 	$(VERILATOR) $(VFLAGS_NOTRACE) --Mdir obj_dir_l1i_shared \
+ 		-GENABLE_SHARED_MAILBOX=1 --top-module tb_l1_icache $^
+diff --git a/tests/tb_l1_cache.sv b/tests/tb_l1_cache.sv
+index ec852dc..8443c09 100644
+--- a/tests/tb_l1_cache.sv
++++ b/tests/tb_l1_cache.sv
+@@ -1,6 +1,6 @@
+ `timescale 1ns/1ns
+ 
+-module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
++module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0, parameter WAYS = 4);
+     reg clk = 0;
+     always #5 clk = ~clk;
+ 
+@@ -57,7 +57,8 @@ module tb_l1_cache #(parameter ENABLE_SHARED_MAILBOX = 0);
+     l1_cache #(
+         .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
+         .PROTECT_UMA_ROM(ENABLE_SHARED_MAILBOX),
+-        .SET_BITS(3)
++        .SET_BITS(3),
++        .WAYS(WAYS)
+     ) dut (
+         .clk(clk),
+         .reset(reset),
+diff --git a/tests/tb_protected_mode.sv b/tests/tb_protected_mode.sv
+index 8d5dbc9..d406360 100644
+--- a/tests/tb_protected_mode.sv
++++ b/tests/tb_protected_mode.sv
+@@ -9,6 +9,7 @@ module tb_protected_mode #(
+     parameter ENABLE_SHARED_MAILBOX = 0,
+     parameter MEM_SIZE = 1 << 19,
+     parameter DCACHE_SET_BITS = 7,
++    parameter DCACHE_WAYS = 4,
+     parameter DCACHE_LINE_WRAP = 1
+ );
+     // Segment cache array indices (from z486_pkg)
+@@ -45,6 +46,7 @@ module tb_protected_mode #(
+         .P5(P5),
+         .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
+         .DCACHE_SET_BITS(DCACHE_SET_BITS),
++        .DCACHE_WAYS(DCACHE_WAYS),
+         .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP)
+     ) dut (
+         .clk(clk),
+diff --git a/z486.sv b/z486.sv
+index b917fa7..f729c0f 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -10,6 +10,7 @@ module z486
+     parameter PROTECT_UMA_ROM = 0,
+     parameter ENABLE_SHARED_MAILBOX = 0, // Uncached, writable CE000-CFFFF host mailbox.
+     parameter DCACHE_SET_BITS = 7,   // dcache size: 7 = 8KB, 8 = 16KB
++    parameter DCACHE_WAYS = 4,       // 4, or 8 (with 8 set bits: 32KB)
+     // 1: D-cache fills ask for the missing dword first; memory returns the
+     // line's dwords in wrapping order from the requested one.
+     parameter DCACHE_LINE_WRAP = 0,
+@@ -903,6 +904,7 @@ memory #(
+     .PROTECT_UMA_ROM(PROTECT_UMA_ROM),
+     .ENABLE_SHARED_MAILBOX(ENABLE_SHARED_MAILBOX),
+     .DCACHE_SET_BITS(DCACHE_SET_BITS),
++    .DCACHE_WAYS(DCACHE_WAYS),
+     .DCACHE_LINE_WRAP(DCACHE_LINE_WRAP),
+     .ICACHE_SET_BITS(ICACHE_SET_BITS),
+     .ENABLE_X87(ENABLE_X87),

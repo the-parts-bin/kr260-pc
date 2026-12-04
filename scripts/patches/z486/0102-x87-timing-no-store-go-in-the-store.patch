@@ -1,0 +1,426 @@
+x87: timing: no store_go in the store hold, the pipe's E2 shorter.
+
+p84 missed by 0.7 ns on two paths:
+
+- The global stall: paging's late stall_mem reached store_hold through
+  store_go (ld64's hold, FRSTOR's port write), then direct_stall, the
+  redirect and cancel, direct_m32_valid into the register forms' and
+  stores' ready, and back into x87 control. The hold now uses store_word
+  (store_go adds only !stall_mem, and a memory stall stalls the word
+  anyway), and rc_now_ready/st_now_ready use direct_m32_busy, the m32
+  candidate without store_go and cancel (a clock's refusal at most).
+- The P5 pipe's E2: the product's top add moves into E1 (E2 starts from
+  the whole product), E1 also registers exp + 1, and pack_ranged forms
+  e + 1 and both range checks beside the rounding, the carry choosing.
+
+New test x87_unreal_xform: Unreal's vertex transform (FDIV m32, FSTP,
+FXCH-paired FMUL m32 of the stored value) with interrupts on, from the
+p84 board hang at its FXCH (run it with +fuzz_irq_period too).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/programs/x87_unreal_xform.asm b/tests/programs/x87_unreal_xform.asm
+new file mode 100644
+index 0000000..20d8666
+--- /dev/null
++++ b/tests/programs/x87_unreal_xform.asm
+@@ -0,0 +1,178 @@
++; x87_unreal_xform.asm - Unreal's vertex transform (Render.dll, 10B145CD-
++; 10B14650 in UNREAL.EXE's process) in a loop, with interrupts enabled
++; (run under +fuzz_irq_period too). p84 wedged on the board at the FXCH
++; after FMUL m32 [ecx+1Ch], the value FSTP stored from the FDIV m32 just
++; before, with an interrupt pending. Control word 007Fh, as Unreal's.
++
++BITS 16
++org 0
++
++INTR_VECTOR equ 0x20
++SEL_CODE0 equ 0x08
++SEL_DATA0 equ 0x10
++PM_STACK_TOP equ 0x9000
++ITER equ 3000
++
++start:
++    cli
++    cld
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov eax, cr0
++    or  eax, 1
++    mov cr0, eax
++    db 0x66, 0xEA
++    dd pm32_entry
++    dw SEL_CODE0
++
++BITS 32
++pm32_entry:
++    mov ax, SEL_DATA0
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, PM_STACK_TOP
++    mov dword [intr_count], 0
++    fninit
++    fldcw [cw]
++    sti
++    mov ebp, frame_ebp
++    mov dword [iter], ITER
++.outer:
++    mov eax, [iter]
++    and eax, 7
++    shl eax, 5
++    lea ecx, [verts + eax]
++    mov esi, frame
++    ; (10B145B0..)
++    fld dword [ecx]
++    fld dword [ecx+4]
++    fld dword [ecx+8]
++    fsub dword [ecx+4]
++    fxch st2
++    fstp dword [o1]
++    fstp dword [o2]
++    fstp dword [o3]
++    fld dword [ecx+4]
++    fstp dword [o4]
++    fld dword [esi+0xdc]
++    fdiv dword [ecx+0x8]
++    mov ebx, [o1]
++    mov edx, [o2]
++    shr ebx, 0x1f
++    mov edi, [o4]
++    shr edx, 0x1f
++    push esi
++    mov esi, [o3]
++    shr edi, 0x1f
++    mov al, [ebx+tbl]
++    shr esi, 0x1f
++    mov bl, [edx+tbl+8]
++    or bl, al
++    mov ah, [edi+tbl+4]
++    or bl, ah
++    mov al, [esi+tbl+12]
++    or al, bl
++    pop esi
++    mov [ecx+0xc], al
++    test al, 0x80               ; (never: as the jnz falls through)
++    fstp dword [ecx+0x1c]
++    jnz .skip
++    mov esi, [ebp-0x2c]
++    fld dword [ecx]
++    fld dword [ecx+0x4]
++    fxch st1
++    fmul dword [ecx+0x1c]
++    fxch st1
++    fmul dword [ecx+0x1c]
++    fxch st1
++    fadd dword [esi+0xc0]
++    fxch st1
++    fadd dword [esi+0xc4]
++    fxch st1
++    fstp dword [ecx+0x10]
++    fst dword [ecx+0x14]
++    fsub dword [half]
++    fistp dword [ecx+0x18]
++.skip:
++    inc dword [count]
++    dec dword [iter]
++    jnz .outer
++    fnstsw ax
++    and ax, 0x3800              ; TOP back at 0
++    jnz .fail_top
++    cli
++    mov al, 1
++    out 0xE0, al
++    hlt
++    jmp $
++.fail_top:
++    mov eax, 2
++    jmp fail
++
++isr_intr:
++    inc dword [intr_count]
++    iretd
++
++fail:
++    out 0xE4, eax
++    mov al, 0xFF
++    out 0xE0, al
++    hlt
++    jmp $
++
++BITS 16
++align 8
++gdt:
++    dq 0x0000000000000000
++    dq 0x00CF9B010000FFFF
++    dq 0x00CF93010000FFFF
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + 0x00010000
++align 8
++idt:
++    times INTR_VECTOR dq 0
++    dw isr_intr
++    dw SEL_CODE0
++    db 0
++    db 10001110b
++    dw 0
++    times (256 - INTR_VECTOR - 1) dq 0
++idt_end:
++idt_desc:
++    dw idt_end - idt - 1
++    dd idt + 0x00010000
++
++BITS 32
++align 4
++cw:         dw 0x007f, 0
++intr_count: dd 0
++iter:       dd 0
++count:      dd 0
++half:       dd 0.5
++o1: dd 0
++o2: dd 0
++o3: dd 0
++o4: dd 0
++tbl: db 0,1, 0,0, 0,2, 0,0, 0,4, 0,0, 0,8, 0,0
++align 4
++frame:      times 0xc0 db 0
++            dd 320.0, 240.0
++            times (0xdc - 0xc8) db 0
++            dd 200.0
++            dd frame                ; [ebp-2Ch]
++            times 0x28 db 0
++frame_ebp:  dd 0
++align 32
++; x, y, z, flags, (10h, 14h, 18h outputs), 1Ch: the 1/z slot
++verts:
++    dd 1.5, -2.25, 3.0, 0, 0, 0, 0, 0
++    dd -100.0, 50.0, 0.001, 0, 0, 0, 0, 0
++    dd 0.0, 0.0, 0.0, 0, 0, 0, 0, 0                 ; z = 0: infinity
++    dd 1.0e30, -1.0e30, 1.0e-30, 0, 0, 0, 0, 0
++    dd 7.0, 8.0, -9.0, 0, 0, 0, 0, 0
++    dd 1.0e-38, 2.0e-38, 1.0e38, 0, 0, 0, 0, 0
++    dd 0x7fc00000, 1.0, 2.0, 0, 0, 0, 0, 0          ; a NaN
++    dd 3.0, 4.0, 0x00000001, 0, 0, 0, 0, 0          ; a denormal z
+diff --git a/tests/programs/x87_unreal_xform.json b/tests/programs/x87_unreal_xform.json
+new file mode 100644
+index 0000000..5a398cf
+--- /dev/null
++++ b/tests/programs/x87_unreal_xform.json
+@@ -0,0 +1,19 @@
++{
++  "asm": "x87_unreal_xform.asm",
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "continue_on_hlt": true,
++  "requires_x87": true,
++  "cycles": 3000000
++}
+\ No newline at end of file
+diff --git a/tests/tb_x87_core.sv b/tests/tb_x87_core.sv
+index 63ba827..f241cd9 100644
+--- a/tests/tb_x87_core.sv
++++ b/tests/tb_x87_core.sv
+@@ -27,7 +27,7 @@ always #5 clk = ~clk;
+ x87_control dut (
+     .clk(clk), .reset(reset),
+     .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+-    .direct_m32_valid(1'b0), .direct_m32_fop(11'h000),
++    .direct_m32_valid(1'b0), .direct_m32_busy(1'b0), .direct_m32_fop(11'h000),
+     .direct_m32_data(32'h0), .direct_m32_ready(),
+     .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+     .word_in_data(word_in_data), .word_in_ready(word_in_ready),
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index be9e102..a827182 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -17,6 +17,7 @@ module x87_control
+     output logic        cmd_ready,              // Core can accept cmd_fop now.
+ 
+     input  logic        direct_m32_valid,       // Direct path posts a fault-checked m32 operand.
++    input  logic        direct_m32_busy,        // ...or may this clock (no stall or cancel terms)
+     input  logic [10:0] direct_m32_fop,         // Memory-form FOP for direct_m32_data.
+     input  logic [31:0] direct_m32_data,        // Operand returned by demand memory.
+     output logic        direct_m32_ready,       // One-entry direct command queue is available.
+@@ -1255,13 +1256,13 @@ wire p5_take_direct = direct_m32_valid && direct_m32_ready && (p5_kind_direct !=
+ // (registered terms: the unit's launch takes it; never with another entry)
+ assign st_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && (queue_safe || careful) &&
+                       !p5_fldcw_queued &&
+-                      !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid;
++                      !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_busy;
+ wire p5_take_st_now = st_now_valid && st_now_ready;
+ wire  [4:0] p5_kind_rc0 = p5_kind_reg(rc_now_fop);
+ wire  [4:0] p5_kind_rc = (p5_kind_rc0 == PK_NONE) ? PK_CORE : p5_kind_rc0;
+ assign rc_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && (queue_safe || careful) &&
+                       !p5_fldcw_queued &&
+-                      !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid &&
++                      !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_busy &&
+                       (p5_kind_rc != PK_STM);
+ wire p5_take_rc = rc_now_valid && rc_now_ready;
+ wire fxch_q_take = cmd_valid && cmd_is_fxch && !fxch_q_valid && !direct_m32_pending &&
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index a06f50d..5e1bcfc 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -275,6 +275,10 @@ assign e1_limb1 = {2'b0, e1_p00_hi} + {2'b0, e1_p01_lo} + {2'b0, e1_p10_lo};
+ logic [30:0] e1_limb2;
+ assign e1_limb2 = {2'b0, e1_p01_hi} + {2'b0, e1_p10_hi} +
+                   {4'b0, e1_p11[26:0]} + {29'b0, e1_limb1[28:27]};
++// ...and the top (in E1: E2 starts from the whole product, its top bit a
++// register; E2's rounding and range check missed timing behind this add)
++logic [31:0] e1_top_sum;
++assign e1_top_sum = {1'b0, e1_p11[57:27]} + {28'b0, e1_limb2[30:27]};
+ 
+ // ---------------------------------------------------------------------
+ // E2 registers
+@@ -287,11 +291,12 @@ logic [TW-1:0] e2_tag;
+ logic    [1:0] e2_pc, e2_rc;
+ logic   [55:0] e2_work;         // add: the normalized sum
+ logic signed [16:0] e2_exp;     // unbounded
++logic signed [16:0] e2_exp1;    // ...plus one (a product with its top bit set)
+ logic          e2_sign, e2_zero;
+ logic   [26:0] e2_p00_lo;
+-logic   [57:0] e2_p11;
++logic   [30:0] e2_top;
+ logic   [26:0] e2_limb1_lo;
+-logic   [30:0] e2_limb2;
++logic   [26:0] e2_limb2;
+ 
+ // the window to round: the normalized sum, or the product normalized (by
+ // one bit) to {sig, G, R, S}; then one rounding for both (a tiny result
+@@ -299,19 +304,17 @@ logic   [30:0] e2_limb2;
+ x87_ranged_t e2_packed;
+ always_comb begin
+     logic [111:0] product;
+-    logic  [31:0] top_sum;
+     logic  [55:0] w56;
+     logic signed [16:0] exp;
+     logic  [67:0] prepared, rounded;
+     logic         g, st, inc, tiny;
+-    top_sum = {1'b0, e2_p11[57:27]} + {28'b0, e2_limb2[30:27]};
+-    product = {top_sum[30:0], e2_limb2[26:0], e2_limb1_lo, e2_p00_lo};
++    product = {e2_top, e2_limb2, e2_limb1_lo, e2_p00_lo};
+     if (!e2_mul) begin
+         w56 = e2_work;
+         exp = e2_exp;
+     end else if (product[111]) begin
+         w56 = {product[111:57], |product[56:0]};
+-        exp = e2_exp + 17'sd1;
++        exp = e2_exp1;
+     end else begin
+         w56 = {product[110:56], |product[55:0]};
+         exp = e2_exp;
+@@ -401,12 +404,13 @@ always_ff @(posedge clk) begin
+     e2_rc <= e1_rc;
+     e2_sign <= e1_sign;
+     e2_exp <= e1_mul ? e1_exp : e1_norm_exp;
++    e2_exp1 <= e1_exp + 17'sd1;
+     e2_work <= e1_norm;
+     e2_zero <= e1_sum == 57'h0;
+     e2_p00_lo <= e1_p00_lo;
+-    e2_p11 <= e1_p11;
++    e2_top <= e1_top_sum[30:0];
+     e2_limb1_lo <= e1_limb1[26:0];
+-    e2_limb2 <= e1_limb2;
++    e2_limb2 <= e1_limb2[26:0];
+ 
+     // E2 -> out
+     tag_out <= e2_tag;
+diff --git a/x87/x87_pkg.sv b/x87/x87_pkg.sv
+index 13dd2f6..89c3c41 100644
+--- a/x87/x87_pkg.sv
++++ b/x87/x87_pkg.sv
+@@ -517,10 +517,15 @@ function automatic x87_ranged_t pack_ranged(
+     input logic              rounded_up_in
+ );
+     x87_ranged_t r;
+-    logic             carry, lead;
++    logic             carry, lead, ovf0, ovf1;
+     logic      [52:0] sig;
+-    logic signed [16:0] e2;
++    logic signed [16:0] e2, e1;
+     begin
++        // (e and e + 1 and both range checks side by side, then the
++        // rounding's carry picks: the carry comes last)
++        e1 = e + 17'sd1;
++        ovf0 = e >= 17'sh7fff;
++        ovf1 = e >= 17'sh7ffe;
+         r = '0;
+         r.value.sign = sign;
+         r.inexact = inexact_in;
+@@ -531,7 +536,7 @@ function automatic x87_ranged_t pack_ranged(
+             sig = carry ? {1'b1, 52'h0} : {w[23:0], 29'h0};
+         else
+             sig = carry ? {1'b1, 52'h0} : w[52:0];
+-        e2 = e + (carry ? 17'sd1 : 17'sd0);
++        e2 = carry ? e1 : e;
+         if (tiny) begin
+             r.underflow = inexact_in;
+             r.value.sig = sig;
+@@ -544,7 +549,7 @@ function automatic x87_ranged_t pack_ranged(
+                 r.value.exp = 15'd0;
+                 r.value.class_id = X87_DENORMAL;
+             end
+-        end else if (e2 >= 17'sh7fff) begin
++        end else if (carry ? ovf1 : ovf0) begin
+             r.overflow = 1'b1;
+             r.inexact = 1'b1;
+             if (overflow_to_infinity(sign, mode)) begin
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index cb1c450..76ca988 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -324,9 +324,14 @@ wire         own_read = !dread_ok && ((st_read_req && !st_read_issued_r) || (pf_
+ assign direct_taken = direct_active || direct_ld_r || direct_reg_r || direct_st_r || direct_ld64_r ||
+                       direct_wait_r ||
+                       direct_rs_r;
+-wire         ld64_valid = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_go && bridge_drained;
+-wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
+-                         !(ld64_valid && direct_ready);
++wire         ld64_ready_now = direct_ld64_r && ld64_hi_r && !ld64_done_r && bridge_drained;
++wire         ld64_valid = ld64_ready_now && store_go;
++// (no store_go in the hold: it adds only !stall_mem to store_word, and a
++// memory stall stalls the word anyway; store_go behind the hold fed the
++// global stall from paging's late stall_mem, p84 -0.7 ns)
++wire         ld64_hold = ld64_ready_now && store_word && !direct_ready;
++wire         ld64_hold_more = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
++                              !ld64_ready_now;
+ assign direct_reg_taken = direct_reg_r;
+ // (the m80 and BCD loads' stream overlay records the pointers too)
+ assign direct_load_taken = direct_ld_r || direct_ld64_r || (rs2_r && !sv_env);
+@@ -341,10 +346,10 @@ wire  [31:0] direct_lane_data = mem_rdata >> {direct_lane_r, 3'b000};
+ // With FAST the store word goes on in the cycle its result arrives.
+ logic        ctl_uop_hold;         // control: the program step is not done
+ assign store_hold = ctl_uop_hold || (direct_st_r && store_word && (st_state != ST_DONE) &&
+-                     !(FAST && store_opr_commit)) || ld64_hold ||
++                     !(FAST && store_opr_commit)) || ld64_hold || ld64_hold_more ||
+                     // (FRSTOR's port write: held while the bridge is busy, its
+                     // registered state; an idle bridge takes it now)
+-                    (direct_rs_r && store_go && !rs_done_r && !(FAST ? dwr_open : br_idle));
++                    (direct_rs_r && store_word && !rs_done_r && !(FAST ? dwr_open : br_idle));
+ // (the bridge's registered idle state, not its acceptance: that depends on
+ // paging's request and so on this stall)
+ assign direct_stall = (direct_active && !direct_release && !tok_r) || store_hold ||
+@@ -535,6 +540,10 @@ if (ENABLE_X87) begin : gen_x87
+         .clk(clk), .reset(!reset_n), .tx_abort(tx_abort), .tx_commit(direct_launch),
+         .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+         .direct_m32_valid(direct_valid || ld64_valid || st_hand_valid),
++        // (the same without store_go and cancel, for the register forms'
++        // and stores' ready: a clock's refusal at most)
++        .direct_m32_busy(direct_valid || ld64_ready_now ||
++                         (FAST && st_hand_r && !st_hand_done_r && bridge_drained)),
+         .direct_m32_fop((tok_r && !tok_new_r) ? tok_fop_r : direct_fop),
+         .direct_m32_data(ld64_valid ? ld64_lo_r : direct_data_r), .direct_m32_ready(direct_ready),
+         .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),

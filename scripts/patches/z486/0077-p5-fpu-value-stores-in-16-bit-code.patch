@@ -1,0 +1,209 @@
+P5 only: the value-store and m64-load overlays in 16-bit code too
+(docs/FPU-P5.md 8.6, D5, second part).
+
+An x87 memory operand's width does not depend on the operand size, but the
+store words' writes took it, so the m32 and m64 store overlays (B10, B12)
+and the m64 load overlay (B16) switched to their 386 routines (and port
+cycles) in 16-bit code or behind a 66h prefix. Their words now count as
+32-bit: the operand-size registers load 32 at their issue (z486.sv
+x87_size32), the unit takes them in either size, and the D2 switch no
+longer sends them to the routines. The segment-limit check also sees the
+4-byte access these are.
+
+New test x87_store16 (66h-prefixed FST/FSTP m32 and m64, FLD/FILD m64,
+FISTP m64; the bytes around each operand checked).
+
+diff --git a/z486.sv b/z486.sv
+index 4974564..37fa27c 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -715,6 +715,9 @@ wire       x87_st2 = (P5 != 0) && (i_bus.entry_point == 12'hB12);
+ // (and its m64 load overlay, B16: no fallback words either; 16-bit code
+ // switches, as the unit takes m64 loads in 32-bit code only)
+ wire       x87_ld2 = (P5 != 0) && (i_bus.entry_point == 12'hB16);
++// (these three move dwords whatever the operand size: their words count as
++// 32-bit, so they go direct in 16-bit code too)
++wire       x87_size32 = x87_st1 || x87_st2 || x87_ld2;
+ // (and FNSTSW AX's, B1C: the status read retires; held while the store path
+ // is busy, as the stores)
+ wire       x87_sw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1C);
+@@ -739,15 +742,10 @@ wire [31:0] x87_ptr_fip, x87_ptr_fcs, x87_ptr_fdp;
+ // P5: FNSTSW m16 (DD /7) as FNSTCW (its overlay, B1E), the status word
+ wire       x87_stsw_m16 = (P5 != 0) && (i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDD) &&
+                           (i_bus.modrm[5:3] == 3'd7);
+-// (the unit's own operand-size test, x87_unit direct_data32)
+-wire       x87_d2_data32 = i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+-                                           ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
+-                           ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)) ||
+-                           x87_stsw_m16;
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           (x87_d2_fallback != i_bus.entry_point) &&
+                           (!(!CR0[3] && !CR0[2] && !x87_off && x87_queue_safe) ||
+-                           ((x87_st1 || x87_st2 || x87_ld2) && !x87_d2_data32) ||
++                           // (the value stores and m64 loads go in 16-bit code too: x87_size32)
+                            ((x87_sv2 || x87_rs2) && (!i_bus.data32 || !CR0[0] || EFLAGS[17])));
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                         (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1) && !x87_store_idle) ||
+@@ -2956,16 +2954,18 @@ always_ff @(posedge clk) begin
+         srcreg_size_src <= 2'd1;
+     end else if (i_issue && !halted) begin
+         // Instruction start: widths have already been resolved in D1.
+-        op_size <= i_bus.operand_size;
+-        op_size_decode <= i_bus.operand_size;
+-        op_size_src <= i_bus.operand_size;
+-        op_size_du <= i_bus.operand_size;
+-        op_size_dw <= i_bus.operand_size;
+-        op_size_src_decode <= i_bus.operand_size;
+-        srcreg_size <= i_bus.source_size;
+-        srcreg_size_decode <= i_bus.source_size;
+-        srcreg_size_src <= i_bus.source_size;
+-        srcreg_size_src_decode <= i_bus.source_size;
++        // (P5: the x87 value-store and m64-load overlays move dwords in any
++        // operand size, x87_size32)
++        op_size <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        op_size_decode <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        op_size_src <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        op_size_du <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        op_size_dw <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        op_size_src_decode <= x87_size32 ? 2'd2 : i_bus.operand_size;
++        srcreg_size <= x87_size32 ? 2'd2 : i_bus.source_size;
++        srcreg_size_decode <= x87_size32 ? 2'd2 : i_bus.source_size;
++        srcreg_size_src <= x87_size32 ? 2'd2 : i_bus.source_size;
++        srcreg_size_src_decode <= x87_size32 ? 2'd2 : i_bus.source_size;
+     end else if (uc_exec) begin
+         // Microcode BITS operations
+         case (uc_aluop)
+@@ -3437,7 +3437,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+                      (i_bus.modrm[5:3] == 3'd4)) || x87_ld80),
+     // (FIST/FISTP m16 and FNSTCW count as 32-bit: their overlays set the
+     // word width themselves, so they go direct in either operand size)
+-    .direct_data32(i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
++    .direct_data32(i_bus.data32 || x87_size32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+                                     ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
+                    ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)) ||
+                    x87_stsw_m16),
+diff --git a/tests/programs/x87_store16.json b/tests/programs/x87_store16.json
+new file mode 100644
+index 0000000..e86d4cd
+--- /dev/null
++++ b/tests/programs/x87_store16.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_store16.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 20000000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_store16.asm b/tests/programs/x87_store16.asm
+new file mode 100644
+index 0000000..b051615
+--- /dev/null
++++ b/tests/programs/x87_store16.asm
+@@ -0,0 +1,54 @@
++; x87_store16.asm - FST/FSTP m32 and m64, FISTP m64 and FLD/FILD m64 in
++; 16-bit code (real mode) and with a 66h prefix in 32-bit code: the operand
++; size does not change an x87 memory operand's width. The Pentium-like CPU's
++; value-store and m64-load overlays move dwords in any operand size (z486.sv
++; x87_size32). The bytes around each operand must stay.
++BITS 32
++ORG 0
++times 0x200 - ($ - $$) db 0x90
++start:
++    mov esp, 0x8000
++    fninit
++    mov dword [0x15000], 0xA5A5A5A5
++    mov dword [0x15004], 0xA5A5A5A5
++    mov dword [0x15008], 0xA5A5A5A5
++    mov dword [0x1500C], 0xA5A5A5A5
++    mov dword [0x15010], 0xA5A5A5A5
++    ; 66h prefix in 32-bit code
++    fld1
++    db 0x66
++    fst dword [0x15000]                     ; 3F800000
++    db 0x66
++    fstp qword [0x15004]                    ; 3FF0000000000000
++    cmp dword [0x15000], 0x3F800000
++    jne bad
++    cmp dword [0x15004], 0
++    jne bad
++    cmp dword [0x15008], 0x3FF00000
++    jne bad
++    cmp dword [0x1500C], 0xA5A5A5A5
++    jne bad
++    db 0x66
++    fld qword [0x15004]
++    fistp qword [0x15010]
++    cmp dword [0x15010], 1
++    jne bad
++    cmp dword [0x15014], 0
++    jne bad
++    db 0x66
++    fild qword [0x15010]
++    db 0x66
++    fistp qword [0x15010]
++    cmp dword [0x15010], 1
++    jne bad
++    fnstsw ax
++    test ax, 0x3800
++    jnz bad
++    mov al, 1
++    out 0xE0, al
++    hlt
++bad:
++    mov al, 0xff
++    out 0xE0, al
++    hlt
++times 0x800 - ($ - $$) db 0

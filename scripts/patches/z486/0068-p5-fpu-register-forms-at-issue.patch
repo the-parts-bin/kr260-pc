@@ -1,0 +1,244 @@
+P5 only: register forms enter control's queue at issue, not through the
+bridge (docs/FPU-P5.md 8.6, step D1, first part).
+
+A register form the unit takes posts its FOP into a new control port in its
+issue cycle (x87_unit rc_hand_now, x87_control rc_now_*, ready from
+registered terms and the FOP's kind), when the bridge is drained and
+nothing older can still fault (z486.sv rc_quiet: no demand access in paging,
+no write in the word beside the issue). Forms the unit does itself go in
+with their kind; the others with a new kind, PK_CORE, which the unit never
+does, so at the head it is replayed into the core dispatcher in order (the
+path register forms with special operands already took). Otherwise the form
+posts its command through the bridge as before. A copy followed by a store
+gains a clock (FLD ST; FISTP m64 11.1 -> 10.0); the core's own forms lose
+up to one (the replay's registered step).
+
+x87_ld_d2 gets part 10: register forms right behind writes and a read that
+fault (a missing page, and with CR0.WP a read-only page whose translation is
+in the TLB); the #PF handler now flushes the page it maps.
+
+diff --git a/z486.sv b/z486.sv
+index f02cbc7..565fe49 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -3437,6 +3437,9 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .direct_ld_commit(uc_exec && i_first &&
+                       ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A))),
+     .ld_busy(x87_ld_busy),
++    // (no write in flight and none in the word beside the issue: nothing older
++    // can fault after a register form's FOP is in control's queue)
++    .rc_quiet(paging_demand_idle && !(uc_active && uc_is_write)),
+     .debug_state(dbg_x87_state),
+     .debug_cw(dbg_x87_cw)
+ );
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 649cba0..37babaa 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -78,6 +78,8 @@ module x87_unit #(
+     input  logic        direct_d2_accepted, // ...and the L1 took the probe
+     input  logic [1:0]  direct_d2_lane,     // ...its byte lane
+     input  logic        direct_ld_commit,   // the load overlay's word executes: the instruction ends
++    input  logic        rc_quiet,           // FAST: nothing older can still fault (no write in
++                                            //   flight): a register form may enter control at issue
+     output logic        ld_busy,            // FAST: a load that probed from D2 still owns the
+                                             //   direct transport: x87 forms wait in D2
+     output logic [31:0] debug_state,
+@@ -186,6 +188,12 @@ logic        st_one_r;             // FAST: a one-word store overlay (direct_one
+ // is drained (control's st_now port, registered ready); else a cycle later
+ // as the other stores (st_hand_valid)
+ wire         st_now_ready;
++// D1 (FPU-P5.md 8.6): a register form of the queue's kinds enters control's
++// queue in its issue cycle (control's rc_now port), not through the bridge,
++// when the bridge is drained and nothing older can fault any more
++wire         rc_now_ready;
++wire         rc_hand_now;
++wire         rc_take_now;
+ wire         st_hand_now;
+ wire         st_take_now;
+ // With FAST every direct store (m32, m64, FNSTSW AX) posts its command
+@@ -292,6 +300,8 @@ wire   st_go = ENABLE_X87 && direct_candidate && direct_store &&
+                // handoff (st_hand_valid) waits for the bridge to drain)
+                (FAST || !dcmd_pending_r) &&
+                (st_state == ST_IDLE);
++assign rc_hand_now = FAST && direct_launch && direct_reg_go && rc_quiet && bridge_drained && !cancel;
++assign rc_take_now = rc_hand_now && rc_now_ready;
+ assign st_hand_now = FAST && direct_launch && direct_hand_now && st_go && !direct_status &&
+                      queue_safe && bridge_drained && !cancel;
+ assign st_take_now = st_hand_now && st_now_ready;
+@@ -386,6 +396,7 @@ if (ENABLE_X87) begin : gen_x87
+         .direct_m32_data(ld64_valid ? ld64_lo_r : direct_data_r), .direct_m32_ready(direct_ready),
+         .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),
+         .st_now_valid(st_hand_now), .st_now_fop(direct_fop_d2), .st_now_ready(st_now_ready),
++        .rc_now_valid(rc_hand_now), .rc_now_fop(direct_fop_d2), .rc_now_ready(rc_now_ready),
+         .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+         .word_in_data(word_in_data), .word_in_ready(word_in_ready),
+         .read_req_valid(read_req_valid || dread_req),
+@@ -400,6 +411,7 @@ if (ENABLE_X87) begin : gen_x87
+     );
+ end else begin : gen_no_x87
+     assign st_now_ready = 1'b0;
++    assign rc_now_ready = 1'b0;
+     assign dread_ok = 1'b0;
+     assign dread_req = 1'b0;
+     assign dread_now = 1'b0;
+@@ -594,7 +606,7 @@ always_ff @(posedge clk) begin
+                                  direct_allowed && error_n && busy_n && !dcmd_pending_r;
+             direct_st_r         <= sv_go || st_go;
+             direct_reg_r        <= direct_reg_go;
+-            dcmd_pending_r      <= direct_reg_go;
++            dcmd_pending_r      <= direct_reg_go && !rc_take_now;
+             if (!tok_keep) begin
+                 direct_issued_r     <= tok_go;
+                 direct_crossing_r   <= 1'b0;
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 43d45a8..6753c8e 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -27,6 +27,11 @@ module x87_control
+     input  logic        st_now_valid,
+     input  logic [10:0] st_now_fop,
+     output logic        st_now_ready,
++    // FAST: a register form's FOP in its issue cycle (D1, FPU-P5.md 8.6),
++    // for the queue's own kinds; ready from registered terms and the FOP
++    input  logic        rc_now_valid,
++    input  logic [10:0] rc_now_fop,
++    output logic        rc_now_ready,
+ 
+     input  logic        word_in_valid,          // Operand-transfer word is valid.
+     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
+@@ -1025,7 +1030,9 @@ localparam logic [4:0] PK_NONE = 5'd0, PK_ARITH = 5'd1, PK_FLDST = 5'd2, PK_FXCH
+                                            // (a command: the CPU reads the result)
+                        PK_MCMP = 5'd17,    // FCOM/FCOMP m32/m64, FICOM/FICOMP m16/m32
+                        PK_FRND = 5'd18,    // FRNDINT
+-                       PK_LDI64 = 5'd19;   // FILD m64
++                       PK_LDI64 = 5'd19,   // FILD m64
++                       PK_CORE = 5'd20;    // a register form the core does (D1: queued at issue,
++                                           // replayed into the core dispatcher in order)
+ function automatic logic p5_kind_is_load(input logic [4:0] k);
+     return ((k >= PK_LDM32) && (k <= PK_LDI32)) || (k == PK_LDI64);
+ endfunction
+@@ -1184,6 +1191,12 @@ wire p5_take_direct = direct_m32_valid && direct_m32_ready && (p5_kind_direct !=
+ assign st_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
+                       !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid;
+ wire p5_take_st_now = st_now_valid && st_now_ready;
++wire  [4:0] p5_kind_rc0 = p5_kind_reg(rc_now_fop);
++wire  [4:0] p5_kind_rc = (p5_kind_rc0 == PK_NONE) ? PK_CORE : p5_kind_rc0;
++assign rc_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++                      !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid &&
++                      (p5_kind_rc != PK_STM);
++wire p5_take_rc = rc_now_valid && rc_now_ready;
+ wire fxch_q_take = cmd_valid && cmd_is_fxch && !fxch_q_valid && !direct_m32_pending &&
+                    !direct_hi_pending && queue_safe;
+ // The core idle but for a stack write still in flight (core_cmd_ready
+@@ -1419,6 +1432,7 @@ always_comb begin
+             p5h_can = !p5h_empty0 && p5h_ld_ok && p5_pipe_class(p5h_op0) &&
+                       p5_range_ok(p5h_op, p5h_rev ? p5h_opm : p5h_op0, p5h_rev ? p5h_op0 : p5h_opm);
+         end
++        PK_CORE: p5h_can = 1'b0;                            // replayed into the core
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
+     // a divide the unit takes: started once its operands are ready, it
+@@ -2147,6 +2161,14 @@ always_ff @(posedge clk) begin
+                 p5q_ldraw[tail] <= 80'h0;
+                 p5q_ldok[tail] <= 1'b1;
+             end
++            if (p5_take_rc) begin
++                p5q_fop[tail] <= rc_now_fop;
++                p5q_kind[tail] <= p5_kind_rc;
++                p5q_lo[tail] <= 32'h0;
++                p5q_hi[tail] <= 32'h0;
++                p5q_ldraw[tail] <= 80'h0;
++                p5q_ldok[tail] <= 1'b1;
++            end
+             if (p5_take_st_now) begin
+                 p5q_fop[tail] <= st_now_fop;
+                 p5q_kind[tail] <= p5_kind_mem(st_now_fop);
+@@ -2323,7 +2345,7 @@ always_ff @(posedge clk) begin
+             // newest entry: the CPU waits on it), goes: the restart posts it again
+             p5_drop = tx_abort && (p5q_count != 3'd0) && !pop_head &&
+                       (p5q_kind[p5q_head + p5q_count[1:0] - 2'd1] == PK_STM);
+-            p5q_count <= p5q_count + {2'b0, p5_take_cmd || p5_take_direct || p5_take_st_now} - {2'b0, pop_head} -
++            p5q_count <= p5q_count + {2'b0, p5_take_cmd || p5_take_direct || p5_take_st_now || p5_take_rc} - {2'b0, pop_head} -
+                          {2'b0, p5_drop};
+         end
+ 
+diff --git a/tests/programs/x87_ld_d2.asm b/tests/programs/x87_ld_d2.asm
+index ea6574a..03bbb59 100644
+--- a/tests/programs/x87_ld_d2.asm
++++ b/tests/programs/x87_ld_d2.asm
+@@ -18,6 +18,10 @@
+ ;  9. m64 loads (the P5 overlay without fallback words): FLD m64, FADD m64,
+ ;     FILD m64, and FLD m64 with a 66h prefix (16-bit operand size: the
+ ;     D2 switch takes the 386 routine): 2.5 + 0.25 = 2.75, -5, 2.5
++; 10. a register form right behind a write, then a read, to a page that is
++;     not present: the FADD runs once each time (1 + 1 = 2, then 2 + 1 = 3);
++;     then with CR0.WP behind a write to a read-only page whose translation
++;     is in the TLB (the write faults after it was posted): 3 + 1 = 4
+ 
+ BITS 32
+ ORG 0
+@@ -53,6 +57,8 @@ pf_handler:
+     cmp eax, [REF + 0x204]
+     jne fail_handler
+     mov dword [PTE], PAGE | 3
++    mov eax, PAGE
++    invlpg [eax]
+     pop eax
+     add esp, 4
+     iretd
+@@ -280,6 +286,54 @@ fault6:
+     test ax, 0x3800
+     jnz fail
+ 
++    ; 10. register forms behind a faulting write and read
++    fld1
++    fld1
++    mov dword [REF + 0x204], fault10a
++    mov dword [REF + 0x200], 0
++    call unmap
++fault10a:
++    mov dword [PAGE + 0x30], 1
++    fadd st0, st1                           ; 2
++    cmp dword [REF + 0x200], 1
++    jne fail
++    mov dword [REF + 0x204], fault10b
++    call unmap
++fault10b:
++    mov eax, [PAGE + 0x30]
++    fadd st0, st1                           ; 3
++    cmp dword [REF + 0x200], 2
++    jne fail
++    mov eax, cr0
++    or eax, 0x00010000                      ; WP
++    mov cr0, eax
++    jmp short .wp
++.wp:
++    mov dword [PTE], PAGE | 1               ; present, read-only
++    mov eax, PAGE
++    invlpg [eax]
++    mov eax, [PAGE + 0x30]                  ; its translation into the TLB
++    mov dword [REF + 0x204], fault10c
++fault10c:
++    mov dword [PAGE + 0x30], 2
++    fadd st0, st1                           ; 4
++    cmp dword [REF + 0x200], 3
++    jne fail
++    cmp dword [PAGE + 0x30], 2
++    jne fail
++    mov eax, cr0
++    and eax, 0xFFFEFFFF
++    mov cr0, eax
++    jmp short .nowp
++.nowp:
++    fstp dword [REF + 52]
++    fstp st0
++    cmp dword [REF + 52], 0x40800000        ; 4.0
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++
+     mov al, 1
+     out STATUS_PORT, al
+     hlt

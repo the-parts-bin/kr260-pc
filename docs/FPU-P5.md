@@ -729,3 +729,670 @@ logic does not have (LUTLP-1 after 0053).
    protocol for these forms? (The map carries over, so I would do it.)
 8. **Special values in the pipe** (infinities, NaNs) versus replay: profile
    POD for how often they occur before spending LUTs.
+
+## 8. Completing the in-pipeline FPU (plan, 2026-11-30)
+
+### 8.1 Where it stands
+
+Patches 0034-0063 built most of section 3 inside `x87_control`, behind the
+existing command and direct interfaces rather than as a separate unit: the
+queue (`p5q`), the rename map (`rmap`), the scoreboard (`p5_pend`), the delay
+line and in-order writeback, `x87_p5_pipe` (add/sub/mul, 3 clocks, one a
+clock) and `x87_p5_div`. Register arithmetic, FXCH and FDIV are at the
+Pentium's figures. What is left between z486 and a Pentium is in how
+instructions and their data reach and leave the unit:
+
+| Path today | Clocks | Pentium | Why |
+|---|---|---|---|
+| FLD/FILD m32, m16 | ~4 | 1-3 | demand read through paging; operand registered a clock before the retire |
+| FLD m64 / FILD m64 | 8 / 10 | 1 / 3 | 8 overlay words, two dword reads, `ld64_*` handoff |
+| FST m32, FIST m32 | 5 | 2 | store issues only with nothing in flight; result through the transfer FIFO and a bridge read into OPR_R |
+| FSTP m64 (after a load) | 12.9 | 2 | as above, plus 8 overlay words and the read-ahead |
+| FNSTSW AX | 5 | 2 | waits for the unit to drain; 5 overlay words |
+| `_ftol` | 32 | ~20 | FNSTCW + FLDCW + FISTP m64 + FLDCW, each an overlay |
+| Rare forms (m80, BCD, env, FNSAVE) | slow | | 386 routines through ports F8/FC, the bridge and the transfer FIFO |
+
+The x87 is 21.3k LUTs (18.2% of the device) in p77, the CPU without it
+about 27.5k; the per-module split inside the x87 is not reliable (Vivado
+moves logic across the small instances), so the area won back by removing
+the port path is a result to measure, not a promise.
+
+### 8.2 The end state
+
+One FP front end for every ESC instruction on the P5:
+
+- **Decode.** The decoder's P5 images (patch 0058's mechanism) send every
+  D8-DF form to a new recipe action, `RECIPE_ACTION_FPU`: one uStep for the
+  register forms and the loads, one per dword for the stores. No overlay
+  microcode, no I/O cycles. The decoded FOP goes to the unit's queue at
+  issue (as `direct_fop` now).
+- **Loads.** The VIPT load token gets an FP destination: the fault-checked
+  operand goes into the queue entry instead of a GPR, in the cycle the load
+  retires. m64 needs the D-cache read widened to 64 bits (decision 4); m80 and
+  the env/state images are sequences of such loads (3, 7 or 27 dwords) into a
+  small operand buffer beside the queue.
+- **Stores.** A store recipe's data comes from the unit: the value store's
+  result (ST(0) converted by `fast_fst`/`fast_fist`) is muxed straight onto the
+  store data path when the scoreboard says it is ready, no transfer FIFO, no
+  bridge read, no OPR_R detour. The store's C1/PE and pop move into the delay
+  line, so a store may issue behind work in flight; a faulting write still
+  drops them (the rule of 0011/0024/0025). m80 and the images stream from the
+  operand buffer the same way.
+- **Status.** FNSTSW AX and FNSTCW read the unit's words through the deferred
+  commit path once the scoreboard allows, by recipe.
+- **The slow engine** (transcendentals, FPREM, FSCALE, FXTRACT, BCD, m80 and
+  i64 conversions, specials, unmasked mode) is fed from the unit's queue (the
+  replay path does this already) with its operands from the operand buffer,
+  not from the bridge. Its own command decode then only needs the unit's
+  decoded kind, so the command ROM, the bridge, the transfer FIFO and the
+  386 routines' port cycles go from the P5 build. The 486 keeps all of them.
+- **Exceptions** stay as section 3 says: masked mode in the pipe; ES set or a
+  mask clear sends the instruction to the slow engine, which raises #MF or
+  freezes exactly as now (`event_control.sv` unchanged).
+
+### 8.3 Steps
+
+Each step keeps both suites passing, the 486 bit-identical, and boots the
+PCI machine in simulation before a bitstream.
+
+| Step | Content | Gain | Risk |
+|---|---|---|---|
+| A | Stores straight from the unit: result mux onto the store data path, C1/PE/pop in the delay line, store issue behind work in flight | FST m32 5 -> ~2-3, FSTP m64 12.9 -> ~5, `_ftol` 32 -> ~22 | the commit/fault rules of the store tests |
+| B | FNSTSW AX / FNSTCW / FLDCW by recipe (no overlays) | 5 -> ~2-3 | none new |
+| C | Loads through the VIPT load token, 64-bit D-cache read for m64 | FLD m32 4 -> ~2, FLD m64 8 -> ~2 | the core's most timing-critical paths (load token, stall) |
+| D | The rare forms through the operand buffer; slow engine fed from the queue; remove bridge, transfer FIFO, command ROM and port cycles from the P5 build | area (to be measured), FNSAVE/FRSTOR faster | the many rare forms; FNSAVE/FRSTOR formats (x87_env32, x87_pf_sav*) |
+
+New tests first, as before: a store right behind a long-latency operation
+(FDIV; FSTP), a faulting store behind one, FNSTSW right after a compare in
+flight, loads of every width straight into arithmetic, and the #MF/freeze
+tests section 5 lists as missing.
+
+### 8.4 Design: FP instructions as hardwired recipes (2026-11-30)
+
+Measured first (x87_ops_timing, trace_ucode): an FST m32 is 5 clocks
+whatever its parts. The overlay's words (fallback point, delay slot, store
+word, write, RNI slot), the wait at issue for an older register form's
+command (`!dcmd_pending_r` in `st_go`), and the result's way back (handed to
+control the clock after issue, issued from its queue, through the transfer
+FIFO, then read) each cost about the same, so shortening one moves the wait
+to another: a 4-word overlay and a direct FIFO read (both in, all tests
+pass) left it at 5. Any fallback taken at an overlay's first word keeps a
+delay slot that may carry no RNI, so an overlay cannot get below about 4
+words. The fallback has to move before issue.
+
+**D2 entry switch.** An FP recipe is issued hardwired (one ROM word, the
+port-B word read at the D1 handoff) when the unit can take it, which
+`x87_unit` states from registered terms only (CR0.EM/TS, `queue_safe`,
+its queue and store-path state: today's `st_go` terms). While the
+instruction waits in D2 the same terms are evaluated every clock; if they
+say no, D2 switches it to its fallback entry (`recipe_fallback_entry`, the
+386 routine), re-reads port B with it (`addr_b_ce` with the fallback entry,
+one blocked issue clock), and clears its hardwired recipe so it issues as
+microcode. The switch is one-way and happens before issue; the unit samples
+the same registered terms at issue, so the two cannot disagree. The rare
+cases (CR0.TS for the lazy save's #NM, unmasked exceptions, ES set) pay
+one clock; nothing else changes for them.
+
+**The recipe.** A P5-only recipe per FP form, in the P5 decode images
+(patch 0058's mechanism), discriminated by `commit_sel` 7 (unused; the
+2-bit action field is full): `RECIPE_COMMIT_FPU`, with the kind (register,
+load, store, status) in the recipe's flags. One ROM word: for a store, a
+write whose data comes from the unit; for a register form, nothing (the FOP
+goes to the unit at issue, as now); for a load, the load token (step C).
+
+**Store data.** The write word holds (`store_hold`) until the unit's
+result is valid, then writes in that clock: `mem_wdata` takes the unit's
+result through a bypass (no OPR_R), and the result comes from control at
+the store's issue in its queue, from the conversion, not from the transfer
+FIFO. A store is handed to the unit at issue (not the clock after) and may
+follow a register form whose command is still in flight (control's queue
+orders them). The store's pop, C1 and PE commit at the next issue as now;
+a write that faults after the successor issued (a paging write) must still
+drop them: the successor of an FP store issues in the dead slot only when
+the write took the fast store path (`st_take`, which cannot fault later),
+else after the write is accepted.
+
+**Pointers.** `x87_store_commit` and friends key on the new commit kind
+instead of `ucode_action == X87_OVERLAY`, at the word's execution (held
+words execute once, at release).
+
+**What it opens.** The same switch, recipe kind and data paths carry the
+register forms (no overlay), FNSTSW/FNSTCW, the loads through the load token
+(step C, 64-bit D-cache read for m64), and later MMX: MMX instructions are
+FP-unit recipes on the same register file (`PRF[map[n]]`'s mantissas), with
+their loads and stores on these paths. The overlays and the port protocol
+can then go from the P5 build (step D).
+
+**Order of work.** (1) The D2 entry switch, exercised first by the existing
+overlays (switching to the routine at D2 instead of at the first word: a
+test that the fallback cases still behave, CR0.TS/#NM and an unmasked
+store among them). (2) The store recipe with the bypass and the result at
+control's issue. (3) Register forms and FNSTSW/FNSTCW as recipes. (4) Loads
+through the load token. Each with the suites on both CPUs and a PCI boot.
+
+### 8.5 Progress (2026-11-30)
+
+Step 1 and the first part of step 2, all P5-only, uncommitted in
+cache/z486 (to become patch 0065):
+
+- **D2 entry switch** (z486.sv `x87_d2_switch`, decoder.sv
+  `fallback_skel_entry`, a second port-B load, hardwired_control drops the
+  dead-slot permission): x87 forms the unit cannot take for a static reason
+  (CR0.EM/TS, x87 off, `queue_safe` false; for the m32 store also 16-bit
+  code) switch to their 386 routine before issue, one clock. Seen firing
+  for register forms (9D1 -> 4C1) and FNSTSW AX (A20 -> 3DA).
+- **The m32 store overlay is one word plus its RNI slot** (B10: store word,
+  write and RNI; B11): no fallback words; D2 holds it while the unit's store
+  path is busy (`x87_d2_hold`, from `store_idle`, registered), so the unit
+  always takes it (a simulation check says so). The write takes the result
+  through a bypass in `mem_wdata` in the cycle it arrives.
+- **The store reaches control's queue in its issue cycle** (`st_hand_now`
+  into a new control port `st_now_*`, kind known, ready from registered
+  terms, so no path from the issue into the loads' release); with the
+  bridge not drained it takes the old handoff a clock later. FAST stores no
+  longer wait at issue for a register form's pending command (the handoff
+  waits for the drain instead), and a one-word store frees the store path in
+  its write cycle.
+- Result read straight from control, not through the bridge (`dread_*`).
+
+| | Before | Now | Pentium |
+|---|---|---|---|
+| FST m32, FIST m32 | 5.0 | 3.0 | 2 |
+| FLD ST; FSTP m32 / FISTP m32 | 9.9 | 8.9 | 1+2 |
+
+Tests: both suites 172/172 on x87, p5x and p5w (new: x87_st_inflight,
+x87_d2_switch); x87_chains.py 250 chains (100 of them --extreme), no
+difference from the 486. Found on the way: MOV CR0 does not serialize in
+z486 (an ESC right after setting TS is checked against the old CR0, both
+builds); not fixed.
+
+What is left of a store's 3 clocks: the result through the transfer FIFO
+(registered: delivering it in control's issue cycle would put the 80-to-32
+rounding into the store's hold and data path), and the RNI slot. A store
+behind a load or copy still waits for its writeback (`!p5_inflight`).
+
+After 0065 (to become patch 0066):
+
+- **A store's C1 and PE go through the delay line** (`p5_dl_st`): written
+  at the store's writeback, not at its issue, so a store may issue with
+  older work still in flight (it waited for `!p5_inflight`); a faulting
+  store's flags are cancelled in flight (`tx_abort`). No gain in the
+  benchmark (FLD ST; FSTP is a data dependency), but it removes a wait.
+- **m32/m16 loads probe the L1 from D2** (step C, first part). An m32 or
+  m16 load the unit takes (the overlays 9C5, A2A: FLD m32, the D8 m32
+  arithmetic, FILD m16 and the DE m16 forms) issues its read as a
+  microcode read from the issue address in its D2 cycle
+  (data_access.sv `x87_d2_route`), when the data pipeline is quiet: no
+  older store or demand in flight, no other read or token, a flat readable
+  segment (no segment check due) and not crossing a dword. It resolves in
+  the overlay's word, which no longer waits for the operand: the word ends
+  the instruction and the unit hands the operand to control when it comes
+  (`tok_r`). Until then every x87 form and WAIT waits in D2 (`ld_busy`,
+  free in the hand-over cycle), so control sees the instructions in order;
+  integer instructions go on. A miss holds every uop (the microcode
+  read's strict wait), so nothing younger runs while a fault is still
+  possible; the word itself waits in the resolve cycle unless the
+  translation was known good at issue (the sidecar held the page, or
+  paging is off). Once the word has run, no cancel takes the load back (a
+  younger instruction's fault, an interrupt, a flush). If the L1 refuses
+  the probe, the word reads as before. A page fault restarts from the
+  load's EIP (`ucrd_restart_eip`, as a direct load token's).
+
+| | Before | Now | Pentium |
+|---|---|---|---|
+| FADD m32, FMUL m32 (dependent) | 4.1 | 3.1 | 3 |
+| FLD m32 / FILD m16 / FILD m32; FSTP ST | 6.4 | 5.4 | 1+1 |
+| FIADD m32 | 8.1 | 6.1 | 2x7 (as x87_ops_timing lists it) |
+| FCOM m32; FNSTSW; SAHF | 13.0 | 12.0 | 1+6+2 |
+
+- **m64 loads without fallback words** (P5 overlay B16-B1B: A12-A17's
+  words; 16-bit code takes the D2 switch, as the m64 store): FLD m64 and
+  FILD m64; FSTP ST 10.4 -> 8.4. Both dwords are still microcode reads
+  with their DLY words; a 64-bit read through the D2 probe is the next step.
+
+An m32 load now issues in 2 clocks (the overlay's word and its RNI slot);
+FLD m32; FSTP ST is bound by the dependency in the unit. New test
+x87_ld_d2: back-to-back loads with and without integer work between them,
+FILD m16 at every lane, a load from a missing page, a load followed at once
+by a faulting MOV or store (the load stays done), a load past a segment
+limit (the overlay's own read), a cold line, and FNSTSW/FXCH/WAIT right
+behind loads, and m64 loads (one with a 66h prefix, through the switch).
+
+Step B (patch 0067): **FNSTSW AX and FNSTCW m16 overlays without fallback
+words** (B1C-B1D: the status read retires, AX = OPR_R in the slot; B1E-B20:
+BITS16, then a store word that writes and retires), on the D2 switch and
+hold as the stores. FNSTSW AX 5 -> 3, FNSTCW 6 -> 4, `_ftol` 30 -> 28.
+(x87_ops_timing subtracts an empty loop that ends with FNSTSW, so this
+change shifts every other line of its report up by 0.1-0.5; their raw
+counts drop by one clock, their own closing FNSTSW.) FLDCW stays at 4 (the Pentium takes 8).
+
+### 8.6 Step D plan: the bridge and the port cycles out of the P5 build (2026-12-01)
+
+Where each P5 form goes today:
+
+- **Fully direct** (the bridge only orders them, `bridge_drained`): WAIT,
+  FNSTSW AX, FNSTCW, the m32/m16 loads (9C5, A2A, D2 probe), m64 loads (B16).
+- **Direct entry, still through the bridge or the transfer FIFO**: every
+  4C1 register form (its FOP is a bridge command write: `dcmd_pending_r`,
+  `own_cmd`, `cmd_valid`; non-PK kinds then go through `core_cmd` and the
+  command ROM); value stores (command direct, result through the transfer
+  FIFO, `tx_kind`, `tx_done_pending`/`tx_pop`); FLDCW (`PK_NONE`, the FIFO,
+  `RX_CONTROL`); replays (`p5_dreplay`, `direct_m32_pending`/`hi`, the FIFO);
+  FNSAVE/FRSTOR/FNSTENV/FLDENV 32-bit (commands as port cycles from the
+  routine copies, stream words as unit-owned bridge cycles).
+- **The old routine and port cycles**: DB register forms (FNINIT, FNCLEX...,
+  3CD), FLD/FSTP m80, FBLD/FBSTP (4D3, 538), FNSTSW m16, the 16-bit
+  save/restore formats, invalid forms, and every fallback (the D2 switch:
+  CR0.EM/TS, x87 off, `!queue_safe`; first-word fallbacks). Unmasked
+  exception mode relies on the routines entirely.
+
+The slow engine (x87_executor) has a clean interface already (op,
+operands, transfer word, RC/PC); what feeds it is the core dispatcher
+(`core_cmd_*`, the stack RAM, the command ROM's decode, `rx_kind` operands
+from the FIFO, results through `tx_state_shift`, which FBLD/FBSTP also use as
+scratch and so stays).
+
+Stages, each FAST-gated and tested on both suites, in rising risk:
+
+| Stage | Content | Retires |
+|---|---|---|
+| D1 | Register forms post their FOP into a control port (`st_now` style, registered ready); non-PK FOPs get a `PK_CORE` kind issued to the core dispatcher when the unit is empty; the bridge-acceptance fallback becomes a D2 hold | `dcmd_pending_r`, `own_cmd`, the bridge's chained command, `direct_cmd_free`, `p5_take_cmd` |
+| D2 | Save/restore stream words straight to control's read/write ports; the routine copies' command words become an issue-time `PK_CORE` post; 16-bit formats too | bridge use by FNSAVE/FRSTOR/FNSTENV/FLDENV |
+| D3 | Rare memory forms through an operand buffer: FLD m80/FBLD overlays (three reads into an 80-bit buffer, the last posts the FOP); FSTP m80/FBSTP/FNSTSW m16 store words reading `tx_state_shift`; DB register forms get a 9D1-style overlay | the routines' port cycles for these |
+| D4 | The transfer FIFO out of P5: operands written straight into `rx_payload`, store results read from `tx_state_shift`/`p5h_st` | the FIFO, byte placement/select muxes, the tx generators (likely the largest LUT saving) |
+| D5 | The bridge and port cycles out: unmasked/error mode runs in-unit (D2 holds until `busy_n && !pereq`, #MF/freeze decided at issue); the D2 switch keeps only CR0.EM/TS | the bridge, `posted_pending`, `bridge_drained`, the port-cycle requests |
+| D6 | (optional) the command ROM: one BRAM, little LUT gain | |
+
+D1, first part (patch 0068): register forms post their FOP into control's
+`rc_now` port at issue when the bridge is drained and nothing older can
+fault (`rc_quiet`); non-queue forms go in as `PK_CORE` and are replayed into
+the core dispatcher in order. Otherwise they take the bridge as before; the
+fallback becomes a D2 hold when the bridge goes (D5). FLD ST; FISTP m64
+11.1 -> 10.0, FLD ST; FSTP m32 9.0 -> 7.9; the core's own forms (FSIN...)
+take up to a clock more.
+
+D2, first part (patch 0069): the save stream reads control's data port
+directly (`dread`), the restore stream writes control's `word_in` directly
+once the bridge is empty. The routines' command words remain port cycles.
+FNSAVE 12 clocks faster.
+
+D2, second part (patch 0070): FNSAVE, FNSTENV, FRSTOR and FLDENV in the
+32-bit protected format as stream overlays without the routines: the FOP
+into the queue at issue as `PK_CORE`, D2 held until the unit takes it, the
+image in unrolled words (save: store word and IND step a dword; restore:
+read, wait, hand over a dword), the CPU's pointers put into save dwords 3-5
+and loaded from restore dwords 3-6 (the 386 routine's quirk: CS:opcode =
+FDS low half above FCS). A restarted restore's FOP replays into its still
+open transfer. FNSAVE 148 -> 81 clocks, FRSTOR 169 -> 85 (the Pentium:
+124-151, 70-95). The other formats keep the routines and their port cycles.
+
+D3, first part (patch 0071): FNINIT, FNCLEX and the other DB register forms
+(DB E0-E7, one decode slot) take their own copy of the register overlay,
+the FOP queued at issue as `PK_CORE`, no pointers recorded; FNSTSW m16 (DD
+/7) takes the P5 FNSTCW overlay with the status word.
+
+Fixes, found by new tests (patches 0072, 0073):
+
+- **A save's first write waited for its data with its translation
+  started** (0070). A #PF from it could come before the core had taken the
+  FOP (still queued behind an FDIV) or opened the transfer: nothing to
+  abort, the FOP ran anyway and the restart posted it again (FNSAVE behind
+  an FDIV into a missing page hung). The first dword's store word has no bus
+  cycle now; a plain write follows once the transfer is open. Test
+  x87_pf_save_first.
+- **A restore's hand-over word was offered to control before it was taken**
+  (0070): when control's data port opened for another transfer (an older
+  operand replayed into the core) the word went into that one. The offer
+  now carries the whole condition (`dwr_open`). Found as a hang by the
+  `--extreme` chains once m80 loads used the same path.
+
+D3, second part (patch 0074): FSTP m80 and FBSTP, FLD m80 and FBLD as
+stream overlays (three dwords, the last a word after BITS16; the load's
+last word is handed over with two byte enables, or its other two bytes stay
+in the transfer queue), recording the pointers. Test x87_ld80_replay.
+
+Area (patch 0075): p80 (0067-0070) did not fit (11,305 of 11,211 CLBs; the
+CPU 1,560 LUTs above p77, the decoder 415 of them from the new overlays).
+The microcode ROM's predecode (6,258 LUTs of logic after the ROM, every
+field a function of the word alone) now comes from the ROM image: 93-bit
+words in ucode_pd.hex (scripts/gen_ucode_pd.py, from ucode.hex with the
+same SystemVerilog functions, ucode_predecode.svh), at the cost of a few
+RAMB36; simulation checks every word taken against the functions.
+
+D5, first parts (patches 0076, 0077): the x87 unit itself makes no bridge
+requests any more in the P5 build (register forms wait in D2 for control's
+issue port; simulation checks the unit never asks the bridge), and the value
+stores and m64 loads go direct in 16-bit code too (their words count as
+32-bit, x87_size32). What still reaches the bridge: the 386 routines for
+the 16-bit and real/VM86 save/restore formats, unmasked-exception and
+error mode (`!queue_safe`), CR0.EM/TS (which fault before any port cycle),
+the FPU switched off (the bus sink), FLDCW's operand (the transfer FIFO),
+and the invalid encodings.
+
+D5, completed (patches 0078-0086, 2026-12-01):
+
+- FLDCW is a queue kind (`PK_FLDCW`), loading the control word at the head
+  with nothing in flight; later forms wait at the ports while it is queued.
+- The undefined encodings: 4C1's memory holes are register forms (as the
+  486 runs them); DB register forms take the DB overlay; DF E8-FF take the
+  FNSTSW AX overlay with the control word. DF E1-E7 answer the control word
+  too, as the 486's routine does (the P5 gave the status word since 0067).
+- The microcode ROM grows to 3,584 words.
+- FNSAVE/FNSTENV/FRSTOR/FLDENV in every format: real and virtual-8086 mode
+  take the 32-bit overlays, 16-bit code their 16-bit forms (word fields,
+  reached only by the D2 switch, which now takes any target entry). The
+  pointer fields follow the Intel layouts (16-bit protected: offsets and
+  selectors; real: the linear FIP and FDP around the FOP; the 486 model's
+  routines write leftover temporaries there).
+- Careful mode replaces the routines for unmasked or pending exceptions:
+  every x87 form waits in D2 for the unit and control to be idle; a waiting
+  form with an error pending takes #MF through the FWAIT routine (no port
+  cycle) with CR0.NE, or freezes in D2 until IGNNE# with NE=0; control then
+  replays every queued form into the core, whose exception rules apply.
+- Fixes found on the way: a load the unit took now counts as taken for the
+  whole instruction (an early-released operand made the overlay fall back
+  and run the load again through the routine); FIST/FISTP m16 has a P5
+  overlay without fallback words (it fell back when the store path was
+  busy).
+- No x87 port cycles remain in the P5 build (simulation checks it, and that
+  no overlay falls back to a routine): the bridge is tied off with FAST.
+
+What is left of step D: the transfer FIFO (D4), now used only between the
+unit's ports and the core.
+
+## 9. One sequencer: the x87's programs in the core microcode (plan, 2026-12-02)
+
+P5 build only; the 486 keeps its 387-style x87 unchanged. The aim is the
+real P5's structure: one microcode engine, with the FP unit as datapath.
+It is not an area measure. The measurement in 8.6 bounds everything the x87's
+own control runs at 2,251 LUTs, and most of that is datapath that stays.
+
+### 9.1 What there is to merge
+
+The x87 has three control layers, not one:
+
+| Layer | Where | What it sequences | Size |
+|---|---|---|---|
+| A. Command engine | `x87_control.sv` (4,136 lines) | the command queue, stack and tags, transfers, and multi-operation FSMs: FPREM/FPREM1, FSCALE, FXTRACT, FYL2X/FYL2XP1 (log/exp tables), F2XM1, FPTAN/FSINCOS pairs, BCD | hardwired FSMs |
+| B. Transcendental programs | `x87_control.sv` `poly_*`, `x87_poly_rom.svh` | FSIN/FCOS/FSINCOS/FPTAN/FPATAN as ~100 words of MUL/ADD/SUB/DIV/RND/CMP on a 16-entry scratch | 7-bit PC, 34-bit case ROM |
+| C. Executor microcode | `x87_sequencer.sv` inside `x87_executor.sv` | one numeric operation: the add, multiply, divide and square-root iterations, conversions, rounding | 8-bit PC, 256 x 64-bit BRAM |
+
+Layer C is what the real P5 has as hardwired unit control (its adder,
+multiplier and SRT divider run without microcode), so it stays in the unit.
+The merge is layers B and A: the sequences of operations.
+
+The core microcode is the original 80386 image (51-bit predecoded words) plus
+the P5 overlays above it. The ROM has 3,584 words; CD7-DFF (297 words) is
+free at the top, enough for layer B (about 100 words) and FPREM/FSCALE.
+The log/exp programs may need the next 512-word step (0080's).
+
+### 9.2 The interface: one new micro-op class
+
+A core word of a new kind, X87_UOP (overlay space only), issues one executor
+operation:
+
+- **op**: MUL, ADD, SUB, DIV, RND, CMP, SQRT, or a fixed-point step for the
+  log/exp interpolation.
+- **sources A and B**: ST(i), the scratch (16 x 80 bits, stays in the unit),
+  the constant table, or the transfer register; with abs/negate.
+- **destination**: the scratch, or ST(i) with the command's commit.
+- **rounding**: internal (nearest, 64 bits) or per the control word (the
+  final operation).
+- **predicates for micro-branches**: the executor's compare result, quadrant,
+  swap and id bits (layer B's `x87_poly_pred`), FPREM's quotient bits and
+  loop end, the operand class. These go into the core sequencer's condition
+  set as a P5-only group.
+
+The core waits in the word until the executor finishes (the same hold as a
+store word's), so the integer pipe stalls during these instructions, as on
+the real P5. They are rare and long, so this costs nothing measurable.
+
+### 9.3 Steps
+
+Each step is a separate z486 patch, with the suites on both CPUs, the
+chains, and a Win98 boot on the board.
+
+1. **The X87_UOP class and its hold.** Decode the class in the overlay range,
+   add the operand and destination selection on the unit's side, and expose
+   the predicates. Prove it with a one-word test program (FSCALE's apply
+   step, or an `FLD1; FADD` written as uops) behind a debug switch.
+2. **Layer B.** Generate the transcendental programs into the core ROM
+   (`build_x87_poly.py` emits core words instead of `x87_poly_rom.svh`).
+   FSIN/FCOS/FSINCOS/FPTAN/FPATAN's routine jumps to them after the
+   executor's TRANS classification. Remove `poly_*` and the poly ROM from the
+   P5 build. Check: the transcendental suite and testfloat-style vectors give
+   bit-identical results to today's.
+3. **FPREM/FPREM1 and FSCALE.** Their FSMs become loops in core microcode
+   (divide, round, multiply, subtract; FPREM's partial-remainder loop end as a
+   predicate).
+4. **FYL2X/FYL2XP1/F2XM1 and FXTRACT.** The log/exp table lookup and
+   interpolation become uops on the table ROM, which stays in the unit.
+5. **What's left of layer A.** Stack, tags, the status and control words and
+   the queue stay hardwired; they are the P5 unit's register file and
+   scoreboard, not a sequencer. BCD (FBLD/FBSTP) moves if it is cheap.
+6. **Measure and document.** Per-step OOC numbers for the x87 unit and the
+   core.
+
+### 9.4 Risks
+
+- **Core timing.** The worst path today (p81, -0.303 ns) runs through D2's
+  issue decision; the new condition group and the hold must come from
+  registered state and stay off it.
+- **ROM space.** If the programs outgrow CD7-DFF, the ROM grows to 4,096
+  words as 0080 did (UCODE_ROM_DEPTH and the generators' ROM_DEPTH).
+- **Bit-exactness.** Every program must reproduce today's results bit for
+  bit; the transcendental and FPREM tests compare against the current RTL,
+  not only against the reference.
+- **Area.** Expect roughly neutral: the FSMs and poly engine go (perhaps
+  0.5-1k LUTs), while the uop decode, operand muxes from the core and the
+  condition group are added.
+
+### 9.5 Progress (2026-12-02)
+
+Steps 1 and 2 together, z486 patch 0089:
+
+- **The step class.** `DEST_USTEP_X87_UOP` (7'h75) marks a core word as a
+  program step. Its payload is a 36-bit word in a side ROM beside the core
+  ROM (`ucode_x87.hex`, C00-DFF, one BRAM18), read with port A's address and
+  loaded with the output register (`ucode_rom.sv`, `uc_x87`), so the core's
+  sequencer is the only program counter. The unit holds the step
+  (`uop_hold`, through `store_hold` and `direct_stall`) until it is done.
+- **The routines.** `ucode_optimize.py` reads the programs from
+  `x87_poly_rom.svh` and writes two routines from CD7: sine/cosine (FSIN,
+  FCOS, FSINCOS, FPTAN; 56 steps) and arctangent (FPATAN at D13; 47 steps).
+  Each is a first word (the FOP enters control's queue at issue, as any
+  register form's), the steps, an end word that waits until control is
+  quiet, RNI and its delay slot. The decode ROMs cannot tell these forms
+  from the other D9 /6 and /7 forms, so the D2 switch takes BE4 to them
+  (`x87_d2_trans`), as it takes the save formats to their 16-bit overlays.
+  They are sequenced (early kind SEQ), and neither `x87_reg_rni` nor the
+  back-to-back issue after a register form (`x87_reg_go`) applies to them.
+- **Control.** The program engine keeps its datapath phases (operand fetch,
+  predicate, issue, wait) but takes each word from the core (`POLY_READY`)
+  instead of `poly_pc` and the case ROM, which the P5 build no longer uses.
+  A step whose predicate is false, or any step after the final word, or all
+  of them when the operand needed no program (a special value, a stack
+  fault), goes on once control is quiet after the command
+  (`prog_seen_r`, `prog_skip_r`).
+- **Checks.** `x87_trans_poly` (200 random cases, bit for bit against the
+  program's emulation) and the other transcendental tests pass on the P5.
+  A simulation watchdog stops a step held for 200,000 cycles.
+
+Step 3, z486 patch 0090: **FPREM and FPREM1** are a four-word program
+(divide, round, multiply, subtract; `build_x87_poly.py` FPREM) with their own
+routine at D46, entered by the D2 switch for D9 F5 and D9 F8. Control loads
+ST0 and ST1 into the scratch at dispatch (`POLY_LOAD_A`, `POLY_LOAD_B`) and,
+for this program (`poly_fprem`), rounds per the control word (the RND toward
+zero, or to nearest for FPREM1), takes the quotient's low bits from the RND
+and commits the remainder and C0/C3/C1 at the final word without raising
+exceptions, as the FSM does (the 486 keeps the FSM). Suites 179/179 and
+189/189 x2, 350 chains (FPREM, FPREM1 and the transcendentals against the
+486 model) with no difference.
+
+**What stays in the unit, and why** (decided 2026-12-02): FPTAN's divide and
+FYL2XP1's add are each one executor operation handed to the normal
+completion, not a sequence. FSCALE's bit-serial shift and the log/exp
+lookup, interpolation and normalization are datapath loops, the same kind of
+control as the executor's own iterations (layer C), which the real P5 also
+keeps hardwired. With 0090 the merge is complete: every multi-operation
+x87 sequence on the P5 is stepped by the core's sequencer. p82 is the first
+bitstream with it.
+
+## 10. One executor (plan, 2026-12-02)
+
+P5 build only. The aim is the Pentium's structure: one adder, one
+multiplier, one divider, with every x87 operation on them. Today the P5 has
+two engines: the P5 units (`x87_p5_pipe` add/multiply, `x87_p5_div`) for
+normal operands whose result stays in range, and the 486's `x87_executor`
+for everything else. This is not a speed or area measure (8.6: the
+duplicated executor arithmetic is about 800 LUTs, and special-case
+handling moves into the P5 units); it removes the second engine.
+
+### 10.1 What the old executor still does on the P5
+
+| Use | Today | One-executor home |
+|---|---|---|
+| Add/sub/mul/div of specials (NaN, infinity, zero/invalid cases) | `p5_pipe_class` fails: `PK_CORE` replay | classifier at the queue head: the special result in one clock |
+| Denormal operands (DE) | likewise | normalize assist (a held clock or two) before the unit |
+| Results out of range (tiny, overflow; masked defaults, unmasked wrapped exponent) | `p5_range_ok` fails: replay | shared post-rounder with an unbounded exponent; assist cycles when out of range |
+| FSQRT | executor SQRT | `x87_p5_div` in a square-root mode (same restoring loop) |
+| FDIV with GRS-tailed operands, 64-bit precision | executor DIV | `x87_p5_div` widened (operand tails, precision 11) |
+| Programs (transcendentals, FPREM: internal nearest, 64-bit) | executor ops | the program engine issues its steps to the P5 units |
+| FPTAN divide, FYL2XP1 add, FYL2X multiply | executor ops | the P5 units |
+| FRNDINT, FXTRACT, compare of specials | executor | small hardwired paths beside the rounder / classifier |
+| Conversions: FLD/FST m32/m64 (denormal, special, rounding), FILD/FIST, BCD | executor microprograms | load/store converters (the direct paths' normal-case converters, extended with an assist) |
+| Careful mode | replay into the executor | serialized, on the P5 units |
+
+The executor's own sequencer (layer C, 9.1) goes with it. The 486 keeps
+`x87_executor`, its sequencer and `x87_control`'s command engine unchanged.
+
+### 10.2 Steps
+
+Each is a z486 patch, P5 only, verified by the suites on both CPUs and the
+chains. The chains compare against the 486 model, whose executor is the
+reference, so every step must stay bit for bit identical to it, flags and
+condition codes included.
+
+1. **Post-rounder.** One rounding stage for the pipe and the divider: precision
+   24/53/64, the four rounding modes, tiny results (denormalize, then round),
+   overflow (masked: infinity or the largest finite value; unmasked: the
+   wrapped exponent), flags. Results in range take the current path and
+   latency; out of range takes assist clocks with the queue held. Removes
+   `p5_range_ok`.
+2. **Classifier.** NaN propagation, infinity arithmetic, invalid operations,
+   zero signs, compare of specials, and denormal normalization (assist).
+   Removes `p5_pipe_class`.
+3. **Divider and square root.** Operand tails, 64-bit precision, square-root
+   mode. FDIV/FDIVR/FSQRT never go to the executor.
+4. **Small operations.** FRNDINT, FXTRACT, compares, FCHS/FABS/FXAM, and the
+   rest of `PK_CORE`'s arithmetic.
+5. **Programs and the remaining single operations** issue to the P5 units.
+6. **Careful mode** runs on the P5 units (still serialized; the D2 safe check
+   of section 9's discussion is separate).
+7. **Conversions** in the load/store paths. Then the P5 build no longer
+   instantiates `x87_executor`; `x87_control`'s P5 side keeps the queue,
+   register file, scoreboard, program engine and the save/restore streams.
+8. **Measure** area and timing, update this document.
+
+### 10.3 Risks
+
+- **Timing.** The pipe's E2 gains the rounder's choice; out-of-range work
+  must stay in assist clocks, off the in-range path. The critical path today
+  is the D2 issue chain (p81, p82), not the pipe.
+- **Bit-exactness** in every corner the executor defines: denormal rounding,
+  the m80 operands' GRS tails, pseudo-denormals, NaN payload choice. The
+  chains' extreme mode and the testfloat vectors cover these.
+- **Size.** Probably weeks, like steps A-D. Area roughly neutral.
+
+### 10.4 Progress and findings (2026-12-02)
+
+- **Step 1, z486 0091:** the pipe handles the exponent range (tiny and
+  overflowing sums and products) with the executor's own rule, now shared in
+  `x87_pkg.sv` (`denormalize56`, `pack_ranged`).
+- **Step 2, z486 commit b70a946 (not exported yet):** NaN and infinity
+  operands of add, subtract and multiply are taken by the pipe (their results
+  at E0, IE).
+- **The chains never tried 24- or 53-bit precision** (their control words
+  were 037F-0F7F). With 007F-0E7F added (`scripts/x87_chains.py`), the 486
+  model and the P5 differ already at 0090: 12 of 200 chains, 6 of 100 extreme
+  ones. Every one is the same case, found by `x87step.py` (scratchpad: the
+  FPU state dumped after each instruction on both CPUs): **x + 0 at reduced
+  precision**. The executor's classification returns x unrounded, without PE
+  or C1; the 387/486 rounds the sum to the precision control, as the P5 pipe
+  does. FPREM1's C3 differs through the same case (its subtract meets a zero
+  product). Dropping the shortcut so the executor's datapath runs is not
+  enough: that datapath gives 0 for 0 + x when x's exponent is far above 0.
+- **Denormal operands are scaled wrongly in both add datapaths.** A denormal
+  is held with exponent field 0 and an unnormalized significand (its value
+  0.sig x 2^(1-16383)); the executor and the pipe align and normalize with 0
+  as its exponent, a factor of 2 off. The multiply normalizes only one bit,
+  so a denormal factor also leaves an unnormalized product (read from the
+  code, not yet shown by a test); a denormal divisor very likely breaks the
+  executor's division the same way. The two engines agree with each
+  other here, so the chains cannot see it; the P5 keeps denormals off the
+  pipe until this is fixed.
+- **Consequence:** in these corners the 486 model is not a correct reference,
+  so "bit for bit as the executor" cannot be the test for them.
+
+### 10.5 The reference model and what it fixed (2026-12-02)
+
+The 486 model was not a correct reference in the corners (10.4), so the
+reference is now the host's own x87: `tests/x87_ref_gen.cpp` (z486) computes
+vectors with inline assembly and `tests/tb_x87_ref.sv` runs them through the
+executor (both CPUs' builds), the P5 pipe and divider, and the new remainder
+unit (`make test-x87-ref`, seconds). z486's "64-bit" precision is 53 bits,
+so the host computes those at 53. Seventeen operation kinds: add, sub, mul,
+div, sqrt, FPREM, FPREM1, FCOM, FUCOM, FRNDINT, FST m32/m64, FIST m16/m32/m64,
+FLD m32/m64; operands weighted toward zeros, extended-range denormals, both
+ends of the range, cancellation, infinities and NaNs; precision 24 and 53,
+the four rounding modes. Every unit now matches on 300,000 vectors per seed.
+
+Fixed, in both CPUs (z486 0093 and the next patch):
+- x + 0 rounded to the precision control (PE, C1); a zero aligns to nothing.
+- DE for denormal operands of add, sub, mul, compare, divide, sqrt, FRNDINT
+  and for loading a denormal m32/m64 (with DE unmasked the load is not made).
+- Two NaNs: the quiet one, else the larger significand, else the positive.
+- Denormal operands with exponent 1 (normalized for mul, div, sqrt).
+- Divide and sqrt: tiny results denormalized, not flushed; the masked
+  overflow value at 24-bit precision; C1 for quotients and roots rounded up
+  (also on the P5 divider's writeback), and for FST overflowing to infinity.
+- FPREM and FPREM1 exact (`x87_rem.sv`, one quotient bit a clock): the
+  remainder a - Q b with Q truncated or rounded to nearest even for exponent
+  differences below 64; above, a partial reduction by 2^(D - N) with
+  N = 32 + D mod 32 and C2 set, C0/C1/C3 clear, as the host does. This
+  replaces both the 486's FSM (divide, round, multiply, subtract with the
+  rounded quotient) and the P5 program from 0090: FPREM is an operation of
+  the unit again, as on the real Pentium (a loop on its adder).
+- P5 only (0094): FPREM's program had divided at 64-bit precision.
+
+The chains (`scripts/x87_chains.py`) now also use 24- and 53-bit control
+words, and `x87_fdiv`'s table comes from the host (`tests/x87_fdiv_ref.cpp`).
+Area (out of context): the 486's x87 unit +791 LUTs, the P5's +1,684 since
+0090, before the remainder unit; the P5's comes back when step 7 removes the
+executor from that build.
+
+### 10.6 One executor reached (2026-12-02)
+
+With z486 0096 (the divider takes every divide, and FSQRT) and the next
+patch, the P5 build has no `x87_executor` (nor its sequencer and control
+store): every x87 operation runs in a P5 unit.
+
+| Unit | Operations | Checked against the host x87 |
+|---|---|---|
+| `x87_p5_pipe` | add, sub, mul: any operands (NaN/infinity results at E0, denormals aligned with exponent 1 or normalized, the whole range) | yes |
+| `x87_p5_div` | divide, square root: any operands | yes |
+| `x87_rem` | FPREM, FPREM1 (both CPUs) | yes |
+| `x87_p5_misc` | compare, FRNDINT, the transcendental classification (one clock) | compare, FRNDINT |
+| `x87_p5_cvt` | FLD m32/m64, FILD, FST m32/m64, FIST (one clock) | yes |
+
+The queue head sends its operations to the pipe, the divider (PK_SQRT for
+FSQRT) and FPREM's unit; the operations control starts itself (the
+transcendental programs' steps, FPTAN's divide, careful mode, the slow
+forms) go through the shim to the same units, which hand results back as
+the executor did (commit action and flags). A simulation check stops on any
+operation with no P5 unit. `x87_control`'s command engine, stack, transfers
+and the remaining FSMs (FSCALE's shift, log/exp, BCD) are control, not an
+executor; the transcendental programs step from the core microcode (9).
+
+Next: 64-bit significands in the one datapath (precision first, as the user
+asked), then trimming precision where it buys LUTs.

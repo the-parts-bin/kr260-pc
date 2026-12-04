@@ -1,0 +1,107 @@
+P5 only: FNSAVE/FNSTENV and FRSTOR/FLDENV stream words without the bridge
+(docs/FPU-P5.md 8.6, step D2, first part).
+
+The save stream's store words read control's data port directly (dread, as
+the value stores already did); the restore stream's words go into control's
+word_in port directly once the bridge is empty (the routine's command,
+still posted through it, is then in control ahead of the data); the word is
+held until then. The routines' own command words still go out as port
+cycles. FNSAVE 12 clocks faster (fpusave_timing).
+
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 37babaa..d27028b 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -240,6 +240,13 @@ wire         pf_hit_now = direct_st_r && st_word2_r && store_word &&
+ // (store_go: not while a memory stall holds the word, a cache miss filling
+ // OPR_R among them: OPR_R is the dword the word before read)
+ assign       own_dwr = direct_rs_r && store_go && !rs_done_r && !cancel;
++// FAST (D2, FPU-P5.md 8.6): the word goes into control's data port itself,
++// not through the bridge, once the bridge is empty (the routine's command,
++// posted through it, is then in control ahead of the data)
++logic        ctl_wi_ready;          // control's word_in_ready
++wire         dwr_open = FAST && br_idle && !posted_pending && ctl_wi_ready;
++wire         dwr_direct = FAST && own_dwr && br_idle && !posted_pending;
++wire         own_dwr_br = own_dwr && !FAST;
+ // The unit owns the bridge (paging's x87 cycles wait): from registered terms
+ // and the ROM word only, never the cancel or store_go, which depend on the
+ // stall that paging's acceptance, and so dcmd_sel, feeds. (FRSTOR's port
+@@ -272,7 +279,7 @@ assign store_hold = (direct_st_r && store_word && (st_state != ST_DONE) &&
+                      !(FAST && store_opr_commit)) || ld64_hold ||
+                     // (FRSTOR's port write: held while the bridge is busy, its
+                     // registered state; an idle bridge takes it now)
+-                    (direct_rs_r && store_go && !rs_done_r && !br_idle);
++                    (direct_rs_r && store_go && !rs_done_r && !(FAST ? dwr_open : br_idle));
+ // (the bridge's registered idle state, not its acceptance: that depends on
+ // paging's request and so on this stall)
+ assign direct_stall = (direct_active && !direct_release && !tok_r) || store_hold ||
+@@ -327,6 +334,7 @@ if (ENABLE_X87) begin : gen_x87
+     wire  [3:0] word_in_be;
+     wire [31:0] word_in_data;
+     wire        word_in_ready;
++    assign ctl_wi_ready = word_in_ready;
+     wire        read_req_valid;
+     wire        read_req_data_port;
+     wire  [3:0] read_req_be;
+@@ -353,7 +361,8 @@ if (ENABLE_X87) begin : gen_x87
+     assign req_complete = ((br_idle && req_valid && req_write) || br_read_complete) && !dcmd_sel;
+     assign req_read_complete = br_read_complete && !dcmd_sel;
+     assign req_rdata = br_rdata;
+-    assign dread_ok = FAST && direct_st_r && !direct_sv_r && !st_status_r;
++    // (FNSAVE/FNSTENV's stream words too: D2, FPU-P5.md 8.6)
++    assign dread_ok = FAST && direct_st_r && !st_status_r;
+     assign dread_req = dread_ok && (st_read_req || pf_read_req);
+     assign dread_now = dread_req && read_now_valid;
+     assign rd_complete = dread_ok ? dread_now : br_read_complete;
+@@ -363,7 +372,7 @@ if (ENABLE_X87) begin : gen_x87
+                             pf_hit ? pf_data_r : rd_data;
+     x87_bridge bridge (
+         .clk(clk), .reset(!reset_n),
+-        .req_valid(own_cmd || own_read || own_dwr || (!dcmd_sel && req_valid)),
++        .req_valid(own_cmd || own_read || own_dwr_br || (!dcmd_sel && req_valid)),
+         // (FAST: paging's reads too, the ESC routines' FNSAVE/FNSTENV
+         // streams and status reads: completed with the x87's answer, in the
+         // dispatch cycle when control has the word, not a cycle later)
+@@ -371,10 +380,10 @@ if (ENABLE_X87) begin : gen_x87
+         .req_chain(FAST && own_cmd),
+         .take_cmd(br_take_cmd),
+         .abort(FAST && tx_abort),
+-        .req_data_port(own_cmd ? 1'b0 : own_dwr ? 1'b1 : own_read ? !st_status_r : req_data_port),
+-        .req_write(own_cmd || own_dwr || (!dcmd_sel && req_write)),
+-        .req_be(own_cmd ? 4'h3 : own_dwr ? 4'hF : own_read ? (st_status_r ? 4'h3 : 4'hF) : req_be),
+-        .req_wdata(own_cmd ? {21'd0, direct_fop} : own_dwr ? split_rdata : req_wdata),
++        .req_data_port(own_cmd ? 1'b0 : own_dwr_br ? 1'b1 : own_read ? !st_status_r : req_data_port),
++        .req_write(own_cmd || own_dwr_br || (!dcmd_sel && req_write)),
++        .req_be(own_cmd ? 4'h3 : own_dwr_br ? 4'hF : own_read ? (st_status_r ? 4'h3 : 4'hF) : req_be),
++        .req_wdata(own_cmd ? {21'd0, direct_fop} : own_dwr_br ? split_rdata : req_wdata),
+         .req_accepted(br_accepted), .req_complete(br_complete),
+         .req_read_complete(br_read_complete), .req_rdata(br_rdata),
+         .posted_pending(posted_pending), .idle(br_idle),
+@@ -397,8 +406,8 @@ if (ENABLE_X87) begin : gen_x87
+         .direct_m64(ld64_valid), .direct_m64_hi(split_rdata),
+         .st_now_valid(st_hand_now), .st_now_fop(direct_fop_d2), .st_now_ready(st_now_ready),
+         .rc_now_valid(rc_hand_now), .rc_now_fop(direct_fop_d2), .rc_now_ready(rc_now_ready),
+-        .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+-        .word_in_data(word_in_data), .word_in_ready(word_in_ready),
++        .word_in_valid(word_in_valid || dwr_direct), .word_in_be(dwr_direct ? 4'hF : word_in_be),
++        .word_in_data(dwr_direct ? split_rdata : word_in_data), .word_in_ready(word_in_ready),
+         .read_req_valid(read_req_valid || dread_req),
+         .read_req_data_port(dread_req || read_req_data_port), .read_req_be(dread_req ? 4'hF : read_req_be),
+         .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+@@ -412,6 +421,7 @@ if (ENABLE_X87) begin : gen_x87
+ end else begin : gen_no_x87
+     assign st_now_ready = 1'b0;
+     assign rc_now_ready = 1'b0;
++    assign ctl_wi_ready = 1'b0;
+     assign dread_ok = 1'b0;
+     assign dread_req = 1'b0;
+     assign dread_now = 1'b0;
+@@ -499,7 +509,7 @@ always_ff @(posedge clk) begin
+ 
+         if (dcmd_pending_r && br_accepted)
+             dcmd_pending_r <= 1'b0;
+-        if (own_dwr && br_accepted)
++        if (own_dwr && (FAST ? dwr_open : br_accepted))
+             rs_done_r <= 1'b1;
+         else if (!store_word)
+             rs_done_r <= 1'b0;

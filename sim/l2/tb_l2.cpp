@@ -13,6 +13,11 @@
 #include "Vl2_cache.h"
 #include "verilated.h"
 
+// A hit's clocks: 2, 3 with the data in UltraRAM (-GULTRA=1)
+#ifndef HIT_CLOCKS
+#define HIT_CLOCKS 2
+#endif
+
 static std::unique_ptr<Vl2_cache> t;
 static int failures;
 static std::mt19937 rng(1);
@@ -140,7 +145,7 @@ int main(int argc, char **argv)
 	access(false, 5, z, 0, got);
 	int clocks = access(false, 5, z, 0, got);
 	snprintf(what, sizeof what, "a hit takes %d clocks", clocks);
-	expect(what, clocks == 2);
+	expect(what, clocks == HIT_CLOCKS);
 
 	// A flush: dirty lines are forgotten, DDR's are what remains
 	for (int i = 0; i < 16; i++)

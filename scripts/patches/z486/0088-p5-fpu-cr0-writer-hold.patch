@@ -1,0 +1,158 @@
+P5 only: an x87 form waits in D2 while CLTS, MOV CR0 or LMSW executes
+
+The D2 decision for an x87 form (its routine for CR0.EM or TS, careful
+mode) reads CR0. Taken while the instruction ahead still writes it, it saw
+the old TS: the Windows 98 VMM's CLTS, FNSAVE at boot sent the FNSAVE to its
+routine, which then found TS clear and started the 387 port protocol, which
+nothing answers since the bridge went (0086): the machine hung in Windows
+98's boot. Such a form now neither switches nor issues while the executing
+instruction is a CR0 writer; it goes the clock after, CR0 written. Test
+x87_clts_save (both CPUs).
+
+diff --git a/tests/programs/x87_clts_save.asm b/tests/programs/x87_clts_save.asm
+new file mode 100644
+index 0000000..0d8b76b
+--- /dev/null
++++ b/tests/programs/x87_clts_save.asm
+@@ -0,0 +1,35 @@
++; x87_clts_save.asm - CLTS right before FNSAVE (the Windows 98 VMM at boot:
++; mov eax,cr0 / and eax,8 / mov [m],eax / clts / fnsave [odd]). The FNSAVE
++; must see TS clear: no #NM, and no other path for it.
++BITS 32
++org 0
++start:
++    cli
++    cld
++    fninit
++    fld1
++    mov eax, cr0
++    or eax, 8                   ; TS
++    mov cr0, eax
++    mov eax, cr0
++    and eax, 8
++    mov [saved_ts], eax
++    clts
++    fnsave [odd1 + 3]
++    add edi, 0xe8
++    fninit
++    fnsave [odd1 + 3]
++    cmp word [odd1 + 3], 0x037f
++    jne fail_01
++    mov al, 1
++    out 0xE0, al
++    hlt
++fail_01:
++    mov al, 1
++    out 0xE4, al
++    mov al, 0xFF
++    out 0xE0, al
++    hlt
++align 16
++saved_ts: dd 0
++odd1:    times 112 db 0
+diff --git a/tests/programs/x87_clts_save.json b/tests/programs/x87_clts_save.json
+new file mode 100644
+index 0000000..01609da
+--- /dev/null
++++ b/tests/programs/x87_clts_save.json
+@@ -0,0 +1,42 @@
++{
++  "asm": "x87_clts_save.asm",
++  "requires_x87": true,
++  "start_mode": "protected",
++  "cr0": "0x00000001",
++  "cr3": 0,
++  "eip": 0,
++  "seg_cache": {
++    "CS": {
++      "base": "0x10000",
++      "limit": "0xfffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x10000",
++      "limit": "0xfffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x10000",
++      "limit": "0xfffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": 0,
++      "limit": "0xfffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": 0,
++      "limit": "0xfffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": 0,
++      "limit": "0xfffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [],
++  "cycles": 300000
++}
+\ No newline at end of file
+diff --git a/z486.sv b/z486.sv
+index 2be0b9e..87f868a 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -775,6 +775,13 @@ wire       x87_d2_nowait = !i_bus.has_0f && (i_bus.opcode[7:3] == 5'b11011) &&
+                             ((i_bus.opcode[2:0] == 3'd3) && (i_bus.modrm[7:3] == 5'b11100) &&
+                              (i_bus.modrm[2:0] <= 3'd4)));
+ wire       x87_d2_err = !x87_d2_nowait && !x87_error_n;
++// P5: while the instruction executing writes CR0 (CLTS, MOV CR0, LMSW) an x87
++// form in D2 neither switches nor issues: its D2 decision (routine for EM/TS,
++// careful mode) reads CR0, and one taken on the old TS sends it to its
++// routine, which then finds TS clear and starts the port protocol nothing
++// answers any more (the Windows 98 VMM at boot: CLTS, FNSAVE). It goes the
++// clock after, CR0 written.
++wire       x87_cr0_hold;      // (assigned below i's declaration)
+ wire       x87_d2_mf = x87_careful && d2_resident && x87_d2_esc && x87_direct_candidate &&
+                        x87_careful_idle && x87_d2_err && CR0[5];
+ wire       x87_careful_hold = x87_careful && d2_resident && x87_d2_esc &&
+@@ -785,6 +792,7 @@ wire [11:0] x87_d2_fmt16 = (i_bus.entry_point == 12'hB21) ? 12'hC00 :
+                            (i_bus.entry_point == 12'hBB9) ? 12'hCC0 : 12'h000;
+ wire       x87_d2_to16 = !i_bus.data32 && (x87_d2_fmt16 != 12'h000);
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
++                          !x87_cr0_hold &&
+                           ((x87_d2_routine && (x87_d2_fallback != i_bus.entry_point)) ||
+                            x87_d2_mf ||
+                            (!x87_d2_routine && !x87_careful_hold && x87_d2_to16));
+@@ -873,7 +881,7 @@ wire       d2_ready_base = d2_payload_ready && !stall &&
+                       !(i_rni && tf_trap_pending && !single_step) &&
+                       !interrupt_at_boundary && !q_flush_ns && dbg_issue_ok &&
+                       !d2_vipt_ea_hazard && !x87_d2_switch && !x87_d2_hold && !x87_d2_ldhold &&
+-                      !x87_d2_reghold && !x87_careful_hold;
++                      !x87_d2_reghold && !x87_careful_hold && !x87_cr0_hold;
+ assign     d2_ready = d2_ready_base &&
+                       !vipt_load_replay_r.valid && !vipt_load_slow_busy &&
+                       (!d2_vipt_candidate || d2_vipt_load) &&
+@@ -976,6 +984,12 @@ wire       decq_has_jmp_call; // D1/D2 holds a JMP/CALL rel (halt speculative pr
+ dec_entry_t pb_next_instr;    // Instruction entering the D2 skeleton from D1
+ ea_dec_t    skel_load_ea_dec; // Its EA decode, latched by the Address Unit
+ dec_entry_t i;                // Current instruction (latched at i_issue; written far below)
++// (the CR0 writers' x87 hold in D2: see x87_d2_err above)
++assign x87_cr0_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_d2_esc &&
++                          uc_active && i.has_0f &&
++                          ((i.opcode == 8'h06) ||
++                           ((i.opcode == 8'h22) && (i.modrm[5:3] == 3'd0)) ||
++                           ((i.opcode == 8'h01) && (i.modrm[5:3] == 3'd6)));
+ 
+ // Hold a successor whose base/index (or ESP) is a pending direct-load destination.
+ wire [7:0] d2_ea_read_mask = i_bus.ea_base_onehot |
+@@ -1004,7 +1018,7 @@ wire       x87_d2_b1 = (P5 != 0) && ENABLE_X87 && !x87_off && !i_bus.has_0f &&
+                         ((i_bus.opcode == 8'hDD) &&
+                          ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))));
+ wire       pb_load_ready = (!x87_direct_candidate || x87_d2_b1) && !d2_vipt_ea_hazard &&
+-    !(x87_d2_esc && x87_ld_busy) && !x87_d2_reghold && !x87_careful_hold &&
++    !(x87_d2_esc && x87_ld_busy) && !x87_d2_reghold && !x87_careful_hold && !x87_cr0_hold &&
+     (!vipt_load_ex_r.valid || d2_vipt_candidate ||
+      (vipt_load_ex_probed_r && !vipt_load_ex_r.is_alu)) &&
+     (!d2_vipt_rmw_candidate ||

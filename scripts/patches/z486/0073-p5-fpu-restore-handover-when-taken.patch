@@ -1,0 +1,27 @@
+P5 only: a restore stream's word is offered to control only when control
+takes it (fixes 0070).
+
+The FRSTOR/FLDENV overlay's hand-over (x87_unit dwr_direct) went to
+control's data port whenever the store word asked, while only its
+completion waited for dwr_open (the bridge empty, the port open for this
+transfer, the FOP out of the queue). When the port opened for another
+transfer, an older memory operand the unit replays into the core, the
+word went into that transfer. The offer now carries the whole condition.
+Found as a hang by x87_chains.py --extreme once the m80 loads used the
+same path (patch 0074).
+
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index b4df241..883ef1c 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -267,7 +267,9 @@ logic        ctl_wi_ready;          // control's word_in_ready
+ // core, so its words never meet a transfer the restart left open)
+ logic        ctl_q_idle;
+ wire         dwr_open = FAST && br_idle && !posted_pending && ctl_wi_ready && (!rs2_r || ctl_q_idle);
+-wire         dwr_direct = FAST && own_dwr && br_idle && !posted_pending;
++// (only when it is taken: a word offered while control's port is open for
++// another transfer, an older replayed operand's, would be taken by that one)
++wire         dwr_direct = own_dwr && dwr_open;
+ wire         own_dwr_br = own_dwr && !FAST;
+ wire         rs_post = rs2_r && own_dwr && dwr_open;
+ assign       rs_ptr_we = {rs_post && (sv_idx == 5'd6), rs_post && (sv_idx == 5'd5),

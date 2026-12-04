@@ -1,0 +1,575 @@
+P5 only: the P5 pipe handles the exponent range itself (FPU-P5.md 10, step 1).
+
+x87_p5_pipe keeps the exponent unbounded until E2 and packs its sums and
+products as the executor does: a tiny result is denormalized before its one
+rounding (a denormal, the smallest normal or a zero, UE when inexact), an
+exponent past the format's is the masked overflow response (infinity or the
+largest value by the rounding mode, OE and PE). The rule is the executor's
+own: denormalize56, pack_ranged and overflow_to_infinity move from
+x87_executor.sv into x87_pkg.sv, unchanged, shared by both.
+
+x87_control no longer sends sums and products out of the range to the slow
+engine (p5_range_ok checks only the divide now); the writeback sets OE and
+UE, and the shim passes them on for the core's operations.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index 6ef76fc..92a9f0c 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1291,7 +1291,8 @@ wire        p5_wb       = p5_dl_valid[3];
+ wire        p5_wb_write = p5_dl_valid[3] && p5_dl_write[3];
+ wire  [2:0] p5_wb_phys  = p5_dl_phys[3];
+ x87_reg_t   p5_pipe_result;
+-logic       p5_pipe_valid, p5_pipe_inexact, p5_pipe_rup;
++logic       p5_pipe_valid, p5_pipe_inexact, p5_pipe_rup, p5_pipe_ovf, p5_pipe_unf;
++logic       p5_shim_ovf, p5_shim_unf;
+ wire [79:0] p5_wb_raw = p5_dl_arith[3] ? x87_to_m80(p5_pipe_result) : p5_dl_raw[3];
+ logic [2:0] p5_wb_row;                  // the row now holding that physical row
+ always_comb begin
+@@ -1313,11 +1314,10 @@ x87_reg_t   p5h_cmpb;                   // a compare's second operand: ST(i), or
+ function automatic logic p5_pipe_class(input x87_reg_t v);
+     return (v.class_id == X87_NORMAL) || (v.class_id == X87_ZERO);
+ endfunction
+-// ...and only where the result stays in the exponent range (the pipe does
+-// not check it): else the slow engine computes it, overflow and tiny
+-// results included. A zero product is exact; a sum with a zero is the other
+-// operand rounded, which cannot be tiny but may carry past the largest
+-// exponent.
++// ...and a divide only where the quotient stays in the exponent range (the
++// divider does not check it): else the slow engine computes it. The pipe
++// handles the range itself, tiny and overflowing sums and products included
++// (x87_p5_pipe, FPU-P5.md 10).
+ function automatic logic p5_range_ok(input logic [1:0] op, input x87_reg_t a, input x87_reg_t b);
+     logic either_zero;
+     logic [16:0] qexp;
+@@ -1333,10 +1333,7 @@ function automatic logic p5_range_ok(input logic [1:0] op, input x87_reg_t a, in
+                    !(b.guard_bit || b.round_bit || b.sticky_bit) &&
+                    ((a.class_id == X87_ZERO) || ((qexp >= 17'd2) && (qexp <= 17'h7ffc)));
+         end
+-        if (op == 2'd2)
+-            return either_zero || x87_mul_in_range(a.exp, b.exp);
+-        return x87_add_in_range(a.exp, b.exp) ||
+-               (either_zero && (((a.exp > b.exp) ? a.exp : b.exp) <= 15'h7ffc));
++        return 1'b1;
+     end
+ endfunction
+ // (decoded per source and then chosen: the class and the range checks need
+@@ -1589,7 +1586,9 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .tag_out(p5_pipe_tag),
+     .result(p5_pipe_result),
+     .inexact(p5_pipe_inexact),
+-    .rounded_up(p5_pipe_rup)
++    .rounded_up(p5_pipe_rup),
++    .overflow(p5_pipe_ovf),
++    .underflow(p5_pipe_unf)
+ );
+ x87_p5_div p5_div (
+     .clk(clk),
+@@ -2005,7 +2004,7 @@ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+ // pipe computes what they computed, and is idle whenever the core runs a
+ // command (the unit issues only while the core is quiet). The result comes
+ // back as the executor's: done three clocks after the start, REPLACE_ST0,
+-// PE and C1, no other flag.
++// PE, OE, UE and C1.
+ assign shim_take = FAST && v2_exec_start &&
+                    ((v2_exec_op_port == X87_ARITH_ADD) || (v2_exec_op_port == X87_ARITH_SUB) ||
+                     (v2_exec_op_port == X87_ARITH_MUL)) &&
+@@ -2035,8 +2034,8 @@ assign v2_exec_inexact = !shim_last ? exe_inexact : shim_done ? p5_pipe_inexact
+ assign v2_exec_rounded_up = !shim_last ? exe_rounded_up : shim_done ? p5_pipe_rup : p5_shim_rup;
+ assign v2_exec_invalid = !shim_last && exe_invalid;
+ assign v2_exec_divide_by_zero = !shim_last && exe_divide_by_zero;
+-assign v2_exec_overflow = !shim_last && exe_overflow;
+-assign v2_exec_underflow = !shim_last && exe_underflow;
++assign v2_exec_overflow = !shim_last ? exe_overflow : shim_done ? p5_pipe_ovf : p5_shim_ovf;
++assign v2_exec_underflow = !shim_last ? exe_underflow : shim_done ? p5_pipe_unf : p5_shim_unf;
+ assign v2_exec_denormal_operand = !shim_last && exe_denormal_operand;
+ assign v2_exec_range_incomplete = !shim_last && exe_range_incomplete;
+ assign v2_compare_unordered = !shim_last && exe_compare_unordered;
+@@ -2048,6 +2047,8 @@ always_ff @(posedge clk)
+         p5_shim_result <= p5_pipe_result;
+         p5_shim_inexact <= p5_pipe_inexact;
+         p5_shim_rup <= p5_pipe_rup;
++        p5_shim_ovf <= p5_pipe_ovf;
++        p5_shim_unf <= p5_pipe_unf;
+     end
+ 
+ always_ff @(posedge clk) begin
+@@ -2264,6 +2265,12 @@ always_ff @(posedge clk) begin
+                 end
+                 if (p5_dl_arith[3] && p5_pipe_inexact)
+                     status_flags[5] <= 1'b1;
++                // (OE, UE: the masked responses; the unit runs only with
++                // every exception masked, careful mode replays the rest)
++                if (p5_dl_arith[3] && p5_pipe_ovf)
++                    status_flags[3] <= 1'b1;
++                if (p5_dl_arith[3] && p5_pipe_unf)
++                    status_flags[4] <= 1'b1;
+                 if (p5_dl_st[3]) begin
+                     store_status_save <= status_flags;
+                     store_status_saved <= 1'b1;
+diff --git a/x87/x87_executor.sv b/x87/x87_executor.sv
+index 5e428dd..d642c1e 100644
+--- a/x87/x87_executor.sv
++++ b/x87/x87_executor.sv
+@@ -437,109 +437,8 @@ function automatic logic is_finite(input x87_reg_t value);
+            (value.class_id == X87_DENORMAL);
+ endfunction
+ 
+-// A tiny add or multiply result (unbounded biased exponent e <= 0) is
+-// shifted right by 1 - e before its one rounding, so it rounds where the
+-// denormal's last kept bit is: X (53 significand bits, guard, round, sticky)
+-// with the bits shifted out ORed into the sticky bit.
+-function automatic logic [55:0] denormalize56(input logic [55:0] x, input logic signed [16:0] e);
+-    logic [16:0] shift;
+-    logic [55:0] kept, lost;
+-    begin
+-        shift = 17'(17'sd1 - e);
+-        if (shift >= 17'd56)
+-            return {55'h0, |x};
+-        kept = x >> shift[5:0];
+-        lost = x & ~({56{1'b1}} << shift[5:0]);
+-        return {kept[55:1], kept[0] | (|lost)};
+-    end
+-endfunction
+-
+-// The packed add or multiply result from the rounded WORK (carry in bit 53,
+-// or 24 with 24-bit precision) and its unbounded exponent: a tiny result
+-// (rounded where denormalize56 put it) is a denormal, the smallest normal
+-// if the rounding carried into the leading bit, or a zero; an exponent past
+-// the format's is the masked overflow response, infinity or the largest
+-// value of the precision, by the rounding mode.
+-typedef struct packed {
+-    x87_reg_t value;
+-    logic     overflow;
+-    logic     underflow;
+-    logic     inexact;
+-    logic     rounded_up;
+-} x87_ranged_t;
+-
+-function automatic x87_ranged_t pack_ranged(
+-    input logic              sign,
+-    input logic signed [16:0] e,
+-    input logic              tiny,
+-    input logic       [67:0] w,
+-    input logic        [1:0] pc,
+-    input logic        [1:0] mode,
+-    input logic              inexact_in,
+-    input logic              rounded_up_in
+-);
+-    x87_ranged_t r;
+-    logic             carry, lead;
+-    logic      [52:0] sig;
+-    logic signed [16:0] e2;
+-    begin
+-        r = '0;
+-        r.value.sign = sign;
+-        r.inexact = inexact_in;
+-        r.rounded_up = rounded_up_in;
+-        carry = (pc == 2'b00) ? w[24] : w[53];
+-        lead  = (pc == 2'b00) ? w[23] : w[52];
+-        if (pc == 2'b00)
+-            sig = carry ? {1'b1, 52'h0} : {w[23:0], 29'h0};
+-        else
+-            sig = carry ? {1'b1, 52'h0} : w[52:0];
+-        e2 = e + (carry ? 17'sd1 : 17'sd0);
+-        if (tiny) begin
+-            r.underflow = inexact_in;
+-            r.value.sig = sig;
+-            if (carry || lead) begin
+-                r.value.exp = 15'd1;
+-                r.value.class_id = X87_NORMAL;
+-            end else if (sig == 53'h0) begin
+-                r.value.class_id = X87_ZERO;
+-            end else begin
+-                r.value.exp = 15'd0;
+-                r.value.class_id = X87_DENORMAL;
+-            end
+-        end else if (e2 >= 17'sh7fff) begin
+-            r.overflow = 1'b1;
+-            r.inexact = 1'b1;
+-            if (overflow_to_infinity(sign, mode)) begin
+-                r.value.exp = 15'h7fff;
+-                r.value.sig = {1'b1, 52'h0};
+-                r.value.class_id = X87_INFINITY;
+-                r.rounded_up = 1'b1;
+-            end else begin
+-                r.value.exp = 15'h7ffe;
+-                r.value.sig = (pc == 2'b00) ? {24'hffffff, 29'h0} : {53{1'b1}};
+-                r.value.class_id = X87_NORMAL;
+-                r.rounded_up = 1'b0;
+-            end
+-        end else begin
+-            r.value.exp = e2[14:0];
+-            r.value.sig = sig;
+-            r.value.class_id = X87_NORMAL;
+-        end
+-        return r;
+-    end
+-endfunction
+-
+-function automatic logic overflow_to_infinity(
+-    input logic sign,
+-    input logic [1:0] mode
+-);
+-    case (mode)
+-        2'b00: return 1'b1;
+-        2'b01: return sign;
+-        2'b10: return !sign;
+-        default: return 1'b0;
+-    endcase
+-endfunction
++// (denormalize56, pack_ranged and overflow_to_infinity: x87_pkg.sv, shared
++// with the P5 unit's pipe)
+ 
+ // Return 0 for equal magnitudes, 1 for |a| < |b|, and 2 for |a| > |b|.
+ function automatic logic [1:0] magnitude_relation(
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 1cf3f81..1275878 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -17,8 +17,12 @@
+ // else goes to the slow engine. A zero product is exact, with the XOR of
+ // the signs; 0 + x is x rounded to the precision, as the microprogram does
+ // (the zero aligns to nothing); 0 + 0 keeps a common sign, else +0 (-0
+-// when rounding down). Overflow and underflow are not detected here, as in
+-// the FAST path.
++// when rounding down). The exponent is unbounded until E2, which handles
++// the range as the executor does (x87_pkg pack_ranged): a tiny result is
++// denormalized before its one rounding (a denormal, the smallest normal,
++// or a zero; UE when inexact), an exponent past the format's is the masked
++// overflow response (infinity or the largest value, by the rounding mode;
++// OE and PE). An unmasked OE or UE leaves the result unwritten (the caller).
+ //
+ module x87_p5_pipe
+     import x87_pkg::*, x87_ucode_pkg::*;
+@@ -40,7 +44,9 @@ module x87_p5_pipe
+     output logic [TW-1:0] tag_out,
+     output x87_reg_t      result,
+     output logic          inexact,
+-    output logic          rounded_up
++    output logic          rounded_up,
++    output logic          overflow,
++    output logic          underflow
+ );
+ 
+ localparam logic [1:0] OP_ADD = 2'd0, OP_SUB = 2'd1, OP_MUL = 2'd2;
+@@ -107,7 +113,7 @@ function automatic logic [55:0] align_to(input logic [55:0] v, input logic [14:0
+     end
+ endfunction
+ logic [55:0] e0_big, e0_aligned;
+-logic [14:0] e0_exp;
++logic [14:0] e0_exp;               // (the larger operand's: a normal's, or 0)
+ logic        e0_sign, e0_small_sign, e0_b_sign;
+ wire  [55:0] e0_b_to_a = align_to(sig_b, a.exp - b.exp);
+ wire  [55:0] e0_a_to_b = align_to(sig_a, b.exp - a.exp);
+@@ -155,7 +161,7 @@ logic          e1_zres, e1_zsign;       // the result is this zero (a zero produ
+ logic [TW-1:0] e1_tag;
+ logic    [1:0] e1_pc, e1_rc;
+ logic   [55:0] e1_big, e1_small;
+-logic   [14:0] e1_exp;
++logic signed [16:0] e1_exp;     // unbounded (a product's may leave the range)
+ logic          e1_sign, e1_sub;
+ logic   [26:0] e1_p00_lo, e1_p00_hi, e1_p01_lo, e1_p10_lo;
+ logic   [28:0] e1_p01_hi, e1_p10_hi;
+@@ -164,7 +170,7 @@ logic   [57:0] e1_p11;
+ // add: sum and normalize
+ logic [56:0] e1_sum;
+ logic [55:0] e1_norm;
+-logic [14:0] e1_norm_exp;
++logic signed [16:0] e1_norm_exp;
+ always_comb begin
+     logic [5:0] lz;
+     e1_sum = e1_sub ? ({1'b0, e1_big} - {1'b0, e1_small})
+@@ -174,10 +180,10 @@ always_comb begin
+         if (e1_sum[i]) lz = 6'(55 - i);
+     if (e1_sum[56]) begin
+         e1_norm = {e1_sum[56:2], e1_sum[1] | e1_sum[0]};
+-        e1_norm_exp = e1_exp + 15'd1;
++        e1_norm_exp = e1_exp + 17'sd1;
+     end else if (!e1_sum[55]) begin
+         e1_norm = e1_sum[55:0] << lz;
+-        e1_norm_exp = e1_exp - 15'(lz);
++        e1_norm_exp = e1_exp - 17'(lz);
+     end else begin
+         e1_norm = e1_sum[55:0];
+         e1_norm_exp = e1_exp;
+@@ -199,65 +205,60 @@ logic          e2_zres, e2_zsign;
+ logic [TW-1:0] e2_tag;
+ logic    [1:0] e2_pc, e2_rc;
+ logic   [55:0] e2_work;         // add: the normalized sum
+-logic   [14:0] e2_exp;
++logic signed [16:0] e2_exp;     // unbounded
+ logic          e2_sign, e2_zero;
+ logic   [26:0] e2_p00_lo;
+ logic   [57:0] e2_p11;
+ logic   [26:0] e2_limb1_lo;
+ logic   [30:0] e2_limb2;
+ 
+-// add: round and pack
+-x87_reg_t e2_add_result;
+-logic     e2_add_inexact, e2_add_inc;
++// add: round and pack (a tiny sum denormalized first: one rounding)
++x87_ranged_t e2_add_packed;
+ always_comb begin
+     logic [67:0] prepared, rounded;
+-    logic        g, st;
++    logic [55:0] w56;
++    logic        g, st, inc, tiny;
++    tiny = e2_exp <= 17'sd0;
++    w56 = tiny ? denormalize56(e2_work, e2_exp) : e2_work;
+     if (e2_pc == 2'b00) begin
+-        prepared = {44'h0, e2_work[55:32]};
+-        g = e2_work[31];
+-        st = |e2_work[30:0];
++        prepared = {44'h0, w56[55:32]};
++        g = w56[31];
++        st = |w56[30:0];
+     end else begin
+-        prepared = {15'h0, e2_work[55:3]};
+-        g = e2_work[2];
+-        st = |e2_work[1:0];
+-    end
+-    e2_add_inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
+-                                  : directed_increment(e2_sign, e2_rc, g || st);
+-    rounded = prepared + {67'h0, e2_add_inc};
+-    e2_add_inexact = g || st;
+-    e2_add_result = '0;
+-    e2_add_result.sign = e2_sign;
+-    e2_add_result.class_id = X87_NORMAL;
+-    if (e2_pc == 2'b00) begin
+-        e2_add_result.exp = e2_exp + {14'h0, rounded[24]};
+-        e2_add_result.sig = rounded[24] ? {1'b1, 52'h0} : {rounded[23:0], 29'h0};
+-    end else begin
+-        e2_add_result.exp = e2_exp + {14'h0, rounded[53]};
+-        e2_add_result.sig = rounded[53] ? {1'b1, 52'h0} : rounded[52:0];
++        prepared = {15'h0, w56[55:3]};
++        g = w56[2];
++        st = |w56[1:0];
+     end
++    inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
++                           : directed_increment(e2_sign, e2_rc, g || st);
++    rounded = prepared + {67'h0, inc};
++    e2_add_packed = pack_ranged(e2_sign, e2_exp, tiny, rounded, e2_pc, e2_rc, g || st, inc);
+ end
+ 
+-// multiply: the product, normalize, round and pack
+-x87_reg_t e2_mul_result;
+-logic     e2_mul_inexact, e2_mul_inc;
++// multiply: the product, normalize, round and pack (a tiny product
++// denormalized first: one rounding)
++x87_ranged_t e2_mul_packed;
+ always_comb begin
+     logic [111:0] product;
+     logic  [31:0] top_sum;
+     logic  [52:0] nsig;
+-    logic         ng, nr, ns, g, st;
++    logic         ng, nr, ns, g, st, inc, tiny;
+     logic  [67:0] prepared, rounded;
+-    logic  [14:0] exp;
++    logic signed [16:0] exp;
+     top_sum = {1'b0, e2_p11[57:27]} + {28'b0, e2_limb2[30:27]};
+     product = {top_sum[30:0], e2_limb2[26:0], e2_limb1_lo, e2_p00_lo};
+     if (product[111]) begin
+         nsig = product[111:59]; ng = product[58]; nr = product[57];
+         ns = |product[56:0];
+-        exp = e2_exp + 15'd1;
++        exp = e2_exp + 17'sd1;
+     end else begin
+         nsig = product[110:58]; ng = product[57]; nr = product[56];
+         ns = |product[55:0];
+         exp = e2_exp;
+     end
++    tiny = exp <= 17'sd0;
++    if (tiny)
++        {nsig, ng, nr, ns} = denormalize56({nsig, ng, nr, ns}, exp);
+     if (e2_pc == 2'b00) begin
+         prepared = {44'h0, nsig[52:29]};
+         g = nsig[28];
+@@ -267,20 +268,10 @@ always_comb begin
+         g = ng;
+         st = nr || ns;
+     end
+-    e2_mul_inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
+-                                  : directed_increment(e2_sign, e2_rc, g || st);
+-    rounded = prepared + {67'h0, e2_mul_inc};
+-    e2_mul_inexact = g || st;
+-    e2_mul_result = '0;
+-    e2_mul_result.sign = e2_sign;
+-    e2_mul_result.class_id = X87_NORMAL;
+-    if (e2_pc == 2'b00) begin
+-        e2_mul_result.exp = exp + {14'h0, rounded[24]};
+-        e2_mul_result.sig = rounded[24] ? {1'b1, 52'h0} : {rounded[23:0], 29'h0};
+-    end else begin
+-        e2_mul_result.exp = exp + {14'h0, rounded[53]};
+-        e2_mul_result.sig = rounded[53] ? {1'b1, 52'h0} : rounded[52:0];
+-    end
++    inc = (e2_rc == 2'b00) ? (g && (st || prepared[0]))
++                           : directed_increment(e2_sign, e2_rc, g || st);
++    rounded = prepared + {67'h0, inc};
++    e2_mul_packed = pack_ranged(e2_sign, exp, tiny, rounded, e2_pc, e2_rc, g || st, inc);
+ end
+ 
+ // ---------------------------------------------------------------------
+@@ -310,10 +301,10 @@ always_ff @(posedge clk) begin
+     e1_pc <= precision_control;
+     e1_rc <= rounding_mode;
+     if (op == OP_MUL) begin
+-        e1_exp <= a.exp + b.exp - 15'h3fff;
++        e1_exp <= {2'b00, a.exp} + {2'b00, b.exp} - 17'sh3fff;
+         e1_sign <= a.sign ^ b.sign;
+     end else begin
+-        e1_exp <= e0_exp;
++        e1_exp <= {2'b00, e0_exp};
+         e1_sign <= e0_sign;
+     end
+     e1_big <= e0_big;
+@@ -345,22 +336,18 @@ always_ff @(posedge clk) begin
+ 
+     // E2 -> out
+     tag_out <= e2_tag;
+-    if (e2_zres) begin
+-        result <= x87_zero(e2_zsign);
+-        inexact <= 1'b0;
+-        rounded_up <= 1'b0;
+-    end else if (e2_mul) begin
+-        result <= e2_mul_result;
+-        inexact <= e2_mul_inexact;
+-        rounded_up <= e2_mul_inc;
+-    end else if (e2_zero) begin
+-        result <= x87_zero(e2_rc == 2'b01);
++    if (e2_zres || (!e2_mul && e2_zero)) begin
++        result <= x87_zero(e2_zres ? e2_zsign : (e2_rc == 2'b01));
+         inexact <= 1'b0;
+         rounded_up <= 1'b0;
++        overflow <= 1'b0;
++        underflow <= 1'b0;
+     end else begin
+-        result <= e2_add_result;
+-        inexact <= e2_add_inexact;
+-        rounded_up <= e2_add_inc;
++        result <= e2_mul ? e2_mul_packed.value : e2_add_packed.value;
++        inexact <= e2_mul ? e2_mul_packed.inexact : e2_add_packed.inexact;
++        rounded_up <= e2_mul ? e2_mul_packed.rounded_up : e2_add_packed.rounded_up;
++        overflow <= e2_mul ? e2_mul_packed.overflow : e2_add_packed.overflow;
++        underflow <= e2_mul ? e2_mul_packed.underflow : e2_add_packed.underflow;
+     end
+ end
+ 
+diff --git a/x87/x87_pkg.sv b/x87/x87_pkg.sv
+index bbc5444..13da944 100644
+--- a/x87/x87_pkg.sv
++++ b/x87/x87_pkg.sv
+@@ -473,4 +473,110 @@ function automatic logic signed [63:0] x87_to_i64(
+     end
+ endfunction
+ 
++// The add and multiply results' range handling (x87_executor's, and the P5
++// unit's pipe, x87_p5_pipe: one rule for both).
++// A tiny add or multiply result (unbounded biased exponent e <= 0) is
++// shifted right by 1 - e before its one rounding, so it rounds where the
++// denormal's last kept bit is: X (53 significand bits, guard, round, sticky)
++// with the bits shifted out ORed into the sticky bit.
++function automatic logic [55:0] denormalize56(input logic [55:0] x, input logic signed [16:0] e);
++    logic [16:0] shift;
++    logic [55:0] kept, lost;
++    begin
++        shift = 17'(17'sd1 - e);
++        if (shift >= 17'd56)
++            return {55'h0, |x};
++        kept = x >> shift[5:0];
++        lost = x & ~({56{1'b1}} << shift[5:0]);
++        return {kept[55:1], kept[0] | (|lost)};
++    end
++endfunction
++
++// The packed add or multiply result from the rounded WORK (carry in bit 53,
++// or 24 with 24-bit precision) and its unbounded exponent: a tiny result
++// (rounded where denormalize56 put it) is a denormal, the smallest normal
++// if the rounding carried into the leading bit, or a zero; an exponent past
++// the format's is the masked overflow response, infinity or the largest
++// value of the precision, by the rounding mode.
++typedef struct packed {
++    x87_reg_t value;
++    logic     overflow;
++    logic     underflow;
++    logic     inexact;
++    logic     rounded_up;
++} x87_ranged_t;
++
++function automatic x87_ranged_t pack_ranged(
++    input logic              sign,
++    input logic signed [16:0] e,
++    input logic              tiny,
++    input logic       [67:0] w,
++    input logic        [1:0] pc,
++    input logic        [1:0] mode,
++    input logic              inexact_in,
++    input logic              rounded_up_in
++);
++    x87_ranged_t r;
++    logic             carry, lead;
++    logic      [52:0] sig;
++    logic signed [16:0] e2;
++    begin
++        r = '0;
++        r.value.sign = sign;
++        r.inexact = inexact_in;
++        r.rounded_up = rounded_up_in;
++        carry = (pc == 2'b00) ? w[24] : w[53];
++        lead  = (pc == 2'b00) ? w[23] : w[52];
++        if (pc == 2'b00)
++            sig = carry ? {1'b1, 52'h0} : {w[23:0], 29'h0};
++        else
++            sig = carry ? {1'b1, 52'h0} : w[52:0];
++        e2 = e + (carry ? 17'sd1 : 17'sd0);
++        if (tiny) begin
++            r.underflow = inexact_in;
++            r.value.sig = sig;
++            if (carry || lead) begin
++                r.value.exp = 15'd1;
++                r.value.class_id = X87_NORMAL;
++            end else if (sig == 53'h0) begin
++                r.value.class_id = X87_ZERO;
++            end else begin
++                r.value.exp = 15'd0;
++                r.value.class_id = X87_DENORMAL;
++            end
++        end else if (e2 >= 17'sh7fff) begin
++            r.overflow = 1'b1;
++            r.inexact = 1'b1;
++            if (overflow_to_infinity(sign, mode)) begin
++                r.value.exp = 15'h7fff;
++                r.value.sig = {1'b1, 52'h0};
++                r.value.class_id = X87_INFINITY;
++                r.rounded_up = 1'b1;
++            end else begin
++                r.value.exp = 15'h7ffe;
++                r.value.sig = (pc == 2'b00) ? {24'hffffff, 29'h0} : {53{1'b1}};
++                r.value.class_id = X87_NORMAL;
++                r.rounded_up = 1'b0;
++            end
++        end else begin
++            r.value.exp = e2[14:0];
++            r.value.sig = sig;
++            r.value.class_id = X87_NORMAL;
++        end
++        return r;
++    end
++endfunction
++
++function automatic logic overflow_to_infinity(
++    input logic sign,
++    input logic [1:0] mode
++);
++    case (mode)
++        2'b00: return 1'b1;
++        2'b01: return sign;
++        2'b10: return !sign;
++        default: return 1'b0;
++    endcase
++endfunction
++
+ endpackage

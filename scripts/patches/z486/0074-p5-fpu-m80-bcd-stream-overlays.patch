@@ -1,0 +1,927 @@
+P5 only: FSTP m80, FBSTP, FLD m80 and FBLD as stream overlays, without the
+387 routines (docs/FPU-P5.md 8.6, step D3, second part).
+
+The FOP enters control's queue at issue as PK_CORE (the core converts),
+then the save and restore overlays' words move three dwords, the last a
+word after BITS16: FSTP m80/FBSTP (BD1-BD8) take each from the unit and
+write it, the first only once it has come (as the saves, 0072); FLD
+m80/FBLD (BD9-BE3) read each and hand it to the unit, the last word with
+two byte enables (else its other two bytes stay in the transfer queue and
+the next form that needs the core quiet waits forever). The unit's stream
+modes take their length from the form (27, 7 or 3 dwords); only the
+environment forms carry the CPU's pointers in the image, and the m80/BCD
+forms record the pointers as any memory operand. Other formats (16-bit
+code, real and virtual-8086 mode) take the D2 switch to the routines.
+
+New test x87_ld80_replay (an x87_chains.py --extreme chain that hung on
+the restore hand-over, 0073).
+
+diff --git a/z486.sv b/z486.sv
+index a49ccb7..23ea65c 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -723,10 +723,16 @@ wire       x87_cw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1E);
+ // (and FNSAVE's and FNSTENV's stream overlays, B21 and B58: the 32-bit
+ // protected format only, the others switch; D2 holds them until the unit
+ // can take them, its FOP entering control's queue at issue)
+-wire       x87_sv2 = (P5 != 0) && ((i_bus.entry_point == 12'hB21) || (i_bus.entry_point == 12'hB58));
++// (and the m80/BCD store overlay, BD1: FSTP m80, FBSTP; three dwords)
++wire       x87_st80 = (P5 != 0) && (i_bus.entry_point == 12'hBD1);
++wire       x87_sv2 = (P5 != 0) && ((i_bus.entry_point == 12'hB21) || (i_bus.entry_point == 12'hB58) ||
++                                   x87_st80);
+ wire       x87_sv2_ready;
+ // (FRSTOR's and FLDENV's, B67 and BB9, likewise)
+-wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB67) || (i_bus.entry_point == 12'hBB9));
++// (and the m80/BCD load overlay, BD9: FLD m80, FBLD)
++wire       x87_ld80 = (P5 != 0) && (i_bus.entry_point == 12'hBD9);
++wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB67) || (i_bus.entry_point == 12'hBB9) ||
++                                   x87_ld80);
+ wire [3:0] x87_rs_ptr_we;
+ wire       x87_rc_quiet = paging_demand_idle && !(uc_active && uc_is_write);
+ wire [31:0] x87_ptr_fip, x87_ptr_fcs, x87_ptr_fdp;
+@@ -776,11 +782,13 @@ always @(posedge clk)
+         $fatal(1, "P5 m64 load overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == 12'hB21) || (i.entry_point == 12'hB58)) && !x87_direct_save_taken)
++        ((i.entry_point == 12'hB21) || (i.entry_point == 12'hB58) || (i.entry_point == 12'hBD1)) &&
++        !x87_direct_save_taken)
+         $fatal(1, "P5 save stream overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == 12'hB67) || (i.entry_point == 12'hBB9)) && !x87_direct_restore_taken)
++        ((i.entry_point == 12'hB67) || (i.entry_point == 12'hBB9) || (i.entry_point == 12'hBD9)) &&
++        !x87_direct_restore_taken)
+         $fatal(1, "P5 restore stream overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+@@ -3412,13 +3420,13 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+                     ((i_bus.opcode == 8'hDD) && (i_bus.modrm[5:3] == 3'd0)) ||
+                     ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd5)))),
+     // (FNSAVE DD /6, FNSTENV D9 /6: their overlays; FRSTOR DD /4, FLDENV D9 /4)
+-    .direct_save((i_bus.modrm[7:6] != 2'b11) &&
+-                 ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
+-                 (i_bus.modrm[5:3] == 3'd6)),
++    .direct_save(((i_bus.modrm[7:6] != 2'b11) &&
++                  ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
++                  (i_bus.modrm[5:3] == 3'd6)) || x87_st80),
+     .stream_more(|COUNTR[31:1]),
+-    .direct_restore((i_bus.modrm[7:6] != 2'b11) &&
+-                    ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
+-                    (i_bus.modrm[5:3] == 3'd4)),
++    .direct_restore(((i_bus.modrm[7:6] != 2'b11) &&
++                     ((i_bus.opcode == 8'hDD) || (i_bus.opcode == 8'hD9)) &&
++                     (i_bus.modrm[5:3] == 3'd4)) || x87_ld80),
+     // (FIST/FISTP m16 and FNSTCW count as 32-bit: their overlays set the
+     // word width themselves, so they go direct in either operand size)
+     .direct_data32(i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index 28c05f5..a908cff 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -86,6 +86,14 @@ function automatic logic [11:0] recipe_effective_entry(
+             if (p5 && ((opcode == 8'hDB) && (modrm[7:3] == 5'b11100)))
+                 recipe_effective_entry = 12'hBCF;
+         end
++        12'h538: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (((opcode == 8'hDB) && (modrm[5:3] == 3'd7)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd6)))))
++                recipe_effective_entry = 12'hBD1;
++        end
++        12'h4D3: begin
++            if (p5 && ((modrm[7:6] != 2'b11) && (((opcode == 8'hDB) && (modrm[5:3] == 3'd5)) || ((opcode == 8'hDF) && (modrm[5:3] == 3'd4)))))
++                recipe_effective_entry = 12'hBD9;
++        end
+         12'h3BD: begin
+             if ((opcode == 8'h9B))
+                 recipe_effective_entry = 12'hA28;
+@@ -137,6 +145,8 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hB67: recipe_fallback_entry = 12'h45C;
+         12'hBB9: recipe_fallback_entry = 12'h459;
+         12'hBCF: recipe_fallback_entry = 12'h3CD;
++        12'hBD1: recipe_fallback_entry = 12'h538;
++        12'hBD9: recipe_fallback_entry = 12'h4D3;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'hB12: recipe_fallback_entry = 12'h540;
+@@ -170,6 +180,8 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hB67: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hBB9: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hBCF: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBD1: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBD9: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB12: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -515,6 +527,14 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
+             end
++            12'hBD1: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
++            12'hBD9: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
++            end
+             12'hA28: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index ebc84ba..cd5853c 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -65,6 +65,8 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-frstor-p5` | `45C` | `B67` | `X87_OVERLAY` | `B67 B68 B69` | ea, paging, x87-order |
+ | `x87-fldenv-p5` | `459` | `BB9` | `X87_OVERLAY` | `BB9 BBA BBB` | ea, paging, x87-order |
+ | `x87-reg-db-p5` | `3CD` | `BCF` | `X87_OVERLAY` | `BCF BD0` | x87-order |
++| `x87-st-m80-p5` | `538` | `BD1` | `X87_OVERLAY` | `BD1 BD2 BD3 BD4 BD5 BD6 BD7 BD8` | ea, paging, x87-order |
++| `x87-ld-m80-p5` | `4D3` | `BD9` | `X87_OVERLAY` | `BD9 BDA BDB BDC BDD BDE BDF BE0 BE1 BE2 BE3` | ea, paging, x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `x87-st-m64-p5` | `540` | `B12` | `X87_OVERLAY` | `B12 B13 B14 B15` | ea, paging, x87-order |
+@@ -78,4 +80,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 27.
++Qualified overlays: 29.
+diff --git a/ucode.mif b/ucode.mif
+index 0425f0d..708acef 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -3030,25 +3030,25 @@ CONTENT BEGIN
+     BCE : 1FFFFFFF3F;
+     BCF : 3FFFFFFF3F;
+     BD0 : 1FFFFFF8FF;
+-    BD1 : 1FFFFFFFFF;
+-    BD2 : 1FFFFFFFFF;
+-    BD3 : 1FFFFFFFFF;
+-    BD4 : 1FFFFFFFFF;
+-    BD5 : 1FFFFFFFFF;
+-    BD6 : 1FFFFFFFFF;
+-    BD7 : 1FFFFFFFFF;
+-    BD8 : 1FFFFFFFFF;
+-    BD9 : 1FFFFFFFFF;
+-    BDA : 1FFFFFFFFF;
+-    BDB : 1FFFFFFFFF;
+-    BDC : 1FFFFFFFFF;
+-    BDD : 1FFFFFFFFF;
+-    BDE : 1FFFFFFFFF;
+-    BDF : 1FFFFFFFFF;
+-    BE0 : 1FFFFFFFFF;
+-    BE1 : 1FFFFFFFFF;
+-    BE2 : 1FFFFFFFFF;
+-    BE3 : 1FFFFFFFFF;
++    BD1 : 1FF1FFFF3F;
++    BD2 : 1FFFFFFFDA;
++    BD3 : 19FFFFFF1F;
++    BD4 : 1FF1FFFFDA;
++    BD5 : 19FFFFFF1F;
++    BD6 : 1FFFFD2FFF;
++    BD7 : 1FF1FFF8DA;
++    BD8 : 1FFFFFFF3F;
++    BD9 : 1FFFFFFFD6;
++    BDA : 19FFFFFF1F;
++    BDB : 1FF1FFFF3F;
++    BDC : 1FFFFFFFD6;
++    BDD : 19FFFFFF1F;
++    BDE : 1FF1FFFF3F;
++    BDF : 1FFFFD2FFF;
++    BE0 : 1FFFFFFFD6;
++    BE1 : 1FFFFFFF3F;
++    BE2 : 1FF1FFF8FF;
++    BE3 : 1FFFFFFF3F;
+     BE4 : 1FFFFFFFFF;
+     BE5 : 1FFFFFFFFF;
+     BE6 : 1FFFFFFFFF;
+diff --git a/ucode.hex b/ucode.hex
+index 3c61e61..2597094 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -3023,25 +3023,25 @@ BF7FFFFFFF
+ 1FFFFFFF3F
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FF1FFFF3F
++1FFFFFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FFFFD2FFF
++1FF1FFF8DA
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFD2FFF
++1FFFFFFFD6
++1FFFFFFF3F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index d7ee40f..d3e0f15 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -35,7 +35,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B58 B67 BB9
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B58 B67 BB9 BD1 BD9
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+index 103ae8c..3f5d50c 100644
+--- a/pla_group_entry_p5.hex
++++ b/pla_group_entry_p5.hex
+@@ -711,11 +711,11 @@
+ 1c2744709d11c2744709d1
+ 20682081a0820682081a08
+ 202c7080b1c202c7080b1c
+-00534c014d300534c014d3
++206f6481bd9206f6481bd9
+ 000f68003da000f68003da
+ 206c5881b16206c5881b16
+ 000f68003da000f68003da
+-0054e0015380054e001538
++206f4481bd1206f4481bd1
+ 000f68003da000f68003da
+ 206c4881b12206c4881b12
+ 0000f40003d0000f40003d
+@@ -889,11 +889,11 @@
+ 1c2f3c70bcf1c2f3c70bcf
+ 001304004c1001304004c1
+ 000f34003cd000f34003cd
+-00534c014d300534c014d3
++206f6481bd9206f6481bd9
+ 000f34003cd000f34003cd
+ 0000000000000000000000
+ 000f34003cd000f34003cd
+-0054e0015380054e001538
++206f4481bd1206f4481bd1
+ 0020ac0082b0020ac0082b
+ 3842e4e10b93842e4e10b9
+ 0020ac0082b0020ac0082b
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 883ef1c..6f4a8f2 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -212,7 +212,14 @@ logic        sv2_r;
+ logic        rs2_r;                // (and the restore overlay: words handed to control)
+ logic  [4:0] sv_left_r;            // image dwords not yet taken, the current one included
+ wire         sv_more = sv2_r ? (sv_left_r >= 5'd2) : stream_more;
+-wire  [4:0]  sv_idx = (direct_fop[10:8] == 3'b101 ? 5'd27 : 5'd7) - sv_left_r;
++// (the stream's length by its form: FNSAVE/FRSTOR (DD) 27 dwords,
++// FNSTENV/FLDENV (D9) 7, the m80 and BCD forms (DB, DF) 3)
++function automatic logic [4:0] sv_len(input logic [10:0] f);
++    return (f[10:8] == 3'b101) ? 5'd27 : (f[10:8] == 3'b001) ? 5'd7 : 5'd3;
++endfunction
++wire  [4:0]  sv_idx = sv_len(direct_fop) - sv_left_r;
++// (only the environment forms carry the CPU's pointers in the image)
++wire         sv_env = (direct_fop[10:8] == 3'b101) || (direct_fop[10:8] == 3'b001);
+ wire         st_hand_now;
+ wire         st_take_now;
+ // With FAST every direct store (m32, m64, FNSTSW AX) posts its command
+@@ -271,7 +278,7 @@ wire         dwr_open = FAST && br_idle && !posted_pending && ctl_wi_ready && (!
+ // another transfer, an older replayed operand's, would be taken by that one)
+ wire         dwr_direct = own_dwr && dwr_open;
+ wire         own_dwr_br = own_dwr && !FAST;
+-wire         rs_post = rs2_r && own_dwr && dwr_open;
++wire         rs_post = rs2_r && sv_env && own_dwr && dwr_open;
+ assign       rs_ptr_we = {rs_post && (sv_idx == 5'd6), rs_post && (sv_idx == 5'd5),
+                           rs_post && (sv_idx == 5'd4), rs_post && (sv_idx == 5'd3)};
+ // The unit owns the bridge (paging's x87 cycles wait): from registered terms
+@@ -292,8 +299,9 @@ wire         ld64_valid = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_go
+ wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
+                          !(ld64_valid && direct_ready);
+ assign direct_reg_taken = direct_reg_r;
+-assign direct_load_taken = direct_ld_r || direct_ld64_r;
+-assign direct_store_taken = direct_st_r && !st_status_r && !direct_sv_r;
++// (the m80 and BCD loads' stream overlay records the pointers too)
++assign direct_load_taken = direct_ld_r || direct_ld64_r || (rs2_r && !sv_env);
++assign direct_store_taken = direct_st_r && !st_status_r && (!direct_sv_r || (sv2_r && !sv_env));
+ wire         direct_release = direct_valid && direct_ready;
+ 
+ assign direct_mem_req = direct_active && !direct_issued_r && !direct_data_valid_r;
+@@ -399,7 +407,7 @@ if (ENABLE_X87) begin : gen_x87
+     assign rd_data = dread_ok ? read_now_data : br_rdata;
+     assign store_opr_commit = (st_read_req && rd_complete) || pf_hit || pf_hit_now || sw_hit;
+     wire [31:0] store_opr_raw;
+-    assign store_opr_data = !sv2_r ? store_opr_raw :
++    assign store_opr_data = !(sv2_r && sv_env) ? store_opr_raw :
+                             (sv_idx == 5'd3) ? ptr_fip :
+                             (sv_idx == 5'd4) ? ptr_fcs :
+                             (sv_idx == 5'd5) ? ptr_fdp : store_opr_raw;
+@@ -442,7 +450,10 @@ if (ENABLE_X87) begin : gen_x87
+         .st_now_valid(st_hand_now), .st_now_fop(direct_fop_d2), .st_now_ready(st_now_ready),
+         .rc_now_valid(rc_hand_now), .rc_now_fop(direct_fop_d2), .rc_now_ready(rc_now_ready),
+         .p5_q_idle(ctl_q_idle),
+-        .word_in_valid(word_in_valid || dwr_direct), .word_in_be(dwr_direct ? 4'hF : word_in_be),
++        .word_in_valid(word_in_valid || dwr_direct),
++        // (an m80 or BCD load's last word is a word: its other two bytes
++        // would stay in the transfer queue)
++        .word_in_be(dwr_direct ? ((rs2_r && !sv_env && (sv_left_r == 5'd1)) ? 4'h3 : 4'hF) : word_in_be),
+         .word_in_data(dwr_direct ? split_rdata : word_in_data), .word_in_ready(word_in_ready),
+         .read_req_valid(read_req_valid || dread_req),
+         .read_req_data_port(dread_req || read_req_data_port), .read_req_be(dread_req ? 4'hF : read_req_be),
+@@ -643,7 +654,7 @@ always_ff @(posedge clk) begin
+             direct_sv_r         <= sv_go;
+             sv2_r               <= FAST && sv_go && direct_sv2;
+             rs2_r               <= FAST && rs_go && direct_rs2;
+-            sv_left_r           <= (direct_fop_d2[10:8] == 3'b101) ? 5'd27 : 5'd7;
++            sv_left_r           <= sv_len(direct_fop_d2);
+             st_cmd_done_r       <= st_take_now;
+             st_word_seen_r      <= 1'b0;
+             st_one_r            <= FAST && direct_one_word;
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index 3c61e61..2597094 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -3023,25 +3023,25 @@ BF7FFFFFFF
+ 1FFFFFFF3F
+ 3FFFFFFF3F
+ 1FFFFFF8FF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FF1FFFF3F
++1FFFFFFFDA
++19FFFFFF1F
++1FF1FFFFDA
++19FFFFFF1F
++1FFFFD2FFF
++1FF1FFF8DA
++1FFFFFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFFFFD6
++19FFFFFF1F
++1FF1FFFF3F
++1FFFFD2FFF
++1FFFFFFFD6
++1FFFFFFF3F
++1FF1FFF8FF
++1FFFFFFF3F
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/tests/programs/x87_ld80_replay.json b/tests/programs/x87_ld80_replay.json
+new file mode 100644
+index 0000000..7a7e7cf
+--- /dev/null
++++ b/tests/programs/x87_ld80_replay.json
+@@ -0,0 +1,19 @@
++{
++  "asm": "x87_ld80_replay.asm",
++  "requires_x87": true,
++  "start_mode": "real",
++  "cr0": 0,
++  "cr3": 0,
++  "eip": 0,
++  "initial_selectors": {
++    "DS": 0,
++    "SS": 0,
++    "ES": 0,
++    "FS": 0,
++    "GS": 0
++  },
++  "d_init": 0,
++  "page_tables": [],
++  "cycles": 3000000,
++  "mem_latency": 5
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_ld80_replay.asm b/tests/programs/x87_ld80_replay.asm
+new file mode 100644
+index 0000000..5edfd01
+--- /dev/null
++++ b/tests/programs/x87_ld80_replay.asm
+@@ -0,0 +1,394 @@
++; x87_ld80_replay: an FLD m80 (the Pentium-like CPU's stream overlay) behind memory
++; operands the unit replays into the core (special values): its words must not
++; enter the replayed operand's transfer (x87_chains.py --extreme chain 038, which
++; hung). Passes when it finishes; x87_chains.py compares its output with the 486's.
++; x87chain_038.asm - a random x87 chain (scripts/x87_chains.py, seed 31671038):
++; the FNSAVE image and the stored memory to the data port after each block
++BITS 16
++org 0
++STATUS_PORT equ 0xE0
++DATA_PORT   equ 0xE4
++BASE        equ 0x10000
++SAVE        equ 0x30000
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    mov eax, cr0
++    or eax, 0x11
++    mov cr0, eax
++    jmp dword 0x08:pm_entry + BASE
++BITS 32
++pm_entry:
++    mov ax, 0x10
++    mov ds, ax
++    mov es, ax
++    mov ss, ax
++    mov esp, 0x2f000
++    fninit
++    fld tword [vals80 + BASE + 40]
++    add eax, ebx
++    mov ebx, ecx
++    sub ecx, 3
++    fsub qword [vals64 + BASE + 40]
++    nop
++    nop
++    lea eax, [eax+ecx*2]
++    fld qword [vals64 + BASE + 88]
++    fpatan
++    fchs
++    sub ecx, 3
++    xor ebx, eax
++    frndint
++    fld dword [vals32 + BASE + 12]
++    fsub st0, st1
++    add eax, ebx
++    f2xm1
++    fld1
++    lea eax, [eax+ecx*2]
++    lea eax, [eax+ecx*2]
++    lea eax, [eax+ecx*2]
++    fnstcw [out_area + BASE + 14]
++    mov ebx, ecx
++    lea eax, [eax+ecx*2]
++    mov ebx, ecx
++    fistp qword [out_area + BASE + 0]
++    add eax, ebx
++    xor ebx, eax
++    mov ebx, ecx
++    fprem
++    xor ebx, eax
++    faddp st1, st0
++    mov ebx, ecx
++    fstp qword [out_area + BASE + 24]
++    fild dword [ints32 + BASE + 28]
++    fstp st0
++    lea eax, [eax+ecx*2]
++    mov ebx, ecx
++    lea eax, [eax+ecx*2]
++    lea eax, [eax+ecx*2]
++    fld dword [vals32 + BASE + 4]
++    add eax, ebx
++    mov ebx, ecx
++    lea eax, [eax+ecx*2]
++    sub ecx, 3
++    fld qword [vals64 + BASE + 16]
++    nop
++    lea eax, [eax+ecx*2]
++    add eax, ebx
++    lea eax, [eax+ecx*2]
++    ficom dword [ints32 + BASE + 16]
++    ficom dword [ints32 + BASE + 0]
++    fscale
++    fadd qword [vals64 + BASE + 80]
++    mov ebx, ecx
++    xor ebx, eax
++    fxch st1
++    fdivrp st1, st0
++    lea eax, [eax+ecx*2]
++    inc ecx
++    nop
++    add eax, ebx
++    fist dword [out_area + BASE + 8]
++    mov ebx, ecx
++    xor ebx, eax
++    fnstcw [out_area + BASE + 28]
++    fdiv dword [vals32 + BASE + 8]
++    fld1
++    fnstcw [out_area + BASE + 18]
++    xor ebx, eax
++    inc ecx
++    sub ecx, 3
++    fdiv st0, st1
++    fcos
++    fxch st1
++    fsubrp st1, st0
++    lea eax, [eax+ecx*2]
++    add eax, ebx
++    fxch st0
++    fmul dword [vals32 + BASE + 24]
++    fld st0
++    xor ebx, eax
++    mov ebx, ecx
++    mov ebx, ecx
++    fdivr st0, st1
++    fsincos
++    fcos
++    fnsave [SAVE]
++    mov esi, SAVE
++    mov ecx, 27
++    mov dx, DATA_PORT
++dump_d0:
++    lodsd
++    out dx, eax
++    loop dump_d0
++    mov esi, out_area + BASE
++    mov ecx, 8
++dump_o0:
++    lodsd
++    out dx, eax
++    loop dump_o0
++    frstor [SAVE]
++
++    fst st0
++    fmul st1, st0
++    fdiv st1, st0
++    fsubrp st1, st0
++    frndint
++    nop
++    ficom dword [ints32 + BASE + 12]
++    nop
++    lea eax, [eax+ecx*2]
++    add eax, ebx
++    inc ecx
++    fcos
++    fdivrp st1, st0
++    sub ecx, 3
++    lea eax, [eax+ecx*2]
++    nop
++    lea eax, [eax+ecx*2]
++    ficomp word [ints32 + BASE + 4]
++    mov ebx, ecx
++    sub ecx, 3
++    mov ebx, ecx
++    add eax, ebx
++    fld tword [vals80 + BASE + 50]
++    fld st0
++    fld tword [vals80 + BASE + 70]
++    fdivr qword [vals64 + BASE + 88]
++    fsqrt
++    add eax, ebx
++    fld st1
++    inc ecx
++    add eax, ebx
++    fpatan
++    fdiv st1, st0
++    fdivrp st2, st0
++    fld tword [vals80 + BASE + 80]
++    fld qword [vals64 + BASE + 80]
++    add eax, ebx
++    fimul word [ints32 + BASE + 0]
++    fist word [out_area + BASE + 24]
++    fadd st0, st3
++    inc ecx
++    sub ecx, 3
++    fsubr dword [vals32 + BASE + 8]
++    fprem1
++    ficomp word [ints32 + BASE + 28]
++    xor ebx, eax
++    nop
++    sub ecx, 3
++    fdiv dword [vals32 + BASE + 4]
++    fadd st1, st0
++    fist dword [out_area + BASE + 0]
++    fdivr qword [vals64 + BASE + 8]
++    fcom st2
++    fld st0
++    fild qword [ints32 + BASE + 8]
++    xor ebx, eax
++    add eax, ebx
++    fcomp qword [vals64 + BASE + 32]
++    fcos
++    inc ecx
++    sub ecx, 3
++    sub ecx, 3
++    nop
++    f2xm1
++    fld tword [vals80 + BASE + 60]
++    fadd st0, st2
++    add eax, ebx
++    fxch st2
++    fdivr qword [vals64 + BASE + 32]
++    fnsave [SAVE]
++    mov esi, SAVE
++    mov ecx, 27
++    mov dx, DATA_PORT
++dump_d1:
++    lodsd
++    out dx, eax
++    loop dump_d1
++    mov esi, out_area + BASE
++    mov ecx, 8
++dump_o1:
++    lodsd
++    out dx, eax
++    loop dump_o1
++    frstor [SAVE]
++
++    fist word [out_area + BASE + 2]
++    ficomp word [ints32 + BASE + 4]
++    fild qword [ints32 + BASE + 0]
++    add eax, ebx
++    inc ecx
++    fadd qword [vals64 + BASE + 0]
++    fadd st4, st0
++    nop
++    mov ebx, ecx
++    fmul st3, st0
++    lea eax, [eax+ecx*2]
++    fdiv dword [vals32 + BASE + 0]
++    fmul st0, st1
++    xor ebx, eax
++    sub ecx, 3
++    fcom dword [vals32 + BASE + 0]
++    lea eax, [eax+ecx*2]
++    lea eax, [eax+ecx*2]
++    mov ebx, ecx
++    ficom dword [ints32 + BASE + 4]
++    fcos
++    inc ecx
++    lea eax, [eax+ecx*2]
++    mov ebx, ecx
++    fldz
++    mov ebx, ecx
++    nop
++    fxch st1
++    nop
++    inc ecx
++    nop
++    sub ecx, 3
++    fxch st2
++    add eax, ebx
++    fistp word [out_area + BASE + 2]
++    lea eax, [eax+ecx*2]
++    nop
++    nop
++    xor ebx, eax
++    fabs
++    sub ecx, 3
++    lea eax, [eax+ecx*2]
++    add eax, ebx
++    sub ecx, 3
++    fst st3
++    fcomp qword [vals64 + BASE + 104]
++    inc ecx
++    nop
++    inc ecx
++    lea eax, [eax+ecx*2]
++    fmul st1, st0
++    ficom dword [ints32 + BASE + 24]
++    fstp qword [out_area + BASE + 8]
++    fadd st0, st2
++    sub ecx, 3
++    xor ebx, eax
++    nop
++    fld dword [vals32 + BASE + 16]
++    ficomp word [ints32 + BASE + 12]
++    fld1
++    fdivrp st1, st0
++    mov ebx, ecx
++    inc ecx
++    fdiv st2, st0
++    fdiv st1, st0
++    mov ebx, ecx
++    lea eax, [eax+ecx*2]
++    add eax, ebx
++    fld st1
++    fxch st1
++    fmul st0, st2
++    add eax, ebx
++    mov ebx, ecx
++    lea eax, [eax+ecx*2]
++    lea eax, [eax+ecx*2]
++    fsubrp st3, st0
++    fld tword [vals80 + BASE + 80]
++    add eax, ebx
++    lea eax, [eax+ecx*2]
++    frndint
++    fld st3
++    fst st2
++    fucompp
++    fdivr st0, st1
++    fsin
++    xor ebx, eax
++    nop
++    add eax, ebx
++    inc ecx
++    fpatan
++    fnsave [SAVE]
++    mov esi, SAVE
++    mov ecx, 27
++    mov dx, DATA_PORT
++dump_d2:
++    lodsd
++    out dx, eax
++    loop dump_d2
++    mov esi, out_area + BASE
++    mov ecx, 8
++dump_o2:
++    lodsd
++    out dx, eax
++    loop dump_o2
++    frstor [SAVE]
++
++    mov al, 1
++    mov dx, STATUS_PORT
++    out dx, al
++    hlt
++align 8
++gdt:
++    dq 0
++    dq 0x00CF9B000000FFFF
++    dq 0x00CF93000000FFFF
++gdt_end:
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd gdt + BASE
++align 16
++vals64:
++    dq -212.0
++    dq 8.231959373529397e-10
++    dq 8988.934468950862
++    dq -487.0
++    dq 4464.478179711246
++    dq 0.0
++    dq -0.0
++    dq -51399731.9705577
++    dq -238.0
++    dq 885.0
++    dq -157.0
++    dq -6066.60525005483
++    dq 9005.66124074964
++    dq -95.0
++    dq -6521.654742596274
++    dq -464.0
++vals32:
++    dd -0.0
++    dd 479.69007428071086
++    dd 302.8759242238352
++    dd -122.33811117377229
++    dd -854.1670519997908
++    dd 758.4475753873057
++    dd 0.0
++    dd -389.82037241570765
++ints32:
++    dd 70473
++    dd -2743
++    dd -65498
++    dd 49658
++    dd -47388
++    dd 11227
++    dd 0
++    dd 79145
++vals80:
++    dq 0xf04d0aec71e31000
++    dw 0x8020
++    dq 0xab0864abba285000
++    dw 0x002e
++    dq 0xfc43f41154c1f000
++    dw 0x0024
++    dq 0x9485dacca4e68000
++    dw 0xfff4
++    dq 0x87407e8c41512000
++    dw 0x7ff8
++    dq 0xa3e84d8e356e0800
++    dw 0x7ffd
++    dq 0xf12e4925827d7800
++    dw 0x7ff1
++    dq 0xd378506465228000
++    dw 0x0002
++    dq 0x8000000000000000
++    dw 0x000f
++cws:
++    dw 0x037f, 0x077f, 0x0b7f, 0x0f7f
++out_area:
++    times 32 db 0
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index d5d3127..afe129c 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -106,6 +106,8 @@ class OverlayQualifier(IntEnum):
+     X87_FLDCW = 16
+     X87_FNSTCW = 17
+     X87_STXW_M16 = 19    # FNSTCW (D9 /7) and FNSTSW m16 (DD /7): the P5 overlay's
++    X87_ST80 = 20        # FSTP m80 (DB /7), FBSTP (DF /6): the P5 stream overlay
++    X87_LD80 = 21        # FLD m80 (DB /5), FBLD (DF /4): likewise
+     X87_REG_DB = 18      # DB E0-E7: FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (and E5-E7,
+                          # which the routine posts as commands too: one decode slot)
+ 
+@@ -498,6 +500,48 @@ PATCHES += P5_RESTORE_PATCHES
+ # CPU's: as the register forms' overlay (9D1-9D2), its own copy so that the
+ # fallback is 3CD: the FOP enters the unit's queue at issue (PK_CORE), and
+ # no pointers are recorded (z486.sv x87_reg_commit).
++# FSTP m80 and FBSTP (538), FLD m80 and FBLD (4D3), the Pentium-like CPU's
++# (D3, FPU-P5.md 8.6): the FOP enters the unit's queue at issue (PK_CORE: the
++# core converts), then the save and restore overlays' words for three
++# dwords, the last a word after BITS16: a store takes each from the unit and
++# writes it (the first only once it has come, as the saves); a load reads
++# each and hands it to the unit.
++P5_M80_PATCHES = [
++    Patch(0xBD1, "x87 m80 store overlay (P5): store word, dword 0 into OPR_R (no write yet)",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xBD2, "x87 m80 store overlay (P5): write dword 0", copy_from=0x0AE),
++    Patch(0xBD3, "x87 m80 store overlay (P5): after the write (DLY), IND += 4",
++          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
++    Patch(0xBD4, "x87 m80 store overlay (P5): store word, write dword 1",
++          copy_from=0x0AE, fields=dict(dst=DEST_USTEP_X87_STORE)),
++    Patch(0xBD5, "x87 m80 store overlay (P5): after the write (DLY), IND += 4",
++          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
++    Patch(0xBD6, "x87 m80 store overlay (P5): BITS16 (54A)", copy_from=0x54A),
++    Patch(0xBD7, "x87 m80 store overlay (P5): store word, write the last word and retire",
++          copy_from=0x0AE, fields=dict(op=0, dst=DEST_USTEP_X87_STORE)),
++    Patch(0xBD8, "x87 m80 store overlay (P5): RNI delay slot waits for the write", copy_from=0x047),
++    Patch(0xBD9, "x87 m80 load overlay (P5): read dword 0 into OPR_R",
++          copy_from=0x030, fields=dict(bus=0x16)),
++    Patch(0xBDA, "x87 m80 load overlay (P5): after the read (DLY), IND += 4",
++          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
++    Patch(0xBDB, "x87 m80 load overlay (P5): store word, dword 0 to the unit",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xBDC, "x87 m80 load overlay (P5): read dword 1 into OPR_R",
++          copy_from=0x030, fields=dict(bus=0x16)),
++    Patch(0xBDD, "x87 m80 load overlay (P5): after the read (DLY), IND += 4",
++          copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)),
++    Patch(0xBDE, "x87 m80 load overlay (P5): store word, dword 1 to the unit",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++    Patch(0xBDF, "x87 m80 load overlay (P5): BITS16 (54A)", copy_from=0x54A),
++    Patch(0xBE0, "x87 m80 load overlay (P5): read the last word into OPR_R",
++          copy_from=0x030, fields=dict(bus=0x16)),
++    Patch(0xBE1, "x87 m80 load overlay (P5): wait for the read (DLY)",
++          copy_from=0x030, fields=dict(sub=0, bus=0x3F)),
++    Patch(0xBE2, "x87 m80 load overlay (P5): store word, the word to the unit and retire",
++          copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, op=0)),
++    Patch(0xBE3, "x87 m80 load overlay (P5): RNI delay slot", copy_from=0x047),
++]
++PATCHES += P5_M80_PATCHES
+ PATCHES += [
+     Patch(0xBCF, "x87 DB register overlay (P5): command posted at issue", copy_from=0x20E),
+     Patch(0xBD0, "x87 DB register overlay (P5): retire", copy_from=0x20F),
+@@ -1089,6 +1133,14 @@ OVERLAY_RECIPES = [
+                   (0xBCF, 0xBD0), OverlayQualifier.X87_REG_DB,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+                   ("x87-order",), p5=True),
++    OverlayRecipe("x87-st-m80-p5", 0x538, 0xBD1, EarlyKind.SEQ,
++                  tuple(range(0xBD1, 0xBD9)), OverlayQualifier.X87_ST80,
++                  RecipeAction.X87_OVERLAY, "x87-direct-save",
++                  ("ea", "paging", "x87-order"), True, p5=True),
++    OverlayRecipe("x87-ld-m80-p5", 0x4D3, 0xBD9, EarlyKind.SEQ,
++                  tuple(range(0xBD9, 0xBE4)), OverlayQualifier.X87_LD80,
++                  RecipeAction.X87_OVERLAY, "x87-direct-restore",
++                  ("ea", "paging", "x87-order"), True, p5=True),
+     OverlayRecipe("x87-fwait", 0x3BD, 0xA28, EarlyKind.NONE,
+                   (0xA28, 0xA29), OverlayQualifier.X87_FWAIT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+@@ -1370,6 +1422,12 @@ def render_recipe_svh(words: list[int]) -> str:
+         if recipe.qualifier == OverlayQualifier.X87_STXW_M16:
+             return "(modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDD)) && " \
+                    "(modrm[5:3] == 3'd7)"
++        if recipe.qualifier == OverlayQualifier.X87_ST80:
++            return "(modrm[7:6] != 2'b11) && (((opcode == 8'hDB) && (modrm[5:3] == 3'd7)) || " \
++                   "((opcode == 8'hDF) && (modrm[5:3] == 3'd6)))"
++        if recipe.qualifier == OverlayQualifier.X87_LD80:
++            return "(modrm[7:6] != 2'b11) && (((opcode == 8'hDB) && (modrm[5:3] == 3'd5)) || " \
++                   "((opcode == 8'hDF) && (modrm[5:3] == 3'd4)))"
+         if recipe.qualifier == OverlayQualifier.X87_FLDCW:
+             return "(modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5)"
+         if recipe.qualifier == OverlayQualifier.X87_ST_M16:

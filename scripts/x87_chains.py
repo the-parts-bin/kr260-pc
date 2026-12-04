@@ -98,6 +98,7 @@ vals80:
 {vals80}
 cws:
     dw 0x037f, 0x077f, 0x0b7f, 0x0f7f
+    dw 0x007f, 0x047f, 0x087f, 0x0c7f, 0x027f, 0x0e7f   ; precision 24 and 53 bits
 out_area:
     times 32 db 0
 """
@@ -209,7 +210,7 @@ def gen_chain(rnd, length, nblocks, extreme=False):
                 if depth >= 2:
                     ops += ["fpatan", "fyl2x", "fscale", "fprem", "fprem1"]
             # the rounding control (exceptions stay masked), and its read
-            ops += ["fldcw [cws + BASE + %d]" % (2 * rnd.randrange(4)),
+            ops += ["fldcw [cws + BASE + %d]" % (2 * rnd.randrange(10)),
                     "fnstcw [out_area + BASE + %d]" % (2 * rnd.randrange(16))]
             op = rnd.choice(ops)
             lines.append("    " + op)

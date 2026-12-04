@@ -1,0 +1,167 @@
+x87: timing: queue stores, the multiplier's denormal choice, FNSTSW's ready.
+
+p86's worst groups (-0.92 ns):
+- A queue store's m32/m64/integer rounding went from the register file read
+  into the transfer registers in its issue clock. It is registered now and
+  the store issues the clock after, once the head and its operand stayed.
+- The pipe chose its multiplier inputs by a's and b's denormal classes,
+  decoded behind control's operand mux and the queue's register read. It
+  chooses by an's and bn's (the core's registered operands) when the pipe
+  takes those (ann); the queue's multiplies never have denormal operands.
+- FNSTSW/FNSTCW's store word completed on control's wide quiet check, which
+  fed the CPU's stall. It completes on the check registered in the clock
+  before, in the same store word: the CPU stalls on that word, so nothing
+  new reaches the x87 and the check, once true, stays true.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/tests/tb_x87_ref.sv b/tests/tb_x87_ref.sv
+index db82c48..46f8847 100644
+--- a/tests/tb_x87_ref.sv
++++ b/tests/tb_x87_ref.sv
+@@ -60,7 +60,7 @@ x87_reg_t     pp_result;
+ logic         pp_inx, pp_rup, pp_ovf, pp_unf, pp_inv, pp_den;
+ 
+ x87_p5_pipe #(.TW(1)) pipe (
+-    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .scale_n(pp_scale), .a(opa), .b(opb), .an(opa), .bn(opb),
++    .clk(clk), .reset(reset), .go(pp_go), .op(pp_op), .scale_n(pp_scale), .a(opa), .b(opb), .an(opa), .bn(opb), .ann(1'b1),
+     .precision_control(pc), .rounding_mode(rc), .tag_in(1'b0),
+     .valid(pp_valid), .tag_out(pp_tag), .result(pp_result),
+     .inexact(pp_inx), .rounded_up(pp_rup), .overflow(pp_ovf),
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index c1f49c6..644c3cf 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -1450,6 +1450,13 @@ wire        p5h_st2 = p5h_sti ? (p5h_stw == 2'd2) : p5h_fop[10];    // two resul
+ wire [66:0] p5h_st = p5h_sti ? fast_fist(p5_prf_c, p5h_stw, control_word[11:10])
+                              : fast_fst(p5_prf_c, p5h_fop[10], control_word[11:10]);
+ wire [82:0] p5h_rnd = fast_frndint(p5h_raw0, control_word[11:10]);
++// (the conversion is registered: the store issues the clock after, from
++// p5_st_r, once the head and its operand have stayed for it; the rounding
++// behind the register read fed the transfer registers, p86 -0.92 ns)
++logic [66:0] p5_st_r;
++logic        p5_st_rv;
++logic  [1:0] p5_st_rhead;
++wire         p5_st_now = p5_st_rv && (p5_st_rhead == p5q_head);
+ // wait (a source in flight, or a tag write to FXCH's rows), and whether the
+ // unit can do it at all (else it is replayed)
+ logic p5h_wait, p5h_can;
+@@ -1504,8 +1511,8 @@ always_comb begin
+         // (nothing older in flight: their writebacks set C1; and not as the
+         // CPU's write faults: the abort drops a queued store instead)
+         PK_STM: begin
+-            p5h_wait = !p5h_ready0 || p5_byp0 || tx_abort;
+-            p5h_can = !p5h_empty0 && p5h_st[66];
++            p5h_wait = !p5h_ready0 || p5_byp0 || tx_abort || !p5_st_now;
++            p5h_can = !p5h_empty0 && p5_st_r[66];
+         end
+         PK_CMP: begin
+             p5h_wait = !p5h_ready0 || !p5h_readyi;
+@@ -1558,6 +1565,14 @@ assign p5_q_idle = FAST && (p5q_count == 3'd0) && !p5_replay_valid && !p5_drepla
+ wire p5_head   = p5_head_c;
+ wire p5_issue  = p5_head && !p5h_wait && p5h_can;
+ wire p5_st_push = FAST && p5_issue && (p5h_kind == PK_STM);
++// (nothing issues and the core is quiet while the head waits: its operand
++// and the control word stay as they were)
++always_ff @(posedge clk) begin
++    p5_st_r <= p5h_st;
++    p5_st_rhead <= p5q_head;
++    p5_st_rv <= !reset && p5_head && (p5h_kind == PK_STM) && p5h_ready0 && !p5_byp0 &&
++                !tx_abort && !p5_issue;
++end
+ wire p5_replay = p5_head && !p5h_wait && !p5h_can && !p5_inflight;
+ 
+ // synthesis translate_off
+@@ -1601,6 +1616,7 @@ x87_p5_pipe #(.TW(1)) p5_pipe (
+     .scale_n(fscale_n),
+     .an(arith_operand_a),
+     .bn(arith_operand_b),
++    .ann(shim_pipe_take),
+     .a(shim_pipe_take ? arith_operand_a :
+        (p5h_kind == PK_MARITH) ? (p5h_rev ? p5h_opm : p5h_op0) : (p5h_rev ? p5h_opi : p5h_op0)),
+     .b(shim_pipe_take ? arith_operand_b :
+@@ -1797,7 +1813,7 @@ always_comb begin
+         // quiet, so the queue is empty)
+         transfer_push_valid = 1'b1;
+         transfer_push_data = {(!p5h_st2 && p5h_sti && (p5h_stw == 2'd0)) ? 4'h3 : 4'hf,
+-                              p5h_st[31:0]};
++                              p5_st_r[31:0]};
+     end else begin
+         transfer_push_valid = (rx_kind != RX_NONE)
+                             ? word_in_valid : tx_produce_valid;
+@@ -2651,11 +2667,11 @@ always_ff @(posedge clk) begin
+                         p5_dl_arith[1] <= 1'b0;
+                         p5_dl_c1w[1] <= 1'b0;
+                         p5_dl_rnd[1] <= 1'b1;
+-                        p5_dl_cc[1] <= {p5h_st[65], p5h_st[64]};
++                        p5_dl_cc[1] <= {p5_st_r[65], p5_st_r[64]};
+                         p5_dl_st[1] <= 1'b1;
+                         // (the first word is in the transfer queue now;
+                         // an m64's second follows as usual)
+-                        tx_state_shift <= {128'h0, p5h_st[63:32]};
++                        tx_state_shift <= {128'h0, p5_st_r[63:32]};
+                         tx_count <= p5h_st2 ? 2'd2 : 2'd1;
+                         tx_last_be <= (p5h_sti && (p5h_stw == 2'd0)) ? 4'h3 : 4'hf;
+                         tx_index <= p5h_st2 ? 5'd1 : 5'd0;
+diff --git a/x87/x87_p5_pipe.sv b/x87/x87_p5_pipe.sv
+index 5e1bcfc..aa32785 100644
+--- a/x87/x87_p5_pipe.sv
++++ b/x87/x87_p5_pipe.sv
+@@ -46,6 +46,8 @@ module x87_p5_pipe
+     input  x87_reg_t      b,                // the second
+     input  x87_reg_t      an, bn,           // a and b of a multiply with a denormal operand
+                                             //   (the caller's registered operands, as a and b)
++    input  logic          ann,              // a and b are an and bn: only then is a
++                                            //   multiply's denormal operand normalized
+     input  logic    [1:0] precision_control,
+     input  logic    [1:0] rounding_mode,
+     input  logic [TW-1:0] tag_in,
+@@ -114,16 +116,20 @@ wire  [14:0] ax_b = b_den ? 15'd1 : b.exp;
+ // (one normalizer: a's when a is denormal, else b's; when both are, b stays
+ // as it is: the product is far below the smallest denormal either way, and
+ // rounds from its sticky bit alone)
+-wire         nb_sel = b_den && !a_den;
+ // (from an/bn: the normalizer reads registers, not the operand muxes)
+ wire         nb_sel_n = (bn.class_id == X87_DENORMAL) && (an.class_id != X87_DENORMAL);
+ wire   [5:0] lz_n = x87_leading_zeros(nb_sel_n ? bn.sig : an.sig);
+ wire  [55:0] n_sig = (nb_sel_n ? {bn.sig, bn.guard_bit, bn.round_bit, bn.sticky_bit}
+                                : {an.sig, an.guard_bit, an.round_bit, an.sticky_bit}) << lz_n;
+-wire  [55:0] msig_a = a_den ? n_sig : sig_a;
+-wire  [55:0] msig_b = nb_sel ? n_sig : sig_b;
+-wire signed [16:0] mx_a = a_den ? 17'sd1 - 17'(lz_n) : $signed({2'b00, a.exp});
+-wire signed [16:0] mx_b = nb_sel ? 17'sd1 - 17'(lz_n) : $signed({2'b00, ax_b});
++// (the multiplier's inputs choose by an's and bn's classes, not a's and b's:
++// a's class decoded behind the caller's operand mux fed the multiplier, p86
++// -0.91 ns; a caller's other multiply operands are never denormal)
++wire         an_den = ann && (an.class_id == X87_DENORMAL);
++wire         nb_seln = ann && nb_sel_n;
++wire  [55:0] msig_a = an_den ? n_sig : sig_a;
++wire  [55:0] msig_b = nb_seln ? n_sig : sig_b;
++wire signed [16:0] mx_a = an_den ? 17'sd1 - 17'(lz_n) : $signed({2'b00, a.exp});
++wire signed [16:0] mx_b = nb_seln ? 17'sd1 - 17'(lz_n) : $signed({2'b00, ax_b});
+ 
+ // add/subtract: order by magnitude, then align the smaller operand to the
+ // larger one's exponent (one shifter, after the compare)
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 76ca988..86a9560 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -279,9 +279,15 @@ wire         pf_read_req = (pf_state == PF_READ);
+ // (behind every older command, as a direct operand; not in a cancel's clock,
+ // as st_cmd)
+ assign       st_hand_valid = FAST && st_hand_r && !st_hand_done_r && bridge_drained && !cancel;
+-// (registered state and the store word only, as pf_hit)
+-assign       sw_hit = FAST && direct_st_r && st_sw_r && store_word && (st_state == ST_IDLE) &&
+-                      ctl_status_now_valid && bridge_drained;
++// (registered state and the store word only, as pf_hit; and the status word
++// ready as of the clock before, in this store word: control's wide quiet
++// check fed the CPU's stall, p86 -0.90 ns. The CPU stalls on this word, so
++// nothing new reaches the x87 meanwhile and the check, once true, stays true.)
++wire         sw_base = FAST && direct_st_r && st_sw_r && store_word && (st_state == ST_IDLE);
++logic        sw_ready_r;
++assign       sw_hit = sw_base && sw_ready_r;
++always_ff @(posedge clk)
++    sw_ready_r <= reset_n && sw_base && ctl_status_now_valid && bridge_drained && !cancel;
+ // (registered state and the store word only: this feeds the store word's own
+ // hold, so no memory stall or fault may enter it; a cancel resets the state)
+ wire         pf_hit = direct_st_r && st_word2_r && store_word &&

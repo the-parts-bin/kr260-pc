@@ -1,0 +1,309 @@
+P5 only: unmasked-exception and error mode without the 387 routines
+(careful mode; docs/FPU-P5.md 8.6, D5).
+
+With an exception unmasked or one pending (!queue_safe) the x87 forms took
+their 386 routines and port cycles. Now (z486.sv x87_careful) every x87 form
+waits in D2 until the unit and control are idle (careful_idle, control's
+quiet_issue: as core_quiet but a finished store's commit, which the issue
+makes); then a waiting form with an error pending takes #MF through the
+FWAIT routine (3BD, which has no port cycle: the fault comes at this
+instruction, which runs again after the handler) with CR0.NE, or with NE=0
+waits on in D2 (the freeze; interrupts are taken at the boundary) until
+IGNNE#; the no-wait forms go on. The form then goes as usual, the unit
+taking it in careful mode (in place of queue_safe and the error test), and
+control replays every queued form into the core, whose exception rules
+apply (FLDCW still loads the control word in the queue). Only CR0.EM/TS and
+the x87 switched off take the routines now (#NM, or the bus sink, before
+any port cycle): simulation checks that the P5 build makes no x87 port
+cycle at all.
+
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index d9bc31f..808862e 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -33,6 +33,11 @@ module x87_control
+     input  logic [10:0] rc_now_fop,
+     output logic        rc_now_ready,
+     output logic        p5_q_idle,              // FAST: no queued or replaying entry (registered)
++    input  logic        careful,                // FAST: the form at the ports goes in careful mode
++                                                //   (an exception unmasked or pending: queued forms
++                                                //   are replayed into the core, never done here)
++    output logic        quiet_issue,            // FAST: nothing queued, replayed or in the core but a
++                                                //   finished store's commit (careful mode's D2 wait)
+ 
+     input  logic        word_in_valid,          // Operand-transfer word is valid.
+     input  logic  [3:0] word_in_be,             // Valid bytes in word_in_data.
+@@ -1196,19 +1201,19 @@ always_comb begin
+         if ((3'(k) < p5q_count) && (p5q_kind[p5q_head + 2'(k)] == PK_FLDCW))
+             p5_fldcw_queued = 1'b1;
+ end
+-assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++assign direct_m32_ready = !direct_m32_pending && !direct_hi_pending && !cmd_valid && (queue_safe || careful) &&
+                           !p5_fldcw_queued &&
+                           !fxch_q_valid &&
+                           ((p5_kind_direct != PK_NONE) ? (p5q_count != 3'd4) : p5_empty);
+ wire p5_take_direct = direct_m32_valid && direct_m32_ready && (p5_kind_direct != PK_NONE);
+ // (registered terms: the unit's launch takes it; never with another entry)
+-assign st_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++assign st_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && (queue_safe || careful) &&
+                       !p5_fldcw_queued &&
+                       !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid;
+ wire p5_take_st_now = st_now_valid && st_now_ready;
+ wire  [4:0] p5_kind_rc0 = p5_kind_reg(rc_now_fop);
+ wire  [4:0] p5_kind_rc = (p5_kind_rc0 == PK_NONE) ? PK_CORE : p5_kind_rc0;
+-assign rc_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && queue_safe &&
++assign rc_now_ready = FAST && !direct_m32_pending && !direct_hi_pending && !cmd_valid && (queue_safe || careful) &&
+                       !p5_fldcw_queued &&
+                       !fxch_q_valid && (p5q_count != 3'd4) && !direct_m32_valid &&
+                       (p5_kind_rc != PK_STM);
+@@ -1227,6 +1232,18 @@ wire core_quiet = (rx_kind == RX_NONE) && (tx_kind == TX_NONE) &&
+                   (fscale_phase == FSCALE_IDLE) && (logexp_phase == LOGEXP_IDLE) &&
+                   !poly_active && !read_resp_valid && !direct_m32_pending && !direct_hi_pending;
+ wire fxch_q_apply = fxch_q_valid && !fxch_q_fault && core_quiet;
++// (as core_quiet but a finished store's pending commit, which the next
++// instruction's issue makes: careful mode waits for this at D2)
++assign quiet_issue = FAST && (rx_kind == RX_NONE) && (tx_kind == TX_NONE) && (transfer_count == 2'd0) &&
++                     !command_pending && !push_pending && !memory_math_pending &&
++                     !store_pending && !bcd_convert_pending && !bcd_load_pending &&
++                     !pop_pending && !result_write_pending &&
++                     !v2_exec_pending && !v2_exec_busy && !v2_exec_done &&
++                     !fptan_trans_pending && !fptan_div_pending && !fptan_push_after_result &&
++                     (fscale_phase == FSCALE_IDLE) && (logexp_phase == LOGEXP_IDLE) &&
++                     !poly_active && !read_resp_valid && !direct_m32_pending && !direct_hi_pending &&
++                     (p5q_count == 3'd0) && !p5_inflight && !p5_replay_valid && !p5_dreplay &&
++                     !cmd_valid && !stack_write_a && !stack_write_b && !fxch_q_valid;
+ 
+ // ---- The P5 unit: the head of the queue, and the writeback ----
+ wire [10:0] p5h_fop    = p5q_fop[p5q_head];
+@@ -1457,6 +1474,11 @@ always_comb begin
+         PK_CORE: p5h_can = 1'b0;                            // replayed into the core
+         default: p5h_can = !p5h_full && p5h_ld_ok;          // the loads
+     endcase
++    // (an exception unmasked or pending: the core does every form, with its
++    // exception rules; FLDCW still loads the control word here)
++    if (FAST && !queue_safe && (p5h_kind != PK_FLDCW))
++        p5h_can = 1'b0;
++
+     // a divide the unit takes: started once its operands are ready, it
+     // issues (its writeback) when the quotient is there
+     p5_div_go = 1'b0;
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 9949ba8..5a516c0 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -95,6 +95,12 @@ module x87_unit #(
+     input  logic [31:0] ptr_fip_lin,        // ...the linear FIP and FDP (the real formats)
+     input  logic [31:0] ptr_fdp_lin,
+     output logic  [1:0] rs_fmt,             // the streaming save/restore's format (registered)
++    input  logic        direct_careful,     // FAST: the D2 form goes in careful mode (an exception
++                                            //   unmasked or pending: z486.sv has waited for the
++                                            //   x87 to be idle and taken #MF or the freeze; control
++                                            //   replays every queued form into the core)
++    output logic        careful_idle,       // FAST: nothing in flight in the unit or control (the
++                                            //   next form's wait in careful mode; registered terms)
+     input  logic        rc_quiet,           // FAST: nothing older can still fault (no write in
+                                             //   flight): a register form may enter control at issue
+     output logic        ld_busy,            // FAST: a load that probed from D2 still owns the
+@@ -125,9 +131,14 @@ logic        tok_new_r;            // the cycle after its issue: i is the load
+ wire         tok_keep = tok_r && !direct_release;
+ // (free in the cycle its operand goes: an x87 form issuing then follows it)
+ assign       ld_busy = tok_r && !direct_release;
++// (careful mode stands in for queue_safe: the form then runs through the
++// core, and its error policy was settled in D2)
++logic        careful_r;            // the form in flight went in careful mode
++logic        ctl_quiet_issue;      // control: nothing queued, replayed or in the core
++wire         safe_l = queue_safe || (FAST && direct_careful);
+ wire         ld_go = ENABLE_X87 && direct_candidate && !direct_reg && !direct_save &&
+                      !direct_restore && !direct_store && !direct_load64 && !direct_wait &&
+-                     direct_allowed && queue_safe;
++                     direct_allowed && safe_l;
+ wire         tok_go = FAST && ld_go && direct_d2_probe && direct_d2_accepted;
+ // synthesis translate_off
+ always @(posedge clk)
+@@ -340,10 +351,12 @@ assign direct_cmd_free = !dcmd_pending_r || br_take_cmd;
+ // pass, so its one-word overlay is always taken; z486.sv x87_d2_hold)
+ assign store_idle = FAST && (st_state == ST_IDLE);
+ assign direct_save_taken = direct_sv_r;
++assign       careful_idle = FAST && ctl_quiet_issue && bridge_drained && (st_state == ST_IDLE) &&
++                            (pf_state == PF_IDLE) && !direct_active && !tok_r;
+ assign direct_restore_taken = direct_rs_r;
+ wire   st_go = ENABLE_X87 && direct_candidate && direct_store &&
+                (direct_data32 || direct_status) &&
+-               direct_allowed && error_n && (busy_n || queue_safe) &&
++               direct_allowed && (error_n || (FAST && direct_careful)) && (busy_n || safe_l) &&
+                // (FAST: behind a posted command the store's own
+                // command waits for the bridge in ST_CMD, as a
+                // register form's does; a register form now ends
+@@ -372,7 +385,7 @@ always @(posedge clk)
+ // synthesis translate_on
+ assign rc_take_now = rc_hand_now && rc_now_ready;
+ assign st_hand_now = FAST && direct_launch && direct_hand_now && st_go && !direct_status &&
+-                     queue_safe && bridge_drained && !cancel;
++                     safe_l && bridge_drained && !cancel;
+ assign st_take_now = st_hand_now && st_now_ready;
+ wire   rs_go = FAST && ENABLE_X87 && direct_candidate && direct_restore && direct_allowed &&
+                (direct_data32 || direct_rs2) &&
+@@ -385,7 +398,7 @@ wire   sv_go = FAST && ENABLE_X87 && direct_candidate && direct_save && direct_a
+                (direct_data32 || direct_sv2) &&
+                (st_state == ST_IDLE) && !dcmd_pending_r;
+ assign direct_reg_go = ENABLE_X87 && direct_candidate && direct_reg &&
+-                       direct_allowed && error_n && (busy_n || queue_safe) &&
++                       direct_allowed && (error_n || (FAST && direct_careful)) && (busy_n || safe_l) &&
+                        (FAST || !posted_pending) &&
+                        (!dcmd_pending_r || (FAST && br_accepted));
+ 
+@@ -498,6 +511,8 @@ if (ENABLE_X87) begin : gen_x87
+         .st_now_valid(st_hand_now), .st_now_fop(direct_fop_d2), .st_now_ready(st_now_ready),
+         .rc_now_valid(rc_hand_now), .rc_now_fop(direct_fop_d2), .rc_now_ready(rc_now_ready),
+         .p5_q_idle(ctl_q_idle),
++        .careful(FAST && (direct_careful || careful_r)),
++        .quiet_issue(ctl_quiet_issue),
+         .word_in_valid(word_in_valid || dwr_direct),
+         // (an m80 or BCD load's last word is a word: its other two bytes
+         // would stay in the transfer queue)
+@@ -518,6 +533,7 @@ end else begin : gen_no_x87
+     assign rc_now_ready = 1'b0;
+     assign ctl_wi_ready = 1'b0;
+     assign ctl_q_idle = 1'b1;
++    assign ctl_quiet_issue = 1'b1;
+     assign dread_ok = 1'b0;
+     assign dread_req = 1'b0;
+     assign dread_now = 1'b0;
+@@ -578,6 +594,7 @@ always_ff @(posedge clk) begin
+         direct_sv_r         <= 1'b0;
+         sv2_r               <= 1'b0;
+         rs2_r               <= 1'b0;
++        careful_r           <= 1'b0;
+         sv_fmt_r            <= 2'd0;
+         sv_left_r           <= 5'd0;
+         direct_rs_r         <= 1'b0;
+@@ -693,7 +710,7 @@ always_ff @(posedge clk) begin
+             direct_ld64_r       <= ENABLE_X87 && direct_candidate && !direct_reg && !direct_save &&
+                                  !direct_restore &&
+                                  !direct_store && direct_load64 && direct_data32 &&
+-                                 direct_allowed && queue_safe;
++                                 direct_allowed && safe_l;
+             ld64_hi_r           <= 1'b0;
+             ld64_done_r         <= 1'b0;
+             st64_r              <= direct_store64 && !direct_save && !direct_restore;
+@@ -714,12 +731,14 @@ always_ff @(posedge clk) begin
+             // word once nothing is in flight; it has no side effects)
+             st_sw_r             <= FAST && direct_status;
+             st_cw_r             <= FAST && direct_status && !direct_sw;
+-            st_hand_r           <= FAST && st_go && !direct_status && queue_safe;
++            st_hand_r           <= FAST && st_go && !direct_status && safe_l;
++            careful_r           <= FAST && direct_careful;
+             st_hand_done_r      <= st_take_now;
+             // busy_n covers a posted command (see gen_x87); a register form's
+             // is accepted before its instruction retires
+             direct_wait_r       <= ENABLE_X87 && direct_candidate && direct_wait &&
+-                                 direct_allowed && error_n && busy_n && !dcmd_pending_r;
++                                 direct_allowed && (error_n || (FAST && direct_careful)) && busy_n &&
++                                 !dcmd_pending_r;
+             direct_st_r         <= sv_go || st_go;
+             direct_reg_r        <= direct_reg_go;
+             dcmd_pending_r      <= direct_reg_go && !rc_take_now;
+@@ -784,6 +803,7 @@ always_ff @(posedge clk) begin
+             direct_sv_r         <= 1'b0;
+             sv2_r               <= 1'b0;
+             rs2_r               <= 1'b0;
++            careful_r           <= 1'b0;
+             direct_rs_r         <= 1'b0;
+             rs_done_r           <= 1'b0;
+         end
+diff --git a/z486.sv b/z486.sv
+index d9a4cea..37b9d7b 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -755,7 +755,30 @@ wire       x87_stsw_m16 = (P5 != 0) && (i_bus.modrm[7:6] != 2'b11) && (i_bus.opc
+ // value stores and m64 loads go in 16-bit code as they are, x87_size32;
+ // real and virtual-8086 mode take the overlays, the unit writing that
+ // format's pointers)
+-wire       x87_d2_routine = !(!CR0[3] && !CR0[2] && !x87_off && x87_queue_safe);
++wire       x87_d2_esc = !i_bus.has_0f && ((i_bus.opcode[7:3] == 5'b11011) || (i_bus.opcode == 8'h9B));
++// Careful mode (an exception unmasked, or one pending: !queue_safe): no
++// routine either (D5). Every x87 form waits in D2 until the unit and control
++// are idle; then a waiting form with an error pending takes #MF through the
++// FWAIT routine (3BD: no port cycle, the fault at this instruction, which
++// runs again after the handler) with CR0.NE, or with NE=0 waits on (the
++// freeze, interrupts taken) until IGNNE#; then the form goes, the unit
++// taking it in careful mode and control replaying it into the core.
++wire       x87_d2_routine = CR0[3] || CR0[2] || x87_off;
++wire       x87_careful = (P5 != 0) && ENABLE_X87 && !x87_queue_safe && !x87_d2_routine;
++wire       x87_careful_idle;
++// (the no-wait forms, as event_control's x87_no_wait: FNSTENV, FNSTCW,
++// FNSAVE, FNSTSW m16 and AX, FNENI..FNSETPM)
++wire       x87_d2_nowait = !i_bus.has_0f && (i_bus.opcode[7:3] == 5'b11011) &&
++                           ((((i_bus.opcode[2:0] == 3'd1) || (i_bus.opcode[2:0] == 3'd5)) &&
++                             (i_bus.modrm[7:6] != 2'b11) && i_bus.modrm[5]) ||
++                            ((i_bus.opcode[2:0] == 3'd7) && (i_bus.modrm == 8'hE0)) ||
++                            ((i_bus.opcode[2:0] == 3'd3) && (i_bus.modrm[7:3] == 5'b11100) &&
++                             (i_bus.modrm[2:0] <= 3'd4)));
++wire       x87_d2_err = !x87_d2_nowait && !x87_error_n;
++wire       x87_d2_mf = x87_careful && d2_resident && x87_d2_esc && x87_direct_candidate &&
++                       x87_careful_idle && x87_d2_err && CR0[5];
++wire       x87_careful_hold = x87_careful && d2_resident && x87_d2_esc &&
++                              (!x87_careful_idle || (x87_d2_err && !CR0[5] && !x87_ignne));
+ wire [11:0] x87_d2_fmt16 = (i_bus.entry_point == 12'hB21) ? 12'hC00 :
+                            (i_bus.entry_point == 12'hB58) ? 12'hC40 :
+                            (i_bus.entry_point == 12'hB67) ? 12'hC60 :
+@@ -763,8 +786,9 @@ wire [11:0] x87_d2_fmt16 = (i_bus.entry_point == 12'hB21) ? 12'hC00 :
+ wire       x87_d2_to16 = !i_bus.data32 && (x87_d2_fmt16 != 12'h000);
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           ((x87_d2_routine && (x87_d2_fallback != i_bus.entry_point)) ||
+-                           (!x87_d2_routine && x87_d2_to16));
+-wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_fmt16;
++                           x87_d2_mf ||
++                           (!x87_d2_routine && !x87_careful_hold && x87_d2_to16));
++wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_mf ? 12'h3BD : x87_d2_fmt16;
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                         (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1 || x87_st16) && !x87_store_idle) ||
+                          ((x87_sv2 || x87_rs2) && !(x87_sv2_ready && x87_rc_quiet)));
+@@ -776,7 +800,6 @@ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_ca
+ // Only through a flat readable segment (4 GB limit, not expand-down), where
+ // no contained access can fail the segment check the overlay's word would
+ // make: others take that word's read.
+-wire       x87_d2_esc = !i_bus.has_0f && ((i_bus.opcode[7:3] == 5'b11011) || (i_bus.opcode == 8'h9B));
+ wire       x87_d2_m16 = (i_bus.modrm[7:6] != 2'b11) &&
+                         ((i_bus.opcode == 8'hDE) || (i_bus.opcode == 8'hDF) ||
+                          ((i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd5)));
+@@ -795,6 +818,12 @@ wire       x87_d2_regf = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_ca
+                          !((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] >= 3'd4));
+ wire       x87_d2_reghold = x87_d2_regf && !(x87_rc_ready && x87_rc_quiet);
+ // synthesis translate_off
++// (D5: the Pentium-like CPU makes no x87 port cycles: every form goes
++// direct, careful mode included, and the routines CR0.EM/TS still take fault
++// before any)
++always @(posedge clk)
++    if (reset_n && (P5 != 0) && x87_req_selected)
++        $fatal(1, "P5: an x87 port cycle (routine at %03x, CS:EIP %04x:%08x)", uc_addr, CS, EIP);
+ // (the one-word store overlay has no fallback: the unit must have taken it)
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+@@ -835,7 +864,7 @@ wire       d2_ready_base = d2_payload_ready && !stall &&
+                       !(i_rni && tf_trap_pending && !single_step) &&
+                       !interrupt_at_boundary && !q_flush_ns && dbg_issue_ok &&
+                       !d2_vipt_ea_hazard && !x87_d2_switch && !x87_d2_hold && !x87_d2_ldhold &&
+-                      !x87_d2_reghold;
++                      !x87_d2_reghold && !x87_careful_hold;
+ assign     d2_ready = d2_ready_base &&
+                       !vipt_load_replay_r.valid && !vipt_load_slow_busy &&
+                       (!d2_vipt_candidate || d2_vipt_load) &&
+@@ -966,7 +995,7 @@ wire       x87_d2_b1 = (P5 != 0) && ENABLE_X87 && !x87_off && !i_bus.has_0f &&
+                         ((i_bus.opcode == 8'hDD) &&
+                          ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))));
+ wire       pb_load_ready = (!x87_direct_candidate || x87_d2_b1) && !d2_vipt_ea_hazard &&
+-    !(x87_d2_esc && x87_ld_busy) && !x87_d2_reghold &&
++    !(x87_d2_esc && x87_ld_busy) && !x87_d2_reghold && !x87_careful_hold &&
+     (!vipt_load_ex_r.valid || d2_vipt_candidate ||
+      (vipt_load_ex_probed_r && !vipt_load_ex_r.is_alu)) &&
+     (!d2_vipt_rmw_candidate ||
+@@ -3535,6 +3564,8 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .ptr_fip_lin(x87_ptr_fip_lin),
+     .ptr_fdp_lin(x87_ptr_fdp_lin),
+     .rs_fmt(x87_rs_fmt),
++    .direct_careful(x87_careful),
++    .careful_idle(x87_careful_idle),
+     .debug_state(dbg_x87_state),
+     .debug_cw(dbg_x87_cw)
+ );

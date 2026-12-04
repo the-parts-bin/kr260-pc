@@ -1,0 +1,373 @@
+P5 only: FNINIT, FNCLEX and the other DB register forms, and FNSTSW m16,
+without the 387 routines (docs/FPU-P5.md 8.6, step D3, first part).
+
+DB E0-E7 (FNENI, FNDISI, FNCLEX, FNINIT, FSETPM; E5-E7, which the routine
+posts as commands too, share their decode slot) get their own copy of the
+register forms' overlay (BCD-BCE), so the fallback is still 3CD: the FOP
+enters control's queue at issue as PK_CORE, and no pointers are recorded
+(the 486 records none for them). FNSTSW m16 (DD /7) takes the P5 FNSTCW
+overlay (B1E), its store word reading the status word (z486.sv
+x87_stsw_m16; kept out of direct_store64, which takes every DD form).
+
+x87_ld_d2 gets part 11: FNSTSW m16 behind a compare, FNCLEX, FNINIT.
+
+diff --git a/z486.sv b/z486.sv
+index 05584ab..727f445 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -730,10 +730,14 @@ wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB65) || (i_bus.entr
+ wire [3:0] x87_rs_ptr_we;
+ wire       x87_rc_quiet = paging_demand_idle && !(uc_active && uc_is_write);
+ wire [31:0] x87_ptr_fip, x87_ptr_fcs, x87_ptr_fdp;
++// P5: FNSTSW m16 (DD /7) as FNSTCW (its overlay, B1E), the status word
++wire       x87_stsw_m16 = (P5 != 0) && (i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDD) &&
++                          (i_bus.modrm[5:3] == 3'd7);
+ // (the unit's own operand-size test, x87_unit direct_data32)
+ wire       x87_d2_data32 = i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+                                            ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
+-                           ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7));
++                           ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)) ||
++                           x87_stsw_m16;
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           (x87_d2_fallback != i_bus.entry_point) &&
+                           (!(!CR0[3] && !CR0[2] && !x87_off && x87_queue_safe) ||
+@@ -3275,7 +3279,8 @@ data_unit #(.P5(P5 != 0), .P5_FPU(ENABLE_X87 != 0)) data_unit_inst (
+     .ea_index_value(ea_index_value),
+     .forwarded_esp(forwarded_esp),
+     .pend_write_mask(pend_write_mask),
+-    .x87_reg_commit(uc_exec && i_first && x87_direct_reg_taken &&
++    // (not the DB control forms, FNCLEX, FNINIT...: no pointers)
++    .x87_reg_commit(uc_exec && i_first && x87_direct_reg_taken && (i.opcode != 8'hDB) &&
+                     (i.ucode_action == RECIPE_ACTION_X87_OVERLAY)),
+     // (FLDCW and FNSTCW record no pointers)
+     .x87_ptr_fip(x87_ptr_fip),
+@@ -3394,13 +3399,14 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+                     ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3)) ||
+                     ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7)) ||
+                     ((i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)))) ||
+-                  x87_fnstsw_ax),
++                  x87_fnstsw_ax || x87_stsw_m16),
+     // (FNSTCW too: its answer is the F8 port's, as FNSTSW's)
+-    .direct_status(x87_fnstsw_ax ||
++    .direct_status(x87_fnstsw_ax || x87_stsw_m16 ||
+                    ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7))),
+-    .direct_sw(x87_fnstsw_ax),
++    .direct_sw(x87_fnstsw_ax || x87_stsw_m16),
+     .direct_wait(x87_fwait),
+-    .direct_store64((i_bus.opcode == 8'hDD) || ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7))),
++    .direct_store64(((i_bus.opcode == 8'hDD) && !x87_stsw_m16) ||
++                    ((i_bus.opcode == 8'hDF) && (i_bus.modrm[5:3] == 3'd7))),
+     .direct_load64((i_bus.modrm[7:6] != 2'b11) &&
+                    ((i_bus.opcode == 8'hDC) ||
+                     ((i_bus.opcode == 8'hDD) && (i_bus.modrm[5:3] == 3'd0)) ||
+@@ -3417,7 +3423,8 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     // word width themselves, so they go direct in either operand size)
+     .direct_data32(i_bus.data32 || ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hDF) &&
+                                     ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))) ||
+-                   ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7))),
++                   ((i_bus.modrm[7:6] != 2'b11) && (i_bus.opcode == 8'hD9) && (i_bus.modrm[5:3] == 3'd7)) ||
++                   x87_stsw_m16),
+     // (and FLDCW's word)
+     .direct_m16((i_bus.modrm[7:6] != 2'b11) &&
+                 ((i_bus.opcode == 8'hDE) || (i_bus.opcode == 8'hDF) ||
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index f8a8e74..9c63beb 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -53,7 +53,7 @@ function automatic logic [11:0] recipe_effective_entry(
+                 recipe_effective_entry = 12'hA20;
+         end
+         12'h3D9: begin
+-            if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)))
++            if (p5 && ((modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDD)) && (modrm[5:3] == 3'd7)))
+                 recipe_effective_entry = 12'hB1E;
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)))
+                 recipe_effective_entry = 12'hA18;
+@@ -82,6 +82,10 @@ function automatic logic [11:0] recipe_effective_entry(
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
+                 recipe_effective_entry = 12'hAA9;
+         end
++        12'h3CD: begin
++            if (p5 && ((opcode == 8'hDB) && (modrm[7:3] == 5'b11100)))
++                recipe_effective_entry = 12'hBCD;
++        end
+         12'h3BD: begin
+             if ((opcode == 8'h9B))
+                 recipe_effective_entry = 12'hA28;
+@@ -132,6 +136,7 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hB57: recipe_fallback_entry = 12'h3ED;
+         12'hB65: recipe_fallback_entry = 12'h45C;
+         12'hBB7: recipe_fallback_entry = 12'h459;
++        12'hBCD: recipe_fallback_entry = 12'h3CD;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'hB12: recipe_fallback_entry = 12'h540;
+@@ -164,6 +169,7 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hB57: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB65: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hBB7: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBCD: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB12: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -183,7 +189,7 @@ endfunction
+ 
+ function automatic logic [2:0] recipe_early_kind(input logic [11:0] entry);
+     unique case (entry)
+-        12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28: recipe_early_kind = RECIPE_EARLY_NONE;
++        12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28, 12'hBCD: recipe_early_kind = RECIPE_EARLY_NONE;
+         12'h0B9: recipe_early_kind = RECIPE_EARLY_EA;
+         12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5, 12'hA25, 12'hA2A: recipe_early_kind = RECIPE_EARLY_LOAD;
+         12'h013, 12'h015: recipe_early_kind = RECIPE_EARLY_STORE;
+@@ -505,6 +511,10 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
++            12'hBCD: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
++            end
+             12'hA28: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 1c255fd..82d4335 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -64,6 +64,7 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fnstenv-p5` | `3ED` | `B57` | `X87_OVERLAY` | `B57 B58 B59` | ea, paging, x87-order |
+ | `x87-frstor-p5` | `45C` | `B65` | `X87_OVERLAY` | `B65 B66 B67` | ea, paging, x87-order |
+ | `x87-fldenv-p5` | `459` | `BB7` | `X87_OVERLAY` | `BB7 BB8 BB9` | ea, paging, x87-order |
++| `x87-reg-db-p5` | `3CD` | `BCD` | `X87_OVERLAY` | `BCD BCE` | x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `x87-st-m64-p5` | `540` | `B12` | `X87_OVERLAY` | `B12 B13 B14 B15` | ea, paging, x87-order |
+@@ -77,4 +78,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 26.
++Qualified overlays: 27.
+diff --git a/ucode.mif b/ucode.mif
+index fb2fbb4..fdc9b0e 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -3026,8 +3026,8 @@ CONTENT BEGIN
+     BCA : 19FFFFFF1F;
+     BCB : 1FF1FFF8FF;
+     BCC : 1FFFFFFF3F;
+-    BCD : 1FFFFFFFFF;
+-    BCE : 1FFFFFFFFF;
++    BCD : 3FFFFFFF3F;
++    BCE : 1FFFFFF8FF;
+     BCF : 1FFFFFFFFF;
+     BD0 : 1FFFFFFFFF;
+     BD1 : 1FFFFFFFFF;
+diff --git a/ucode.hex b/ucode.hex
+index 8ff4bb4..cef0b13 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -3019,8 +3019,8 @@ BF7FFFFFFF
+ 19FFFFFF1F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
++3FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index 614b4cb..3fc9ec6 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -30,7 +30,7 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd5;
+             r.action = 2'd3;
+         end
+-        6'd7: begin  // 9D1
++        6'd7: begin  // 9D1 BCD
+             r.meta.commit_sel = 3'd6;
+             r.early = 3'd1;
+             r.action = 2'd1;
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+index 052ff9b..75977d7 100644
+--- a/pla_group_entry_p5.hex
++++ b/pla_group_entry_p5.hex
+@@ -685,7 +685,7 @@
+ 1c2744709d11c2744709d1
+ 206c8481b21206c8481b21
+ 1c2744709d11c2744709d1
+-000f64003d9000f64003d9
++202c7880b1e202c7880b1e
+ 1c2744709d11c2744709d1
+ 286714a19c5286714a19c5
+ 1c2744709d11c2744709d1
+@@ -886,7 +886,7 @@
+ 206c4081b10206c4081b10
+ 000f34003cd000f34003cd
+ 206c4081b10206c4081b10
+-000f34003cd000f34003cd
++1c2f3470bcd1c2f3470bcd
+ 001304004c1001304004c1
+ 000f34003cd000f34003cd
+ 00534c014d300534c014d3
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index 8ff4bb4..cef0b13 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -3019,8 +3019,8 @@ BF7FFFFFFF
+ 19FFFFFF1F
+ 1FF1FFF8FF
+ 1FFFFFFF3F
+-1FFFFFFFFF
+-1FFFFFFFFF
++3FFFFFFF3F
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/tests/programs/x87_ld_d2.asm b/tests/programs/x87_ld_d2.asm
+index 03bbb59..7039b2b 100644
+--- a/tests/programs/x87_ld_d2.asm
++++ b/tests/programs/x87_ld_d2.asm
+@@ -22,6 +22,9 @@
+ ;     not present: the FADD runs once each time (1 + 1 = 2, then 2 + 1 = 3);
+ ;     then with CR0.WP behind a write to a read-only page whose translation
+ ;     is in the TLB (the write faults after it was posted): 3 + 1 = 4
++; 11. FNSTSW m16 (the P5 store overlay FNSTCW's) right behind a compare, and
++;     FNCLEX/FNINIT (the DB forms, queued at issue) between loads: the stored
++;     word equals FNSTSW AX's; FNCLEX clears the flags, FNINIT the stack
+ 
+ BITS 32
+ ORG 0
+@@ -330,6 +333,39 @@ fault10c:
+     fstp st0
+     cmp dword [REF + 52], 0x40800000        ; 4.0
+     jne fail
++
++    ; 11. FNSTSW m16, FNCLEX, FNINIT
++    mov dword [REF + 0x90], 0xFFFFFFFF
++    fld dword [REF + 0x44]                  ; 2.0
++    fld1
++    fcomp st1                               ; 1 < 2: C0
++    fnstsw word [REF + 0x90]
++    fnstsw ax
++    cmp [REF + 0x90], ax
++    jne fail
++    cmp word [REF + 0x92], 0xFFFF           ; a word store only
++    jne fail
++    and ax, 0x4500
++    cmp ax, 0x0100
++    jne fail
++    fld1
++    fldz
++    fdiv st1, st0                           ; zero divide (masked): ZE
++    fnclex
++    fnstsw ax
++    test ax, 0x00FF
++    jnz fail
++    fld dword [REF + 0x48]
++    fninit
++    fld dword [REF + 0x44]
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800                          ; one push after FNINIT
++    jne fail
++    fstp st0
++    fnstcw [REF + 0x94]
++    cmp word [REF + 0x94], 0x037F
++    jne fail
+     fnstsw ax
+     test ax, 0x3800
+     jnz fail
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 3a000ea..0581586 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -105,6 +105,9 @@ class OverlayQualifier(IntEnum):
+     X87_ST_M16 = 15
+     X87_FLDCW = 16
+     X87_FNSTCW = 17
++    X87_STXW_M16 = 19    # FNSTCW (D9 /7) and FNSTSW m16 (DD /7): the P5 overlay's
++    X87_REG_DB = 18      # DB E0-E7: FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (and E5-E7,
++                         # which the routine posts as commands too: one decode slot)
+ 
+ 
+ class RecipeAction(IntEnum):
+@@ -419,7 +422,8 @@ PATCHES = [
+     Patch(0xA1D, "x87 FNSTCW overlay: RNI delay slot waits for the write",
+           copy_from=0x047),
+ 
+-    # FNSTCW m16 (3D9), the Pentium-like CPU's own overlay: no fallback words
++    # FNSTCW m16 and FNSTSW m16 (3D9: D9 /7, DD /7), the Pentium-like CPU's
++    # own overlay (FNSTSW m16's store word reads the status word): no fallback words
+     # (the D2 switch and hold, z486.sv x87_cw1); after BITS16 the store word
+     # writes the control word in the cycle it arrives and retires, as B10.
+     Patch(0xB1E, "x87 FNSTCW overlay (P5): BITS16 (54A)",
+@@ -479,6 +483,15 @@ def _restore_overlay(base: int, n: int, name: str) -> list:
+     return out
+ P5_RESTORE_PATCHES = _restore_overlay(0xB65, 27, "FRSTOR") + _restore_overlay(0xBB7, 7, "FLDENV")
+ PATCHES += P5_RESTORE_PATCHES
++
++# FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (3CD: DB E0-E7), the Pentium-like
++# CPU's: as the register forms' overlay (9D1-9D2), its own copy so that the
++# fallback is 3CD: the FOP enters the unit's queue at issue (PK_CORE), and
++# no pointers are recorded (z486.sv x87_reg_commit).
++PATCHES += [
++    Patch(0xBCD, "x87 DB register overlay (P5): command posted at issue", copy_from=0x20E),
++    Patch(0xBCE, "x87 DB register overlay (P5): retire", copy_from=0x20F),
++]
+ PATCHES += [
+ 
+     # FLD m64, FILD m64 and the DC m64 arithmetic (4DB) in 32-bit code, the Pentium-like
+@@ -1043,7 +1056,7 @@ OVERLAY_RECIPES = [
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("x87-order",), True, p5=True),
+     OverlayRecipe("x87-fnstcw-p5", 0x3D9, 0xB1E, EarlyKind.SEQ,
+-                  (0xB1E, 0xB1F, 0xB20), OverlayQualifier.X87_FNSTCW,
++                  (0xB1E, 0xB1F, 0xB20), OverlayQualifier.X87_STXW_M16,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+                   ("ea", "paging", "x87-order"), True, p5=True),
+     OverlayRecipe("x87-fnsave-p5", 0x3F0, 0xB21, EarlyKind.SEQ,
+@@ -1062,6 +1075,10 @@ OVERLAY_RECIPES = [
+                   (0xBB7, 0xBB8, 0xBB9), OverlayQualifier.X87_FLDENV,
+                   RecipeAction.X87_OVERLAY, "x87-direct-restore",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True),
++    OverlayRecipe("x87-reg-db-p5", 0x3CD, 0xBCD, EarlyKind.NONE,
++                  (0xBCD, 0xBCE), OverlayQualifier.X87_REG_DB,
++                  RecipeAction.X87_OVERLAY, "x87-direct-reg",
++                  ("x87-order",), p5=True),
+     OverlayRecipe("x87-fwait", 0x3BD, 0xA28, EarlyKind.NONE,
+                   (0xA28, 0xA29), OverlayQualifier.X87_FWAIT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+@@ -1329,6 +1346,8 @@ def render_recipe_svh(words: list[int]) -> str:
+                    "((opcode == 8'hDF) && (modrm[5:3] == 3'd0)))"
+         if recipe.qualifier == OverlayQualifier.X87_REG:
+             return "modrm[7:6] == 2'b11"
++        if recipe.qualifier == OverlayQualifier.X87_REG_DB:
++            return "(opcode == 8'hDB) && (modrm[7:3] == 5'b11100)"
+         if recipe.qualifier == OverlayQualifier.X87_ST_M32:
+             return "(modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDB)) && " \
+                    "((modrm[5:3] == 3'd2) || (modrm[5:3] == 3'd3))"
+@@ -1338,6 +1357,9 @@ def render_recipe_svh(words: list[int]) -> str:
+                    "((opcode == 8'hDF) && (modrm[5:3] == 3'd7)))"
+         if recipe.qualifier == OverlayQualifier.X87_FNSTCW:
+             return "(modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd7)"
++        if recipe.qualifier == OverlayQualifier.X87_STXW_M16:
++            return "(modrm[7:6] != 2'b11) && ((opcode == 8'hD9) || (opcode == 8'hDD)) && " \
++                   "(modrm[5:3] == 3'd7)"
+         if recipe.qualifier == OverlayQualifier.X87_FLDCW:
+             return "(modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd5)"
+         if recipe.qualifier == OverlayQualifier.X87_ST_M16:
+@@ -1728,7 +1750,8 @@ def render_recipe_svh(words: list[int]) -> str:
+     ]
+     for recipe in OVERLAY_RECIPES:
+         if recipe.action == RecipeAction.X87_OVERLAY:
+-            uses_ea = "1'b0" if recipe.qualifier == OverlayQualifier.X87_REG else "1'b1"
++            uses_ea = "1'b0" if recipe.qualifier in (OverlayQualifier.X87_REG,
++                                                     OverlayQualifier.X87_REG_DB) else "1'b1"
+             lines += [
+                 f"            12'h{recipe.entry:03X}: begin",
+                 "                // Direct x87 transport; normal sequencer retirement.",

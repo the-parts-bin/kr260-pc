@@ -1,0 +1,1006 @@
+P5 only: the save stream overlays write nothing before the first dword has
+come (fixes 0070).
+
+A write's translation starts with its word, and the store word of the
+first image dword held there waiting for its data: a #PF from that
+translation could come before the core had taken the FOP (still in the
+unit's queue behind older work, an FDIV for one) or opened the transfer,
+so the abort found nothing to drop, the queued FOP ran anyway, and the
+restarted instruction posted it again and read the first one's results
+(FNSAVE behind an FDIV into a page that is not present hung). The first
+dword's store word now has no bus cycle and a plain write follows: by then
+the transfer is open, and a fault drops it as before. One word more per
+overlay, so FNSTENV, FRSTOR, FLDENV and the DB register forms move
+(B58, B67, BB9, BCF); FNSAVE a quarter clock slower.
+
+New test x87_pf_save_first: FNSAVE, FNSTENV, FSTP m80 into a missing page
+at their first dword, alone and behind an FDIV, and FRSTOR from one behind
+an FDIV.
+
+diff --git a/z486.sv b/z486.sv
+index 727f445..a49ccb7 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -720,13 +720,13 @@ wire       x87_ld2 = (P5 != 0) && (i_bus.entry_point == 12'hB16);
+ wire       x87_sw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1C);
+ // (and FNSTCW m16's, B1E: BITS16, then its store word writes and retires)
+ wire       x87_cw1 = (P5 != 0) && (i_bus.entry_point == 12'hB1E);
+-// (and FNSAVE's and FNSTENV's stream overlays, B21 and B57: the 32-bit
++// (and FNSAVE's and FNSTENV's stream overlays, B21 and B58: the 32-bit
+ // protected format only, the others switch; D2 holds them until the unit
+ // can take them, its FOP entering control's queue at issue)
+-wire       x87_sv2 = (P5 != 0) && ((i_bus.entry_point == 12'hB21) || (i_bus.entry_point == 12'hB57));
++wire       x87_sv2 = (P5 != 0) && ((i_bus.entry_point == 12'hB21) || (i_bus.entry_point == 12'hB58));
+ wire       x87_sv2_ready;
+-// (FRSTOR's and FLDENV's, B65 and BB7, likewise)
+-wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB65) || (i_bus.entry_point == 12'hBB7));
++// (FRSTOR's and FLDENV's, B67 and BB9, likewise)
++wire       x87_rs2 = (P5 != 0) && ((i_bus.entry_point == 12'hB67) || (i_bus.entry_point == 12'hBB9));
+ wire [3:0] x87_rs_ptr_we;
+ wire       x87_rc_quiet = paging_demand_idle && !(uc_active && uc_is_write);
+ wire [31:0] x87_ptr_fip, x87_ptr_fcs, x87_ptr_fdp;
+@@ -776,11 +776,11 @@ always @(posedge clk)
+         $fatal(1, "P5 m64 load overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == 12'hB21) || (i.entry_point == 12'hB57)) && !x87_direct_save_taken)
++        ((i.entry_point == 12'hB21) || (i.entry_point == 12'hB58)) && !x87_direct_save_taken)
+         $fatal(1, "P5 save stream overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == 12'hB65) || (i.entry_point == 12'hBB7)) && !x87_direct_restore_taken)
++        ((i.entry_point == 12'hB67) || (i.entry_point == 12'hBB9)) && !x87_direct_restore_taken)
+         $fatal(1, "P5 restore stream overlay issued but not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index 9c63beb..28c05f5 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -66,25 +66,25 @@ function automatic logic [11:0] recipe_effective_entry(
+         end
+         12'h3ED: begin
+             if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
+-                recipe_effective_entry = 12'hB57;
++                recipe_effective_entry = 12'hB58;
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd6)))
+                 recipe_effective_entry = 12'hA30;
+         end
+         12'h45C: begin
+             if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
+-                recipe_effective_entry = 12'hB65;
++                recipe_effective_entry = 12'hB67;
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hDD) && (modrm[5:3] == 3'd4)))
+                 recipe_effective_entry = 12'hAAE;
+         end
+         12'h459: begin
+             if (p5 && ((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
+-                recipe_effective_entry = 12'hBB7;
++                recipe_effective_entry = 12'hBB9;
+             else if (((modrm[7:6] != 2'b11) && (opcode == 8'hD9) && (modrm[5:3] == 3'd4)))
+                 recipe_effective_entry = 12'hAA9;
+         end
+         12'h3CD: begin
+             if (p5 && ((opcode == 8'hDB) && (modrm[7:3] == 5'b11100)))
+-                recipe_effective_entry = 12'hBCD;
++                recipe_effective_entry = 12'hBCF;
+         end
+         12'h3BD: begin
+             if ((opcode == 8'h9B))
+@@ -133,10 +133,10 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hB1C: recipe_fallback_entry = 12'h3DA;
+         12'hB1E: recipe_fallback_entry = 12'h3D9;
+         12'hB21: recipe_fallback_entry = 12'h3F0;
+-        12'hB57: recipe_fallback_entry = 12'h3ED;
+-        12'hB65: recipe_fallback_entry = 12'h45C;
+-        12'hBB7: recipe_fallback_entry = 12'h459;
+-        12'hBCD: recipe_fallback_entry = 12'h3CD;
++        12'hB58: recipe_fallback_entry = 12'h3ED;
++        12'hB67: recipe_fallback_entry = 12'h45C;
++        12'hBB9: recipe_fallback_entry = 12'h459;
++        12'hBCF: recipe_fallback_entry = 12'h3CD;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+         12'hB12: recipe_fallback_entry = 12'h540;
+@@ -166,10 +166,10 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hB1C: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB1E: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB21: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+-        12'hB57: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+-        12'hB65: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+-        12'hBB7: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+-        12'hBCD: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB58: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hB67: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBB9: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hBCF: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hB12: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -189,7 +189,7 @@ endfunction
+ 
+ function automatic logic [2:0] recipe_early_kind(input logic [11:0] entry);
+     unique case (entry)
+-        12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28, 12'hBCD: recipe_early_kind = RECIPE_EARLY_NONE;
++        12'h003, 12'h005, 12'h01D, 12'h01F, 12'h021, 12'h023, 12'h025, 12'h0F9, 12'h0FC, 12'h0FF, 12'h102, 12'h105, 12'h1E8, 12'h1F0, 12'h9C9, 12'h9D1, 12'hA28, 12'hBCF: recipe_early_kind = RECIPE_EARLY_NONE;
+         12'h0B9: recipe_early_kind = RECIPE_EARLY_EA;
+         12'h019, 12'h027, 12'h02C, 12'h031, 12'h035, 12'h1EB, 12'h1F3, 12'h9C5, 12'hA25, 12'hA2A: recipe_early_kind = RECIPE_EARLY_LOAD;
+         12'h013, 12'h015: recipe_early_kind = RECIPE_EARLY_STORE;
+@@ -499,19 +499,19 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
+-            12'hB57: begin
++            12'hB58: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
+-            12'hB65: begin
++            12'hB67: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
+-            12'hBB7: begin
++            12'hBB9: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+             end
+-            12'hBCD: begin
++            12'hBCF: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
+             end
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 82d4335..ebc84ba 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -61,10 +61,10 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fnstsw-ax-p5` | `3DA` | `B1C` | `X87_OVERLAY` | `B1C B1D` | x87-order |
+ | `x87-fnstcw-p5` | `3D9` | `B1E` | `X87_OVERLAY` | `B1E B1F B20` | ea, paging, x87-order |
+ | `x87-fnsave-p5` | `3F0` | `B21` | `X87_OVERLAY` | `B21 B22 B23` | ea, paging, x87-order |
+-| `x87-fnstenv-p5` | `3ED` | `B57` | `X87_OVERLAY` | `B57 B58 B59` | ea, paging, x87-order |
+-| `x87-frstor-p5` | `45C` | `B65` | `X87_OVERLAY` | `B65 B66 B67` | ea, paging, x87-order |
+-| `x87-fldenv-p5` | `459` | `BB7` | `X87_OVERLAY` | `BB7 BB8 BB9` | ea, paging, x87-order |
+-| `x87-reg-db-p5` | `3CD` | `BCD` | `X87_OVERLAY` | `BCD BCE` | x87-order |
++| `x87-fnstenv-p5` | `3ED` | `B58` | `X87_OVERLAY` | `B58 B59 B5A` | ea, paging, x87-order |
++| `x87-frstor-p5` | `45C` | `B67` | `X87_OVERLAY` | `B67 B68 B69` | ea, paging, x87-order |
++| `x87-fldenv-p5` | `459` | `BB9` | `X87_OVERLAY` | `BB9 BBA BBB` | ea, paging, x87-order |
++| `x87-reg-db-p5` | `3CD` | `BCF` | `X87_OVERLAY` | `BCF BD0` | x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+ | `x87-st-m64-p5` | `540` | `B12` | `X87_OVERLAY` | `B12 B13 B14 B15` | ea, paging, x87-order |
+diff --git a/ucode.mif b/ucode.mif
+index fdc9b0e..0425f0d 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -2854,63 +2854,63 @@ CONTENT BEGIN
+     B1E : 1FFFFD2FFF;
+     B1F : 1FF1FFF8DA;
+     B20 : 1FFFFFFF3F;
+-    B21 : 1FF1FFFFDA;
+-    B22 : 19FFFFFF1F;
+-    B23 : 1FF1FFFFDA;
+-    B24 : 19FFFFFF1F;
+-    B25 : 1FF1FFFFDA;
+-    B26 : 19FFFFFF1F;
+-    B27 : 1FF1FFFFDA;
+-    B28 : 19FFFFFF1F;
+-    B29 : 1FF1FFFFDA;
+-    B2A : 19FFFFFF1F;
+-    B2B : 1FF1FFFFDA;
+-    B2C : 19FFFFFF1F;
+-    B2D : 1FF1FFFFDA;
+-    B2E : 19FFFFFF1F;
+-    B2F : 1FF1FFFFDA;
+-    B30 : 19FFFFFF1F;
+-    B31 : 1FF1FFFFDA;
+-    B32 : 19FFFFFF1F;
+-    B33 : 1FF1FFFFDA;
+-    B34 : 19FFFFFF1F;
+-    B35 : 1FF1FFFFDA;
+-    B36 : 19FFFFFF1F;
+-    B37 : 1FF1FFFFDA;
+-    B38 : 19FFFFFF1F;
+-    B39 : 1FF1FFFFDA;
+-    B3A : 19FFFFFF1F;
+-    B3B : 1FF1FFFFDA;
+-    B3C : 19FFFFFF1F;
+-    B3D : 1FF1FFFFDA;
+-    B3E : 19FFFFFF1F;
+-    B3F : 1FF1FFFFDA;
+-    B40 : 19FFFFFF1F;
+-    B41 : 1FF1FFFFDA;
+-    B42 : 19FFFFFF1F;
+-    B43 : 1FF1FFFFDA;
+-    B44 : 19FFFFFF1F;
+-    B45 : 1FF1FFFFDA;
+-    B46 : 19FFFFFF1F;
+-    B47 : 1FF1FFFFDA;
+-    B48 : 19FFFFFF1F;
+-    B49 : 1FF1FFFFDA;
+-    B4A : 19FFFFFF1F;
+-    B4B : 1FF1FFFFDA;
+-    B4C : 19FFFFFF1F;
+-    B4D : 1FF1FFFFDA;
+-    B4E : 19FFFFFF1F;
+-    B4F : 1FF1FFFFDA;
+-    B50 : 19FFFFFF1F;
+-    B51 : 1FF1FFFFDA;
+-    B52 : 19FFFFFF1F;
+-    B53 : 1FF1FFFFDA;
+-    B54 : 19FFFFFF1F;
+-    B55 : 1FF1FFF8DA;
+-    B56 : 1FFFFFFF3F;
+-    B57 : 1FF1FFFFDA;
+-    B58 : 19FFFFFF1F;
+-    B59 : 1FF1FFFFDA;
++    B21 : 1FF1FFFF3F;
++    B22 : 1FFFFFFFDA;
++    B23 : 19FFFFFF1F;
++    B24 : 1FF1FFFFDA;
++    B25 : 19FFFFFF1F;
++    B26 : 1FF1FFFFDA;
++    B27 : 19FFFFFF1F;
++    B28 : 1FF1FFFFDA;
++    B29 : 19FFFFFF1F;
++    B2A : 1FF1FFFFDA;
++    B2B : 19FFFFFF1F;
++    B2C : 1FF1FFFFDA;
++    B2D : 19FFFFFF1F;
++    B2E : 1FF1FFFFDA;
++    B2F : 19FFFFFF1F;
++    B30 : 1FF1FFFFDA;
++    B31 : 19FFFFFF1F;
++    B32 : 1FF1FFFFDA;
++    B33 : 19FFFFFF1F;
++    B34 : 1FF1FFFFDA;
++    B35 : 19FFFFFF1F;
++    B36 : 1FF1FFFFDA;
++    B37 : 19FFFFFF1F;
++    B38 : 1FF1FFFFDA;
++    B39 : 19FFFFFF1F;
++    B3A : 1FF1FFFFDA;
++    B3B : 19FFFFFF1F;
++    B3C : 1FF1FFFFDA;
++    B3D : 19FFFFFF1F;
++    B3E : 1FF1FFFFDA;
++    B3F : 19FFFFFF1F;
++    B40 : 1FF1FFFFDA;
++    B41 : 19FFFFFF1F;
++    B42 : 1FF1FFFFDA;
++    B43 : 19FFFFFF1F;
++    B44 : 1FF1FFFFDA;
++    B45 : 19FFFFFF1F;
++    B46 : 1FF1FFFFDA;
++    B47 : 19FFFFFF1F;
++    B48 : 1FF1FFFFDA;
++    B49 : 19FFFFFF1F;
++    B4A : 1FF1FFFFDA;
++    B4B : 19FFFFFF1F;
++    B4C : 1FF1FFFFDA;
++    B4D : 19FFFFFF1F;
++    B4E : 1FF1FFFFDA;
++    B4F : 19FFFFFF1F;
++    B50 : 1FF1FFFFDA;
++    B51 : 19FFFFFF1F;
++    B52 : 1FF1FFFFDA;
++    B53 : 19FFFFFF1F;
++    B54 : 1FF1FFFFDA;
++    B55 : 19FFFFFF1F;
++    B56 : 1FF1FFF8DA;
++    B57 : 1FFFFFFF3F;
++    B58 : 1FF1FFFF3F;
++    B59 : 1FFFFFFFDA;
+     B5A : 19FFFFFF1F;
+     B5B : 1FF1FFFFDA;
+     B5C : 19FFFFFF1F;
+@@ -2920,116 +2920,116 @@ CONTENT BEGIN
+     B60 : 19FFFFFF1F;
+     B61 : 1FF1FFFFDA;
+     B62 : 19FFFFFF1F;
+-    B63 : 1FF1FFF8DA;
+-    B64 : 1FFFFFFF3F;
+-    B65 : 1FFFFFFFD6;
+-    B66 : 19FFFFFF1F;
+-    B67 : 1FF1FFFF3F;
+-    B68 : 1FFFFFFFD6;
+-    B69 : 19FFFFFF1F;
+-    B6A : 1FF1FFFF3F;
+-    B6B : 1FFFFFFFD6;
+-    B6C : 19FFFFFF1F;
+-    B6D : 1FF1FFFF3F;
+-    B6E : 1FFFFFFFD6;
+-    B6F : 19FFFFFF1F;
+-    B70 : 1FF1FFFF3F;
+-    B71 : 1FFFFFFFD6;
+-    B72 : 19FFFFFF1F;
+-    B73 : 1FF1FFFF3F;
+-    B74 : 1FFFFFFFD6;
+-    B75 : 19FFFFFF1F;
+-    B76 : 1FF1FFFF3F;
+-    B77 : 1FFFFFFFD6;
+-    B78 : 19FFFFFF1F;
+-    B79 : 1FF1FFFF3F;
+-    B7A : 1FFFFFFFD6;
+-    B7B : 19FFFFFF1F;
+-    B7C : 1FF1FFFF3F;
+-    B7D : 1FFFFFFFD6;
+-    B7E : 19FFFFFF1F;
+-    B7F : 1FF1FFFF3F;
+-    B80 : 1FFFFFFFD6;
+-    B81 : 19FFFFFF1F;
+-    B82 : 1FF1FFFF3F;
+-    B83 : 1FFFFFFFD6;
+-    B84 : 19FFFFFF1F;
+-    B85 : 1FF1FFFF3F;
+-    B86 : 1FFFFFFFD6;
+-    B87 : 19FFFFFF1F;
+-    B88 : 1FF1FFFF3F;
+-    B89 : 1FFFFFFFD6;
+-    B8A : 19FFFFFF1F;
+-    B8B : 1FF1FFFF3F;
+-    B8C : 1FFFFFFFD6;
+-    B8D : 19FFFFFF1F;
+-    B8E : 1FF1FFFF3F;
+-    B8F : 1FFFFFFFD6;
+-    B90 : 19FFFFFF1F;
+-    B91 : 1FF1FFFF3F;
+-    B92 : 1FFFFFFFD6;
+-    B93 : 19FFFFFF1F;
+-    B94 : 1FF1FFFF3F;
+-    B95 : 1FFFFFFFD6;
+-    B96 : 19FFFFFF1F;
+-    B97 : 1FF1FFFF3F;
+-    B98 : 1FFFFFFFD6;
+-    B99 : 19FFFFFF1F;
+-    B9A : 1FF1FFFF3F;
+-    B9B : 1FFFFFFFD6;
+-    B9C : 19FFFFFF1F;
+-    B9D : 1FF1FFFF3F;
+-    B9E : 1FFFFFFFD6;
+-    B9F : 19FFFFFF1F;
+-    BA0 : 1FF1FFFF3F;
+-    BA1 : 1FFFFFFFD6;
+-    BA2 : 19FFFFFF1F;
+-    BA3 : 1FF1FFFF3F;
+-    BA4 : 1FFFFFFFD6;
+-    BA5 : 19FFFFFF1F;
+-    BA6 : 1FF1FFFF3F;
+-    BA7 : 1FFFFFFFD6;
+-    BA8 : 19FFFFFF1F;
+-    BA9 : 1FF1FFFF3F;
+-    BAA : 1FFFFFFFD6;
+-    BAB : 19FFFFFF1F;
+-    BAC : 1FF1FFFF3F;
+-    BAD : 1FFFFFFFD6;
+-    BAE : 19FFFFFF1F;
+-    BAF : 1FF1FFFF3F;
+-    BB0 : 1FFFFFFFD6;
+-    BB1 : 19FFFFFF1F;
+-    BB2 : 1FF1FFFF3F;
+-    BB3 : 1FFFFFFFD6;
+-    BB4 : 19FFFFFF1F;
+-    BB5 : 1FF1FFF8FF;
+-    BB6 : 1FFFFFFF3F;
+-    BB7 : 1FFFFFFFD6;
+-    BB8 : 19FFFFFF1F;
+-    BB9 : 1FF1FFFF3F;
+-    BBA : 1FFFFFFFD6;
+-    BBB : 19FFFFFF1F;
+-    BBC : 1FF1FFFF3F;
+-    BBD : 1FFFFFFFD6;
+-    BBE : 19FFFFFF1F;
+-    BBF : 1FF1FFFF3F;
+-    BC0 : 1FFFFFFFD6;
+-    BC1 : 19FFFFFF1F;
+-    BC2 : 1FF1FFFF3F;
+-    BC3 : 1FFFFFFFD6;
+-    BC4 : 19FFFFFF1F;
+-    BC5 : 1FF1FFFF3F;
+-    BC6 : 1FFFFFFFD6;
+-    BC7 : 19FFFFFF1F;
+-    BC8 : 1FF1FFFF3F;
+-    BC9 : 1FFFFFFFD6;
+-    BCA : 19FFFFFF1F;
+-    BCB : 1FF1FFF8FF;
+-    BCC : 1FFFFFFF3F;
+-    BCD : 3FFFFFFF3F;
+-    BCE : 1FFFFFF8FF;
+-    BCF : 1FFFFFFFFF;
+-    BD0 : 1FFFFFFFFF;
++    B63 : 1FF1FFFFDA;
++    B64 : 19FFFFFF1F;
++    B65 : 1FF1FFF8DA;
++    B66 : 1FFFFFFF3F;
++    B67 : 1FFFFFFFD6;
++    B68 : 19FFFFFF1F;
++    B69 : 1FF1FFFF3F;
++    B6A : 1FFFFFFFD6;
++    B6B : 19FFFFFF1F;
++    B6C : 1FF1FFFF3F;
++    B6D : 1FFFFFFFD6;
++    B6E : 19FFFFFF1F;
++    B6F : 1FF1FFFF3F;
++    B70 : 1FFFFFFFD6;
++    B71 : 19FFFFFF1F;
++    B72 : 1FF1FFFF3F;
++    B73 : 1FFFFFFFD6;
++    B74 : 19FFFFFF1F;
++    B75 : 1FF1FFFF3F;
++    B76 : 1FFFFFFFD6;
++    B77 : 19FFFFFF1F;
++    B78 : 1FF1FFFF3F;
++    B79 : 1FFFFFFFD6;
++    B7A : 19FFFFFF1F;
++    B7B : 1FF1FFFF3F;
++    B7C : 1FFFFFFFD6;
++    B7D : 19FFFFFF1F;
++    B7E : 1FF1FFFF3F;
++    B7F : 1FFFFFFFD6;
++    B80 : 19FFFFFF1F;
++    B81 : 1FF1FFFF3F;
++    B82 : 1FFFFFFFD6;
++    B83 : 19FFFFFF1F;
++    B84 : 1FF1FFFF3F;
++    B85 : 1FFFFFFFD6;
++    B86 : 19FFFFFF1F;
++    B87 : 1FF1FFFF3F;
++    B88 : 1FFFFFFFD6;
++    B89 : 19FFFFFF1F;
++    B8A : 1FF1FFFF3F;
++    B8B : 1FFFFFFFD6;
++    B8C : 19FFFFFF1F;
++    B8D : 1FF1FFFF3F;
++    B8E : 1FFFFFFFD6;
++    B8F : 19FFFFFF1F;
++    B90 : 1FF1FFFF3F;
++    B91 : 1FFFFFFFD6;
++    B92 : 19FFFFFF1F;
++    B93 : 1FF1FFFF3F;
++    B94 : 1FFFFFFFD6;
++    B95 : 19FFFFFF1F;
++    B96 : 1FF1FFFF3F;
++    B97 : 1FFFFFFFD6;
++    B98 : 19FFFFFF1F;
++    B99 : 1FF1FFFF3F;
++    B9A : 1FFFFFFFD6;
++    B9B : 19FFFFFF1F;
++    B9C : 1FF1FFFF3F;
++    B9D : 1FFFFFFFD6;
++    B9E : 19FFFFFF1F;
++    B9F : 1FF1FFFF3F;
++    BA0 : 1FFFFFFFD6;
++    BA1 : 19FFFFFF1F;
++    BA2 : 1FF1FFFF3F;
++    BA3 : 1FFFFFFFD6;
++    BA4 : 19FFFFFF1F;
++    BA5 : 1FF1FFFF3F;
++    BA6 : 1FFFFFFFD6;
++    BA7 : 19FFFFFF1F;
++    BA8 : 1FF1FFFF3F;
++    BA9 : 1FFFFFFFD6;
++    BAA : 19FFFFFF1F;
++    BAB : 1FF1FFFF3F;
++    BAC : 1FFFFFFFD6;
++    BAD : 19FFFFFF1F;
++    BAE : 1FF1FFFF3F;
++    BAF : 1FFFFFFFD6;
++    BB0 : 19FFFFFF1F;
++    BB1 : 1FF1FFFF3F;
++    BB2 : 1FFFFFFFD6;
++    BB3 : 19FFFFFF1F;
++    BB4 : 1FF1FFFF3F;
++    BB5 : 1FFFFFFFD6;
++    BB6 : 19FFFFFF1F;
++    BB7 : 1FF1FFF8FF;
++    BB8 : 1FFFFFFF3F;
++    BB9 : 1FFFFFFFD6;
++    BBA : 19FFFFFF1F;
++    BBB : 1FF1FFFF3F;
++    BBC : 1FFFFFFFD6;
++    BBD : 19FFFFFF1F;
++    BBE : 1FF1FFFF3F;
++    BBF : 1FFFFFFFD6;
++    BC0 : 19FFFFFF1F;
++    BC1 : 1FF1FFFF3F;
++    BC2 : 1FFFFFFFD6;
++    BC3 : 19FFFFFF1F;
++    BC4 : 1FF1FFFF3F;
++    BC5 : 1FFFFFFFD6;
++    BC6 : 19FFFFFF1F;
++    BC7 : 1FF1FFFF3F;
++    BC8 : 1FFFFFFFD6;
++    BC9 : 19FFFFFF1F;
++    BCA : 1FF1FFFF3F;
++    BCB : 1FFFFFFFD6;
++    BCC : 19FFFFFF1F;
++    BCD : 1FF1FFF8FF;
++    BCE : 1FFFFFFF3F;
++    BCF : 3FFFFFFF3F;
++    BD0 : 1FFFFFF8FF;
+     BD1 : 1FFFFFFFFF;
+     BD2 : 1FFFFFFFFF;
+     BD3 : 1FFFFFFFFF;
+diff --git a/ucode.hex b/ucode.hex
+index cef0b13..3c61e61 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -2847,7 +2847,8 @@ BF7FFFFFFF
+ 1FFFFD2FFF
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FF1FFFFDA
++1FF1FFFF3F
++1FFFFFFFDA
+ 19FFFFFF1F
+ 1FF1FFFFDA
+ 19FFFFFF1F
+@@ -2901,7 +2902,8 @@ BF7FFFFFFF
+ 19FFFFFF1F
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FF1FFFFDA
++1FF1FFFF3F
++1FFFFFFFDA
+ 19FFFFFF1F
+ 1FF1FFFFDA
+ 19FFFFFF1F
+@@ -3068,5 +3070,3 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+diff --git a/recipe_rom.svh b/recipe_rom.svh
+index 3fc9ec6..d7ee40f 100644
+--- a/recipe_rom.svh
++++ b/recipe_rom.svh
+@@ -30,12 +30,12 @@ function automatic recipe_rom_t recipe_id_decode(
+             r.early = 3'd5;
+             r.action = 2'd3;
+         end
+-        6'd7: begin  // 9D1 BCD
++        6'd7: begin  // 9D1 BCF
+             r.meta.commit_sel = 3'd6;
+             r.early = 3'd1;
+             r.action = 2'd1;
+         end
+-        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B57 B65 BB7
++        6'd8: begin  // 9D3 A00 A08 A10 A18 A20 A30 A3E AA9 AAE B10 B12 B16 B1C B1E B21 B58 B67 BB9
+             r.meta.commit_sel = 3'd6;
+             r.meta.uses_ea = 1'd1;
+             r.action = 2'd1;
+diff --git a/pla_group_entry_p5.hex b/pla_group_entry_p5.hex
+index 75977d7..103ae8c 100644
+--- a/pla_group_entry_p5.hex
++++ b/pla_group_entry_p5.hex
+@@ -679,7 +679,7 @@
+ 1c2744709d11c2744709d1
+ 206c4881b12206c4881b12
+ 1c2744709d11c2744709d1
+-206d9481b65206d9481b65
++206d9c81b67206d9c81b67
+ 1c2744709d11c2744709d1
+ 001304004c1001304004c1
+ 1c2744709d11c2744709d1
+@@ -695,11 +695,11 @@
+ 1c2744709d11c2744709d1
+ 206c4081b10206c4081b10
+ 1c2744709d11c2744709d1
+-206edc81bb7206edc81bb7
++206ee481bb9206ee481bb9
+ 1c2744709d11c2744709d1
+ 286894a1a25286894a1a25
+ 1c2744709d11c2744709d1
+-206d5c81b57206d5c81b57
++206d6081b58206d6081b58
+ 1c2744709d11c2744709d1
+ 202c7880b1e202c7880b1e
+ 1c2744709d11c2744709d1
+@@ -886,7 +886,7 @@
+ 206c4081b10206c4081b10
+ 000f34003cd000f34003cd
+ 206c4081b10206c4081b10
+-1c2f3470bcd1c2f3470bcd
++1c2f3c70bcf1c2f3c70bcf
+ 001304004c1001304004c1
+ 000f34003cd000f34003cd
+ 00534c014d300534c014d3
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index cef0b13..3c61e61 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -2847,7 +2847,8 @@ BF7FFFFFFF
+ 1FFFFD2FFF
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FF1FFFFDA
++1FF1FFFF3F
++1FFFFFFFDA
+ 19FFFFFF1F
+ 1FF1FFFFDA
+ 19FFFFFF1F
+@@ -2901,7 +2902,8 @@ BF7FFFFFFF
+ 19FFFFFF1F
+ 1FF1FFF8DA
+ 1FFFFFFF3F
+-1FF1FFFFDA
++1FF1FFFF3F
++1FFFFFFFDA
+ 19FFFFFF1F
+ 1FF1FFFFDA
+ 19FFFFFF1F
+@@ -3068,5 +3070,3 @@ BF7FFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+diff --git a/tests/programs/x87_pf_save_first.json b/tests/programs/x87_pf_save_first.json
+new file mode 100644
+index 0000000..8e6d0df
+--- /dev/null
++++ b/tests/programs/x87_pf_save_first.json
+@@ -0,0 +1,58 @@
++{
++  "asm": "x87_pf_save_first.asm",
++  "start_mode": "protected",
++  "cr0": "0x80000011",
++  "cr3": 0,
++  "eip": "0x200",
++  "initial_selectors": {
++    "CS": "0x0008",
++    "DS": "0x0010",
++    "SS": "0x0010",
++    "ES": "0x0010",
++    "FS": "0x0010",
++    "GS": "0x0010"
++  },
++  "d_init": 1,
++  "cycles": 100000,
++  "seg_cache": {
++    "CS": {
++      "base": "0x00010000",
++      "limit": "0xffffffff",
++      "flags": "0xa9e0"
++    },
++    "DS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "SS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "ES": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "FS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    },
++    "GS": {
++      "base": "0x00000000",
++      "limit": "0xffffffff",
++      "flags": "0x29e0"
++    }
++  },
++  "page_tables": [
++    [
++      "0x00000000",
++      "0x00000000",
++      64,
++      "RWU"
++    ]
++  ],
++  "requires_x87": true
++}
+\ No newline at end of file
+diff --git a/tests/programs/x87_pf_save_first.asm b/tests/programs/x87_pf_save_first.asm
+new file mode 100644
+index 0000000..33f5392
+--- /dev/null
++++ b/tests/programs/x87_pf_save_first.asm
+@@ -0,0 +1,213 @@
++; FNSAVE, FNSTENV and FSTP m80 into a page that is not present at their first
++; dword: the #PF comes from the write's translation, which may come before
++; the x87 has made the image or the value (on the Pentium-like CPU, the FOP
++; enters the unit's queue at issue). The restart must save the state as it
++; was, once: no stale image, no second command, no early pop or reset.
++; Then right behind an FDIV, so the save waits in the unit's queue while
++; the write's walk faults; and an FRSTOR from a missing page the same way.
++
++BITS 32
++ORG 0
++
++STATUS_PORT equ 0xE0
++CODE_BASE   equ 0x00010000
++PAGE        equ 0x00030000
++PTE         equ 0x00001000 + (PAGE >> 12) * 4
++REF         equ 0x00020000
++
++align 8
++gdt:
++    dq 0
++    dq 0x00cf9b010000ffff     ; 0x08: code, base 0x00010000
++    dq 0x00cf93000000ffff     ; 0x10: data, base 0
++gdt_end:
++
++gdt_desc:
++    dw gdt_end - gdt - 1
++    dd CODE_BASE + gdt
++
++pf_handler:
++    push eax
++    inc dword [REF + 0x200]
++    mov eax, cr2
++    and eax, 0xFFFFF000
++    cmp eax, PAGE
++    jne fail_handler
++    test dword [esp + 4], ~2                ; not present: a read (0) or a write (2)
++    jnz fail_handler
++    mov eax, [esp + 8]
++    cmp eax, [REF + 0x204]
++    jne fail_handler
++    mov dword [PTE], PAGE | 3
++    mov eax, PAGE
++    invlpg [eax]
++    pop eax
++    add esp, 4
++    iretd
++
++fail_handler:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++align 8
++idt:
++    times 14 dq 0
++    dw pf_handler
++    dw 0x0008
++    db 0
++    db 0x8e
++    dw 0
++idt_end:
++
++idt_desc:
++    dw idt_end - idt - 1
++    dd CODE_BASE + idt
++
++times 0x200 - ($ - $$) db 0x90
++start:
++    cli
++    lgdt [cs:gdt_desc]
++    lidt [cs:idt_desc]
++    mov esp, 0x8000
++    mov dword [REF + 0x200], 0
++    fninit
++    fld1                                    ; ST0 = 1.0, TOP 7
++
++    ; 1. FNSAVE
++    mov dword [REF + 0x204], fault1
++    call unmap
++fault1:
++    fnsave [PAGE]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    cmp word [PAGE], 0x037F                 ; CW
++    jne fail
++    mov ax, [PAGE + 4]                      ; SW: TOP 7
++    and ax, 0x3800
++    cmp ax, 0x3800
++    jne fail
++    cmp dword [PAGE + 28 + 4], 0x80000000   ; ST0's mantissa
++    jne fail
++    cmp word [PAGE + 28 + 8], 0x3FFF
++    jne fail
++    fnstsw ax                               ; reinitialized: TOP 0
++    test ax, 0x3800
++    jnz fail
++    fnstenv [REF + 0x100]
++    cmp word [REF + 0x100 + 8], 0xFFFF      ; all empty
++    jne fail
++
++    ; 2. FNSTENV
++    fninit
++    fld1
++    mov dword [REF + 0x200], 0
++    mov dword [REF + 0x204], fault2
++    call unmap
++fault2:
++    fnstenv [PAGE + 0x40]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    cmp word [PAGE + 0x40], 0x037F
++    jne fail
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800                          ; TOP 7 still
++    jne fail
++
++    ; 3. FSTP m80
++    mov dword [REF + 0x200], 0
++    mov dword [REF + 0x204], fault3
++    call unmap
++fault3:
++    fstp tword [PAGE + 0x80]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    cmp dword [PAGE + 0x84], 0x80000000
++    jne fail
++    cmp word [PAGE + 0x88], 0x3FFF
++    jne fail
++    fnstsw ax
++    test ax, 0x3800                         ; popped once
++    jnz fail
++
++    ; 4. FNSAVE behind an FDIV (1/3 into ST0; then ST0 = 1/3 is saved)
++    fninit
++    fld1
++    fld dword [cs:three]
++    mov dword [REF + 0x200], 0
++    mov dword [REF + 0x204], fault4
++    call unmap
++    fdivp st1, st0
++fault4:
++    fnsave [PAGE]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    cmp dword [PAGE + 28 + 4], 0xAAAAAAAA   ; 1/3's mantissa, high half
++    jne fail
++    cmp word [PAGE + 28 + 8], 0x3FFD
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++
++    ; 5. FSTP m80 behind an FDIV
++    fld1
++    fld dword [cs:three]
++    mov dword [REF + 0x200], 0
++    mov dword [REF + 0x204], fault5
++    call unmap
++    fdivp st1, st0
++fault5:
++    fstp tword [PAGE + 0x80]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    cmp dword [PAGE + 0x84], 0xAAAAAAAA
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++
++    ; 6. FRSTOR from a missing page behind an FDIV: the image FNSAVE wrote in
++    ; part 4 (ST0 = 1/3, TOP 7)
++    fninit
++    fld1
++    fld dword [cs:three]
++    mov dword [REF + 0x200], 0
++    mov dword [REF + 0x204], fault6
++    call unmap
++    fdivp st1, st0
++fault6:
++    frstor [PAGE]
++    cmp dword [REF + 0x200], 1
++    jne fail
++    fnstsw ax
++    and ax, 0x3800
++    cmp ax, 0x3800                          ; TOP 7, as saved
++    jne fail
++    fstp tword [REF + 0x40]
++    cmp dword [REF + 0x44], 0xAAAAAAAA
++    jne fail
++    fnstsw ax
++    test ax, 0x3800
++    jnz fail
++
++    mov al, 1
++    out STATUS_PORT, al
++    hlt
++
++fail:
++    mov al, 0xff
++    out STATUS_PORT, al
++    hlt
++
++unmap:
++    mov dword [PTE], 0
++    mov eax, PAGE
++    invlpg [eax]
++    ret
++
++align 4
++three: dd 3.0
++
++times 0x800 - ($ - $$) db 0
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 0581586..d5d3127 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -442,9 +442,19 @@ PATCHES = [
+ # then IND += 4 after the write. 27 dwords for FNSAVE, 7 for FNSTENV. The D2
+ # switch takes the 386 routine for the other formats, and D2 holds the save
+ # until the unit takes it (z486.sv x87_sv2).
++# The first dword's store word has no bus cycle (a plain write follows):
++# a write's translation starts with its word, and a #PF from it must not
++# come before the unit holds the image (the FOP may still wait in the unit's
++# queue, or the core still convert): a fault then finds the transfer open
++# and drops it, and the restart starts afresh.
+ def _stream_overlay(base: int, n: int, name: str) -> list:
+-    out = []
+-    for k in range(n):
++    out = [Patch(base, f"x87 {name} overlay (P5): store word, dword 0 into OPR_R (no write yet)",
++                 copy_from=0x030, fields=dict(dst=DEST_USTEP_X87_STORE, sub=0)),
++           Patch(base + 1, f"x87 {name} overlay (P5): write dword 0", copy_from=0x0AE),
++           Patch(base + 2, f"x87 {name} overlay (P5): after the write (DLY), IND += 4",
++                 copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0))]
++    base += 1
++    for k in range(1, n):
+         last = k == n - 1
+         out.append(Patch(base + 2 * k,
+                          f"x87 {name} overlay (P5): store word, write dword {k}" + (" and retire" if last else ""),
+@@ -458,7 +468,7 @@ def _stream_overlay(base: int, n: int, name: str) -> list:
+             out.append(Patch(base + 2 * k + 1, f"x87 {name} overlay (P5): after the write (DLY), IND += 4",
+                              copy_from=0x030, fields=dict(bus=0x1F, alusrc=0x33, sub=0)))
+     return out
+-P5_SAVE_PATCHES = _stream_overlay(0xB21, 27, "FNSAVE") + _stream_overlay(0xB57, 7, "FNSTENV")
++P5_SAVE_PATCHES = _stream_overlay(0xB21, 27, "FNSAVE") + _stream_overlay(0xB58, 7, "FNSTENV")
+ PATCHES += P5_SAVE_PATCHES
+ 
+ # FRSTOR (DD /4) and FLDENV (D9 /4) likewise: three words a dword: read it
+@@ -481,7 +491,7 @@ def _restore_overlay(base: int, n: int, name: str) -> list:
+                          else dict(dst=DEST_USTEP_X87_STORE, sub=0)))
+     out.append(Patch(base + 3 * n, f"x87 {name} overlay (P5): RNI delay slot", copy_from=0x047))
+     return out
+-P5_RESTORE_PATCHES = _restore_overlay(0xB65, 27, "FRSTOR") + _restore_overlay(0xBB7, 7, "FLDENV")
++P5_RESTORE_PATCHES = _restore_overlay(0xB67, 27, "FRSTOR") + _restore_overlay(0xBB9, 7, "FLDENV")
+ PATCHES += P5_RESTORE_PATCHES
+ 
+ # FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (3CD: DB E0-E7), the Pentium-like
+@@ -489,8 +499,8 @@ PATCHES += P5_RESTORE_PATCHES
+ # fallback is 3CD: the FOP enters the unit's queue at issue (PK_CORE), and
+ # no pointers are recorded (z486.sv x87_reg_commit).
+ PATCHES += [
+-    Patch(0xBCD, "x87 DB register overlay (P5): command posted at issue", copy_from=0x20E),
+-    Patch(0xBCE, "x87 DB register overlay (P5): retire", copy_from=0x20F),
++    Patch(0xBCF, "x87 DB register overlay (P5): command posted at issue", copy_from=0x20E),
++    Patch(0xBD0, "x87 DB register overlay (P5): retire", copy_from=0x20F),
+ ]
+ PATCHES += [
+ 
+@@ -1063,20 +1073,20 @@ OVERLAY_RECIPES = [
+                   (0xB21, 0xB22, 0xB23), OverlayQualifier.X87_FNSAVE,
+                   RecipeAction.X87_OVERLAY, "x87-direct-save",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True),
+-    OverlayRecipe("x87-fnstenv-p5", 0x3ED, 0xB57, EarlyKind.SEQ,
+-                  (0xB57, 0xB58, 0xB59), OverlayQualifier.X87_FNSTENV,
++    OverlayRecipe("x87-fnstenv-p5", 0x3ED, 0xB58, EarlyKind.SEQ,
++                  (0xB58, 0xB59, 0xB5A), OverlayQualifier.X87_FNSTENV,
+                   RecipeAction.X87_OVERLAY, "x87-direct-save",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True),
+-    OverlayRecipe("x87-frstor-p5", 0x45C, 0xB65, EarlyKind.SEQ,
+-                  (0xB65, 0xB66, 0xB67), OverlayQualifier.X87_FRSTOR,
++    OverlayRecipe("x87-frstor-p5", 0x45C, 0xB67, EarlyKind.SEQ,
++                  (0xB67, 0xB68, 0xB69), OverlayQualifier.X87_FRSTOR,
+                   RecipeAction.X87_OVERLAY, "x87-direct-restore",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True),
+-    OverlayRecipe("x87-fldenv-p5", 0x459, 0xBB7, EarlyKind.SEQ,
+-                  (0xBB7, 0xBB8, 0xBB9), OverlayQualifier.X87_FLDENV,
++    OverlayRecipe("x87-fldenv-p5", 0x459, 0xBB9, EarlyKind.SEQ,
++                  (0xBB9, 0xBBA, 0xBBB), OverlayQualifier.X87_FLDENV,
+                   RecipeAction.X87_OVERLAY, "x87-direct-restore",
+                   ("ea", "paging", "x87-order"), routine=True, p5=True),
+-    OverlayRecipe("x87-reg-db-p5", 0x3CD, 0xBCD, EarlyKind.NONE,
+-                  (0xBCD, 0xBCE), OverlayQualifier.X87_REG_DB,
++    OverlayRecipe("x87-reg-db-p5", 0x3CD, 0xBCF, EarlyKind.NONE,
++                  (0xBCF, 0xBD0), OverlayQualifier.X87_REG_DB,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+                   ("x87-order",), p5=True),
+     OverlayRecipe("x87-fwait", 0x3BD, 0xA28, EarlyKind.NONE,

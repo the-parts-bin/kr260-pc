@@ -388,12 +388,29 @@ module at_machine #(
     // line fills from DDR in one cycle, as soon as the L2 has the line)
     logic        bus_line, line_ack;
     logic [127:0] din128;
-    // A posted write to DDR (the Pentium-like CPU's: READY at once, the
-    // write done behind it; the next DDR cycle, and the DMA's bus, wait)
-    logic        pw_req;
-    logic [25:4] pw_line;
-    logic [15:0] pw_wbe;
-    logic [127:0] pw_wdata;
+    // Posted writes to DDR (the Pentium-like CPU's): a queue of PW_N lines,
+    // the CPU's READY in the clock it offers the write while there is room
+    // (pw_fast), a write to the last queued line merged into it; drained a
+    // line at a time (pw_go, the head on the DDR port) when the port is
+    // free, a CPU read going first unless its line is queued. Other DDR
+    // cycles, and the DMA's bus, wait for the queue to empty.
+    localparam int PW_N = 4;
+    logic        pw_go, pw_fast;
+    logic [25:4] pw_qline [PW_N];
+    logic [15:0] pw_qwbe [PW_N];
+    logic [127:0] pw_qdata [PW_N];
+    logic  [1:0] pw_head, pw_tail;
+    logic [PW_N-1:0] pw_qvalid;
+    logic  [2:0] pw_count;
+    wire         pw_req = pw_count != 0;    // something queued
+    wire  [25:4] pw_line = pw_qline[pw_head];
+    wire  [15:0] pw_wbe = pw_qwbe[pw_head];
+    wire [127:0] pw_wdata = pw_qdata[pw_head];
+    logic        ready_q, wide_ack_q;
+    logic        ddr_rd_early;
+    logic        l2_accept;             // the L2 takes a request now
+    assign ready = ready_q || pw_fast;
+    assign wide_ack = wide_ack_q || pw_fast;
     logic  [3:0] bus_status;
     logic        intr;
     logic  [3:0] queue_count;
@@ -454,9 +471,11 @@ module at_machine #(
         // cycle, its words then on consecutive clocks)
         // (C0000-FFFFF: on the AT board ROM, the CPU drops writes there
         // itself; on the PCI board the PAM registers decide)
-        // (16 KB first-level caches for the Pentium-like CPU)
+        // (the Pentium-like CPU's first-level caches: 32 KB of data, eight
+        // ways of 4 KB (the index stays in the page offset), 16 KB of code)
         z486 #(.PROTECT_UMA_ROM(!PCI), .ENABLE_X87(X87), .P5(P5),
-               .DCACHE_SET_BITS(P5 ? 8 : 7), .ICACHE_SET_BITS(P5 ? 8 : 7)) cpu (
+               .DCACHE_SET_BITS(P5 ? 8 : 7), .DCACHE_WAYS(P5 ? 8 : 4),
+               .ICACHE_SET_BITS(P5 ? 8 : 7)) cpu (
             .clk(clk), .reset_n(!cpu_rst),
             .device_mmio_enable(1'b0), .device_mmio_base(32'd0),
             .addr(z_addr), .be(z_be), .burstcount(z_burst), .line_read(),
@@ -489,7 +508,7 @@ module at_machine #(
             .z_ready(z_ready), .z_din(z_din), .z_resp_valid(z_resp),
             .address(address), .data_out(data_out), .bus_valid(bus_valid), .bus_write(bus_write),
             .bus_bhe_n(bus_bhe_n), .bus_status(bus_status), .ready(ready), .din(din),
-            .hold_request(dma_hrq && !pw_req), .hlda(dma_hlda),
+            .hold_request(dma_hrq && !pw_req && !pw_go), .hlda(dma_hlda),
             .bus_wide(bus_wide), .bus_be(bus_be), .data_out32(data_out32), .bus_next(bus_next),
             .wide_ack(wide_ack), .din32(din32),
             .bus_line(bus_line), .line_ack(line_ack), .din128(din128)
@@ -616,9 +635,17 @@ module at_machine #(
                                    EXT_MAX_KB : 32'(ext_kb)) * 32'd1024;
     wire ext_ok = maddr < 32'h100000 || maddr < ext_end;
     wire lo16m = maddr[31:24] == 0;     // the ISA bus's 16 MB
-    // RAM at a physical address: the base memory, then extended memory
+    // The Pentium-like machines keep the base memory in DDR as well, behind
+    // the L2 (at BASE_OFF, past the shadow RAM): its UltraRAMs go to a 512 KB
+    // L2 (L2_N sets), in UltraRAM too
+    localparam bit BASE_DDR = P5;
+    localparam int L2_N = P5 ? 16384 : L2_SETS;
+    localparam int BASE_OFF = DDR_KB * 1024 + 262144;
+    // RAM at a physical address (UltraRAM's): the base memory, then extended
+    // memory
     function automatic logic in_ram(logic [23:0] a);
-        return a < 24'(RAM_BYTES) || (a >= 24'h100000 && a < 24'(32'h100000 + EXT_BYTES));
+        return (!BASE_DDR && a < 24'(RAM_BYTES)) ||
+               (a >= 24'h100000 && a < 24'(32'h100000 + EXT_BYTES));
     endfunction
     function automatic logic [23:0] ram_offset(logic [23:0] a);
         return a < 24'h100000 ? a : a - 24'h100000 + 24'(RAM_BYTES);
@@ -652,9 +679,11 @@ module at_machine #(
     localparam logic [31:0] DDR_START = 32'h100000 + EXT_BYTES;
     localparam logic [31:0] DDR_END = 32'h100000 + EXT_BYTES + DDR_KB * 1024;
     // (the ROM's copy at FF0000 comes first: a 16 MB machine's last 64K)
+    wire        base_ddr = BASE_DDR && maddr < 32'(RAM_BYTES);
     wire        sel_ddr = is_mem && DDR_KB != 0 && (maddr >= DDR_START && maddr < DDR_END &&
-                          ext_ok && !sel_rom || shadow_ram);
-    wire [25:0] ddr_off = shadow_ram ? 26'(DDR_KB * 1024) + 26'(maddr[17:0]) : 26'(maddr - DDR_START);
+                          ext_ok && !sel_rom || shadow_ram || base_ddr);
+    wire [25:0] ddr_off = shadow_ram ? 26'(DDR_KB * 1024) + 26'(maddr[17:0]) :
+                          base_ddr ? 26'(BASE_OFF) + 26'(maddr[19:0]) : 26'(maddr - DDR_START);
     // The port is the CPU's, or the DMA's while it has the bus (the CPU's
     // bus cycles are then idle): a byte a cycle (below)
     // The machine's side of the DDR port: through the second-level cache
@@ -681,16 +710,18 @@ module at_machine #(
     end else begin : g_no_perf
         assign mp_q = 0;
     end
-    if (L2_SETS != 0) begin : g_l2
-        l2_cache #(.AW(26), .SETS(L2_SETS)) l2 (
+    if (L2_N != 0) begin : g_l2
+        l2_cache #(.AW(26), .SETS(L2_N), .ULTRA(P5), .VICTIM(P5)) l2 (
             .clk(clk), .rst(rst), .flush(1'b0),
             .req(c_ddr_req), .we(c_ddr_we), .line(c_ddr_line), .wbe(c_ddr_wbe),
             .wdata(c_ddr_wdata), .done(c_ddr_done), .rdata(c_ddr_rdata),
             .m_req(ddr_req), .m_we(ddr_we), .m_line(ddr_line), .m_wbe(ddr_wbe),
             .m_wdata(ddr_wdata), .m_done(ddr_done), .m_rdata(ddr_rdata),
-            .busy(), .ev_look(l2_look), .ev_hit(l2_hit), .ev_wb(l2_wb), .ev_stall(l2_stall)
+            .busy(), .accept(l2_accept), .ev_look(l2_look), .ev_hit(l2_hit), .ev_wb(l2_wb),
+            .ev_stall(l2_stall)
         );
     end else begin : g_no_l2
+        assign l2_accept = 1;
         assign l2_look = 0;
         assign l2_hit = 0;
         assign l2_wb = 0;
@@ -713,15 +744,15 @@ module at_machine #(
     logic  [7:0] dma_ddr_wbyte;
     logic [15:0] dma_ddr_wword;
     logic        dma_ddr_word;
-    assign c_ddr_req = bus_ddr_req || dma_ddr_req || pw_req;
-    assign c_ddr_we = dma_hlda ? dma_ddr_we : pw_req || bus_write;
-    assign c_ddr_line = dma_hlda ? dma_ddr_off[25:4] : pw_req ? pw_line : ddr_off[25:4];
+    assign c_ddr_req = bus_ddr_req || dma_ddr_req || pw_go || ddr_rd_early;
+    assign c_ddr_we = dma_hlda ? dma_ddr_we : pw_go || bus_write;
+    assign c_ddr_line = dma_hlda ? dma_ddr_off[25:4] : pw_go ? pw_line : ddr_off[25:4];
     assign c_ddr_wbe = dma_hlda ? (dma_ddr_word ? 16'd3 : 16'd1) << dma_ddr_off[3:0] :
-                     pw_req ? pw_wbe :
+                     pw_go ? pw_wbe :
                      wide ? 16'(bus_be) << {ddr_off[3:2], 2'b00} :
                      16'({hi_en, lo_en}) << {ddr_off[3:1], 1'b0};
     assign c_ddr_wdata = dma_hlda ? (dma_ddr_word ? {8{dma_ddr_wword}} : {16{dma_ddr_wbyte}}) :
-                       pw_req ? pw_wdata :
+                       pw_go ? pw_wdata :
                        wide ? {4{data_out32}} : {8{data_out}};
 
     // =====================================================================
@@ -826,13 +857,73 @@ module at_machine #(
                 stall_ticks <= stall_ticks - 1'b1;
         end
 
+    // The posted writes' queue (above): is the offered cycle's line queued;
+    // may it be posted now (pw_fast: READY at once, in this clock)
+    logic pw_match;
+    always_comb begin
+        pw_match = 0;
+        for (int i = 0; i < PW_N; i++)
+            if (pw_qvalid[i] && pw_qline[i] == ddr_off[25:4])
+                pw_match = 1;
+    end
+    assign pw_fast = P5 && LOCAL_BUS && bs == B_IDLE && bus_valid && bus_write && bus_wide &&
+                     sel_ddr && pw_count != 3'(PW_N);
+    // A CPU read starting now (the head waits); DDR cycles that wait: a read
+    // while the head is on the port or its line is queued, any other until
+    // the queue is empty
+    wire pw_read_first = bs == B_IDLE && bus_valid && !bus_write && sel_ddr && !pw_match;
+    wire pw_wait = sel_ddr && (pw_go || pw_req && !(LOCAL_BUS && bus_wide && !bus_write && !pw_match));
+    // The Pentium-like CPU's read of DDR (a line fill) asks the L2 in the
+    // clock it is offered, not a clock later from B_DDR: exactly when B_IDLE
+    // takes it there (a stray request would only be a harmless lookup)
+    assign ddr_rd_early = P5 && LOCAL_BUS && l2_accept && bs == B_IDLE && bus_valid && bus_status != ST_HALT &&
+                          !bus_write && bus_wide && sel_ddr && !sel_ram && !sel_card && !pw_wait;
     always_ff @(posedge clk) begin
-        ready <= 0;
-        wide_ack <= 0;
+        logic [1:0]   tl;
+        logic         pop, merge, push;
+        logic [15:0]  nwbe;
+        logic [127:0] md;
+        tl = pw_tail - 1'b1;
+        nwbe = 16'(bus_be) << {ddr_off[3:2], 2'b00};
+        pop = pw_go && c_ddr_done;
+        merge = pw_fast && pw_qvalid[tl] && pw_qline[tl] == ddr_off[25:4] && !(pw_go && tl == pw_head);
+        push = pw_fast && !merge;
+        if (pop) begin
+            pw_qvalid[pw_head] <= 0;
+            pw_head <= pw_head + 1'b1;
+            pw_go <= 0;
+        end else if (!pw_go && pw_req && !bus_ddr_req && !dma_ddr_req && !dma_hlda && !pw_read_first)
+            pw_go <= 1;
+        if (merge) begin
+            md = pw_qdata[tl];
+            for (int i = 0; i < 16; i++)
+                if (nwbe[i])
+                    md[8*i +: 8] = data_out32[8*(i%4) +: 8];
+            pw_qdata[tl] <= md;
+            pw_qwbe[tl] <= pw_qwbe[tl] | nwbe;
+        end
+        if (push) begin
+            pw_qline[pw_tail] <= ddr_off[25:4];
+            pw_qwbe[pw_tail] <= nwbe;
+            pw_qdata[pw_tail] <= {4{data_out32}};
+            pw_qvalid[pw_tail] <= 1;
+            pw_tail <= pw_tail + 1'b1;
+        end
+        pw_count <= pw_count + 3'(push) - 3'(pop);
+        if (cpu_rst) begin
+            pw_qvalid <= 0;
+            pw_head <= 0;
+            pw_tail <= 0;
+            pw_count <= 0;
+            pw_go <= 0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        ready_q <= 0;
+        wide_ack_q <= 0;
         line_ack <= 0;
         dbg_cyc <= 0;
-        if (pw_req && c_ddr_done && !bus_ddr_req && !dma_ddr_req)
-            pw_req <= 0;
         wr_now <= 0;
         ram_ev <= 0;
         if (lb_clk && lb_left != 0)
@@ -847,12 +938,11 @@ module at_machine #(
             m8_wr <= 0;
             bus_ddr_req <= 0;
             card_req <= 0;
-            pw_req <= 0;
         end else
             case (bs)
             B_IDLE:
-                if (bus_valid && bus_status != ST_HALT && !(pw_req && sel_ddr)) begin
-                    ram_ev <= sel_ram;
+                if (bus_valid && bus_status != ST_HALT && !pw_fast && !pw_wait) begin
+                    ram_ev <= sel_ram || is_mem && base_ddr;
                     ram_ev_a <= maddr[19:4];
                     second <= 0;
                     two <= (is_io || sel_vga) && lo_en && hi_en && !io16;
@@ -878,15 +968,6 @@ module at_machine #(
                         end else if (sel_card) begin
                             bs <= B_CARD;
                             card_req <= 1;
-                        end else if (P5 && bus_write) begin
-                            // Posted: done for the CPU now
-                            pw_req <= 1;
-                            pw_line <= ddr_off[25:4];
-                            pw_wbe <= 16'(bus_be) << {ddr_off[3:2], 2'b00};
-                            pw_wdata <= {4{data_out32}};
-                            bs <= B_DONE;
-                            ready <= 1;
-                            wide_ack <= 1;
                         end else begin
                             bs <= B_DDR;
                             bus_ddr_req <= 1;
@@ -934,7 +1015,15 @@ module at_machine #(
                     rd_word <= c_ddr_rdata[16 * ddr_off[3:1] +: 16];
                     din32 <= c_ddr_rdata[32 * ddr_off[3:2] +: 32];
                     din128 <= c_ddr_rdata;
-                    bs <= wide ? B_WT : B_TIME;
+                    if (P5 && wide) begin
+                        // (the Pentium-like CPU's memory has no bus time:
+                        // READY with the data)
+                        bs <= B_DONE;
+                        ready_q <= 1;
+                        wide_ack_q <= 1;
+                        line_ack <= line_r;
+                    end else
+                        bs <= wide ? B_WT : B_TIME;
                 end
             // The doubleword: written a word a clock, read whole two clocks
             // after its address (word_ram)
@@ -948,8 +1037,8 @@ module at_machine #(
             B_WT:
                 if (lb_left == 0 || (lb_left == 1 && lb_clk)) begin
                     bs <= B_DONE;
-                    ready <= 1;
-                    wide_ack <= 1;
+                    ready_q <= 1;
+                    wide_ack_q <= 1;
                     line_ack <= line_r;
                 end
             B_MEM:
@@ -997,7 +1086,7 @@ module at_machine #(
             B_TIME:                     // the rest of the cycle's clocks
                 if (bus_ticks == 0 || (bus_ticks == 1 && bus_tick)) begin
                     bs <= B_DONE;
-                    ready <= 1;
+                    ready_q <= 1;
                 end
             default: begin              // the cycle's READY was given
                 bs <= B_IDLE;
@@ -1022,12 +1111,17 @@ module at_machine #(
     wire [1:0] ram_we = ram_dma_we ? (dma_wword_en ? 2'b11 : {dma_waddr[0], !dma_waddr[0]}) :
                         w_ram && bus_write && w_cnt < 2 ? (w_hi ? bus_be[3:2] : bus_be[1:0]) :
                         wr_now && sel_ram ? {hi_en, lo_en} : 2'b00;
-    word_ram #(.WORDS(WORDS)) ram (
-        .clk(clk), .addr(ram_w), .we(ram_we),
-        .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) :
-               w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q),
-        .rdata32(ram_q32)
-    );
+    if (!BASE_DDR || EXT_BYTES != 0) begin : g_ram
+        word_ram #(.WORDS(WORDS)) ram (
+            .clk(clk), .addr(ram_w), .we(ram_we),
+            .wdata(ram_dma_we ? (dma_wword_en ? dma_wword : {2{dma_wbyte}}) :
+                   w_ram ? (w_hi ? data_out32[31:16] : data_out32[15:0]) : data_out), .rdata(ram_q),
+            .rdata32(ram_q32)
+        );
+    end else begin : g_no_ram           // (all of it in DDR)
+        assign ram_q = 16'hffff;
+        assign ram_q32 = 32'hffffffff;
+    end
     // (the PCI board's BIOS ROM: 128K, E0000-FFFFF)
     localparam int ROM_AW = PCI ? 17 : 16;
     wire       ld_rom = ld_we && !ld_font && (PCI ? ld_addr[23:17] == 7'h07 : ld_addr[23:16] == 8'h0f);
@@ -1283,7 +1377,8 @@ module at_machine #(
     wire  [7:0] dma_dev_byte = dma_ack[2] ? fdc_dma_out : dma_ack[1] ? sb_dma_out : 8'hff;
     wire [15:0] dma_dev_word = dma2_ack[1] ? sb_dma16_out : 16'hffff;
     logic [15:0] dma_ddr_rword;
-    wire        dma_in_ddr = DDR_KB != 0 && dma_addr >= DDR_START && {1'b0, dma_addr} < DDR_END;
+    wire        dma_base = BASE_DDR && dma_addr < 24'(RAM_BYTES);
+    wire        dma_in_ddr = DDR_KB != 0 && (dma_addr >= DDR_START && {1'b0, dma_addr} < DDR_END || dma_base);
     logic       dma_ddr_busy, dma_ddr_done;     // this command's DDR access: under way, done
     logic [7:0] dma_ddr_rbyte;
     logic       dma_ddr_cmd;                    // the command was a DDR one (a read's byte)
@@ -1321,7 +1416,7 @@ module at_machine #(
             dma_ddr_busy <= 1;
             dma_ddr_cmd <= 1;
             dma_ddr_we <= !dma_mw_n;
-            dma_ddr_off <= dma_addr - DDR_START;
+            dma_ddr_off <= dma_base ? 26'(BASE_OFF) + 26'(dma_addr[19:0]) : 26'(dma_addr - DDR_START);
             dma_ddr_wbyte <= dma_dev_byte;
             dma_ddr_wword <= dma_dev_word;
             dma_ddr_word <= dma_own2;

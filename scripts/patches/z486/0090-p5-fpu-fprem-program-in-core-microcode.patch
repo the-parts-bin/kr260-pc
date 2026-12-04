@@ -1,0 +1,642 @@
+P5 only: FPREM and FPREM1 as a program stepped by the core microcode (FPU-P5.md 9).
+
+FPREM's divide, round, multiply and subtract become a four-word program
+(build_x87_poly.py FPREM, after the transcendental ones) with its own core
+routine (D46, entered by the D2 switch for D9 F5 and D9 F8). The program
+engine loads ST0 and ST1 into its scratch at dispatch (POLY_LOAD_A, then
+POLY_LOAD_B) and, for this program (poly_fprem), rounds per the control
+word, the RND toward zero or to nearest for FPREM1, takes the quotient's
+low bits from the RND, and commits the remainder and C0/C3/C1 at the final
+word, raising no exceptions: what the FPREM FSM does, which the 486 keeps.
+
+FPTAN's divide and FYL2XP1's add stay as they are: each is one executor
+operation handed to the normal completion. FSCALE's shift and the log/exp
+interpolation are datapath loops, unit control as the executor's own steps.
+
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/scripts/ucode_optimize.py b/scripts/ucode_optimize.py
+index 1a4d2e6..c2ee717 100644
+--- a/scripts/ucode_optimize.py
++++ b/scripts/ucode_optimize.py
+@@ -116,6 +116,7 @@ class OverlayQualifier(IntEnum):
+     X87_TRANS_SC = 24    # D9 F2, FB, FE, FF (FPTAN, FSINCOS, FSIN, FCOS): the P5's sine/cosine
+                          # program (switch only: the D2 switch takes BE4 there, z486.sv)
+     X87_TRANS_AT = 25    # D9 F3 (FPATAN): the P5's arctangent program (likewise)
++    X87_TRANS_PR = 26    # D9 F5, F8 (FPREM1, FPREM): the P5's partial remainder program
+     X87_REG_DB = 18      # DB E0-E7: FNENI, FNDISI, FNCLEX, FNINIT, FSETPM (and E5-E7,
+                          # which the routine posts as commands too: one decode slot)
+ 
+@@ -1047,10 +1048,10 @@ PATCHES += [
+     Patch(0xAAD, "FLDENV copy of 45B (SMISC1, the jump delay slot)", copy_from=0x45B, from_final=True),
+ ]
+ 
+-# The x87's transcendental programs in the core microcode, the Pentium-like
+-# CPU's (FPU-P5.md 9): one sequencer. FSIN, FCOS, FSINCOS and FPTAN run the
+-# sine/cosine program, FPATAN the arctangent one (build_x87_poly.py's words,
+-# read from x87/x87_poly_rom.svh). The D2 switch sends these forms there from
++# The x87's programs in the core microcode, the Pentium-like CPU's
++# (FPU-P5.md 9): one sequencer. FSIN, FCOS, FSINCOS and FPTAN run the
++# sine/cosine program, FPATAN the arctangent one, FPREM and FPREM1 the
++# remainder one (build_x87_poly.py's words, read from x87/x87_poly_rom.svh). The D2 switch sends these forms there from
+ # the register overlay (BE4, z486.sv x87_d2_trans); their FOP enters the
+ # unit's queue at issue as any register form's, and the instruction goes on:
+ #   first word   (as BE4's; no RNI: z486.sv x87_reg_rni)
+@@ -1070,15 +1071,16 @@ X87_SIDE_LAST = 1 << 34
+ X87_PROG_BASE = 0xCD7
+ 
+ 
+-def _poly_program() -> tuple[list[int], int]:
++def _poly_programs() -> dict[str, list[int]]:
++    """The programs of x87_poly_rom.svh by entry name, in address order."""
+     import re
+     svh = (Path(__file__).resolve().parent.parent / "x87" / "x87_poly_rom.svh").read_text()
+     words = [int(m.group(2), 16) for m in
+              re.finditer(r"7'd(\d+): return 34'h([0-9a-fA-F]+);", svh)]
+-    atan = int(re.search(r"X87_POLY_ENTRY_ATAN = 7'd(\d+);", svh).group(1))
+-    if re.search(r"X87_POLY_ENTRY_SINCOS = 7'd0;", svh) is None:
+-        raise ValueError("x87_poly_rom.svh: the sine/cosine program must start at 0")
+-    return words, atan
++    entries = sorted((int(m.group(2)), m.group(1)) for m in
++                     re.finditer(r"X87_POLY_ENTRY_(\w+) = 7'd(\d+);", svh))
++    bounds = [a for a, _ in entries] + [len(words)]
++    return {name: words[bounds[i]:bounds[i + 1]] for i, (_, name) in enumerate(entries)}
+ 
+ 
+ X87_SIDE: dict[int, int] = {}
+@@ -1100,11 +1102,13 @@ def _x87_program(base: int, steps: list[int], name: str) -> list:
+     return out
+ 
+ 
+-_POLY_WORDS, _POLY_ATAN = _poly_program()
++_POLY = _poly_programs()
+ X87_TRANS_SC_ENTRY = X87_PROG_BASE
+-X87_TRANS_AT_ENTRY = X87_TRANS_SC_ENTRY + _POLY_ATAN + 4
+-P5_TRANS_PATCHES = (_x87_program(X87_TRANS_SC_ENTRY, _POLY_WORDS[:_POLY_ATAN], "sine/cosine") +
+-                    _x87_program(X87_TRANS_AT_ENTRY, _POLY_WORDS[_POLY_ATAN:], "arctangent"))
++X87_TRANS_AT_ENTRY = X87_TRANS_SC_ENTRY + len(_POLY["SINCOS"]) + 4
++X87_TRANS_PR_ENTRY = X87_TRANS_AT_ENTRY + len(_POLY["ATAN"]) + 4
++P5_TRANS_PATCHES = (_x87_program(X87_TRANS_SC_ENTRY, _POLY["SINCOS"], "sine/cosine") +
++                    _x87_program(X87_TRANS_AT_ENTRY, _POLY["ATAN"], "arctangent") +
++                    _x87_program(X87_TRANS_PR_ENTRY, _POLY["FPREM"], "remainder"))
+ PATCHES += P5_TRANS_PATCHES
+ 
+ 
+@@ -1320,6 +1324,10 @@ OVERLAY_RECIPES = [
+                   (X87_TRANS_AT_ENTRY, X87_TRANS_AT_ENTRY + 1), OverlayQualifier.X87_TRANS_AT,
+                   RecipeAction.X87_OVERLAY, "x87-direct-reg",
+                   ("x87-order",), routine=True, p5=True, switch_only=True),
++    OverlayRecipe("x87-trans-pr-p5", 0x4C1, X87_TRANS_PR_ENTRY, EarlyKind.SEQ,
++                  (X87_TRANS_PR_ENTRY, X87_TRANS_PR_ENTRY + 1), OverlayQualifier.X87_TRANS_PR,
++                  RecipeAction.X87_OVERLAY, "x87-direct-reg",
++                  ("x87-order",), routine=True, p5=True, switch_only=True),
+     OverlayRecipe("x87-st-m16-p5", 0x544, 0xBE8, EarlyKind.SEQ,
+                   (0xBE8, 0xBE9, 0xBEA), OverlayQualifier.X87_ST_M16,
+                   RecipeAction.X87_OVERLAY, "x87-direct-store",
+@@ -1630,6 +1638,8 @@ def render_recipe_svh(words: list[int]) -> str:
+                    "(modrm == 8'hFE) || (modrm == 8'hFF))"
+         if recipe.qualifier == OverlayQualifier.X87_TRANS_AT:
+             return "(opcode == 8'hD9) && (modrm == 8'hF3)"
++        if recipe.qualifier == OverlayQualifier.X87_TRANS_PR:
++            return "(opcode == 8'hD9) && ((modrm == 8'hF5) || (modrm == 8'hF8))"
+         if recipe.qualifier == OverlayQualifier.X87_FNSTSW_AX:
+             return "(opcode == 8'hDF) && (modrm[7:3] == 5'b11100)"
+         if recipe.qualifier == OverlayQualifier.X87_LD_M64:
+@@ -1676,6 +1686,7 @@ def render_recipe_svh(words: list[int]) -> str:
+         "// The P5's x87 program routines (FPU-P5.md 9), entered by the D2 switch",
+         f"localparam logic [11:0] UADDR_X87_TRANS_SC = 12'h{X87_TRANS_SC_ENTRY:03X};",
+         f"localparam logic [11:0] UADDR_X87_TRANS_AT = 12'h{X87_TRANS_AT_ENTRY:03X};",
++        f"localparam logic [11:0] UADDR_X87_TRANS_PR = 12'h{X87_TRANS_PR_ENTRY:03X};",
+     ]
+     lines += [
+         "",
+@@ -2023,7 +2034,8 @@ def render_recipe_svh(words: list[int]) -> str:
+             uses_ea = "1'b0" if recipe.qualifier in (OverlayQualifier.X87_REG,
+                                                      OverlayQualifier.X87_REG_DB,
+                                                      OverlayQualifier.X87_TRANS_SC,
+-                                                     OverlayQualifier.X87_TRANS_AT) else "1'b1"
++                                                     OverlayQualifier.X87_TRANS_AT,
++                                                     OverlayQualifier.X87_TRANS_PR) else "1'b1"
+             lines += [
+                 f"            12'h{recipe.entry:03X}: begin",
+                 "                // Direct x87 transport; normal sequencer retirement.",
+diff --git a/tests/ucode.hex b/tests/ucode.hex
+index 99d7e9c..c5a5912 100644
+--- a/tests/ucode.hex
++++ b/tests/ucode.hex
+@@ -3396,13 +3396,13 @@ BF7FFFFFFF
+ 1FF5FFFFFF
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/tests/ucode_pd.hex b/tests/ucode_pd.hex
+index b14b468..27aef72 100644
+--- a/tests/ucode_pd.hex
++++ b/tests/ucode_pd.hex
+@@ -3396,13 +3396,13 @@
+ 00000b008400001ff5ffffff
+ 00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode.hex b/ucode.hex
+index 99d7e9c..c5a5912 100644
+--- a/ucode.hex
++++ b/ucode.hex
+@@ -3396,13 +3396,13 @@ BF7FFFFFFF
+ 1FF5FFFFFF
+ 1FFFFFF8FF
+ 1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
+-1FFFFFFFFF
++1FFFFFFF3F
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FF5FFFFFF
++1FFFFFF8FF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+ 1FFFFFFFFF
+diff --git a/ucode.mif b/ucode.mif
+index d8d23f9..f5fbc1b 100644
+--- a/ucode.mif
++++ b/ucode.mif
+@@ -3403,13 +3403,13 @@ CONTENT BEGIN
+     D43 : 1FF5FFFFFF;
+     D44 : 1FFFFFF8FF;
+     D45 : 1FFFFFFFFF;
+-    D46 : 1FFFFFFFFF;
+-    D47 : 1FFFFFFFFF;
+-    D48 : 1FFFFFFFFF;
+-    D49 : 1FFFFFFFFF;
+-    D4A : 1FFFFFFFFF;
+-    D4B : 1FFFFFFFFF;
+-    D4C : 1FFFFFFFFF;
++    D46 : 1FFFFFFF3F;
++    D47 : 1FF5FFFFFF;
++    D48 : 1FF5FFFFFF;
++    D49 : 1FF5FFFFFF;
++    D4A : 1FF5FFFFFF;
++    D4B : 1FF5FFFFFF;
++    D4C : 1FFFFFF8FF;
+     D4D : 1FFFFFFFFF;
+     D4E : 1FFFFFFFFF;
+     D4F : 1FFFFFFFFF;
+diff --git a/ucode_pd.hex b/ucode_pd.hex
+index b14b468..27aef72 100644
+--- a/ucode_pd.hex
++++ b/ucode_pd.hex
+@@ -3396,13 +3396,13 @@
+ 00000b008400001ff5ffffff
+ 00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
+-00000b008400001fffffffff
++00802b008400001fffffff3f
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ff5ffffff
++00000b008400001ffffff8ff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+ 00000b008400001fffffffff
+diff --git a/ucode_recipes.md b/ucode_recipes.md
+index 618446c..c59ebbe 100644
+--- a/ucode_recipes.md
++++ b/ucode_recipes.md
+@@ -74,6 +74,7 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `x87-fldenv16-p5` | `459` | `CC0` | `X87_OVERLAY` | `CC0 CC1 CC2` | ea, paging, x87-order |
+ | `x87-trans-sc-p5` | `4C1` | `CD7` | `X87_OVERLAY` | `CD7 CD8` | x87-order |
+ | `x87-trans-at-p5` | `4C1` | `D13` | `X87_OVERLAY` | `D13 D14` | x87-order |
++| `x87-trans-pr-p5` | `4C1` | `D46` | `X87_OVERLAY` | `D46 D47` | x87-order |
+ | `x87-st-m16-p5` | `544` | `BE8` | `X87_OVERLAY` | `BE8 BE9 BEA` | ea, paging, x87-order |
+ | `x87-fwait` | `3BD` | `A28` | `X87_OVERLAY` | `A28 A29` | x87-order |
+ | `x87-st-m64` | `540` | `A00` | `X87_OVERLAY` | `A00 A01 A02 A03 A04 A05 A06 A07` | ea, paging, x87-order |
+@@ -88,4 +89,4 @@ The generated 40-bit ROM image stores the D2 early kind in bits 39:37.
+ | `rmw-m-r-fast` | `04A` | `9CB` | `RMW_FAST` | `9CB 9CC 9CD` | ea, paging, store-order |
+ | `rmw-unary-fast` | `04E` | `9CE` | `RMW_FAST` | `9CE 9CF 9D0` | ea, paging, store-order |
+ 
+-Qualified overlays: 37.
++Qualified overlays: 38.
+diff --git a/ucode_recipes.svh b/ucode_recipes.svh
+index e4061c3..6c8f5f1 100644
+--- a/ucode_recipes.svh
++++ b/ucode_recipes.svh
+@@ -16,6 +16,7 @@ localparam logic [1:0] RECIPE_ACTION_RMW_FAST = 2'd3;
+ // The P5's x87 program routines (FPU-P5.md 9), entered by the D2 switch
+ localparam logic [11:0] UADDR_X87_TRANS_SC = 12'hCD7;
+ localparam logic [11:0] UADDR_X87_TRANS_AT = 12'hD13;
++localparam logic [11:0] UADDR_X87_TRANS_PR = 12'hD46;
+ 
+ // Resolve opcode-qualified overlays during D1 structural decode.
+ function automatic logic [11:0] recipe_effective_entry(
+@@ -162,6 +163,7 @@ function automatic logic [11:0] recipe_fallback_entry(input logic [11:0] entry);
+         12'hCC0: recipe_fallback_entry = 12'h459;
+         12'hCD7: recipe_fallback_entry = 12'h4C1;
+         12'hD13: recipe_fallback_entry = 12'h4C1;
++        12'hD46: recipe_fallback_entry = 12'h4C1;
+         12'hBE8: recipe_fallback_entry = 12'h544;
+         12'hA28: recipe_fallback_entry = 12'h3BD;
+         12'hA00: recipe_fallback_entry = 12'h540;
+@@ -205,6 +207,7 @@ function automatic logic [1:0] recipe_action(input logic [11:0] entry);
+         12'hCC0: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hCD7: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hD13: recipe_action = RECIPE_ACTION_X87_OVERLAY;
++        12'hD46: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hBE8: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA28: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+         12'hA00: recipe_action = RECIPE_ACTION_X87_OVERLAY;
+@@ -587,6 +590,10 @@ function automatic recipe_meta_t recipe_metadata(input dec_entry_t e);
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
+             end
++            12'hD46: begin
++                // Direct x87 transport; normal sequencer retirement.
++                r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b0;
++            end
+             12'hBE8: begin
+                 // Direct x87 transport; normal sequencer retirement.
+                 r.commit_sel = RECIPE_ACTION_X87_DIRECT; r.uses_ea = 1'b1;
+diff --git a/ucode_x87.hex b/ucode_x87.hex
+index 4d52afc..ab63b7e 100644
+--- a/ucode_x87.hex
++++ b/ucode_x87.hex
+@@ -325,11 +325,11 @@
+ 000000000
+ 000000000
+ 000000000
+-000000000
+-000000000
+-000000000
+-000000000
+-000000000
++180002580
++205800100
++001002580
++140016280
++400000000
+ 000000000
+ 000000000
+ 000000000
+diff --git a/x87/build_x87_poly.py b/x87/build_x87_poly.py
+index ead21f8..586c77d 100644
+--- a/x87/build_x87_poly.py
++++ b/x87/build_x87_poly.py
+@@ -205,8 +205,21 @@ ATAN = [
+     Op("MUL", "R", "ONE", final=True),
+ ]
+ 
+-PROGRAM = SINCOS + ATAN
++# FPREM and FPREM1 (the Pentium-like CPU's alone: its core microcode steps
++# them, FPU-P5.md 9; the 486 runs them from x87_control's FSM): the quotient
++# ST0 / ST1, rounded to an integer (toward zero, or to nearest for FPREM1),
++# times ST1, from ST0. x87_control rounds these words per the control word
++# (the RND per the instruction) and commits the remainder and C0/C3/C1.
++FPREM = [
++    Op("DIV", "IN_A", "IN_B", dest="T"),
++    Op("RND", "T", dest="N"),
++    Op("MUL", "N", "IN_B", dest="T"),
++    Op("SUB", "IN_A", "T", final=True),
++]
++
++PROGRAM = SINCOS + ATAN + FPREM
+ ATAN_ENTRY = len(SINCOS)
++FPREM_ENTRY = len(SINCOS) + len(ATAN)
+ 
+ 
+ def operand(name: str | None) -> tuple[int, int]:
+@@ -438,7 +451,8 @@ def main() -> None:
+                     help="also write tests/programs/x87_trans_poly.asm with N cases")
+     args = ap.parse_args()
+ 
+-    print(f"program: {len(SINCOS)} sin/cos words, {len(ATAN)} atan2 words; {len(CONSTS)} constants")
++    print(f"program: {len(SINCOS)} sin/cos words, {len(ATAN)} atan2 words, {len(FPREM)} FPREM words; "
++          f"{len(CONSTS)} constants")
+     check(args.samples, args.limit)
+ 
+     root = Path(__file__).resolve().parent
+@@ -473,6 +487,7 @@ def main() -> None:
+         f"localparam int X87_POLY_WORD_BITS = {WORD_BITS};",
+         f"localparam logic [6:0] X87_POLY_ENTRY_SINCOS = 7'd0;",
+         f"localparam logic [6:0] X87_POLY_ENTRY_ATAN = 7'd{ATAN_ENTRY};",
++        f"localparam logic [6:0] X87_POLY_ENTRY_FPREM = 7'd{FPREM_ENTRY};",
+         "",
+         f"function automatic logic [{WORD_BITS - 1}:0] x87_poly_word(input logic [6:0] address);",
+         "    case (address)",
+diff --git a/x87/x87_control.sv b/x87/x87_control.sv
+index bfaabfa..6ef76fc 100644
+--- a/x87/x87_control.sv
++++ b/x87/x87_control.sv
+@@ -254,7 +254,7 @@ logic         fptan_sincos;              // FSINCOS: push cos(x) instead of 1.0,
+ // operations; the executor's TRANS operation only classifies (special results
+ // commit directly, the rest finish with no commit and start a program).
+ `include "x87_poly_rom.svh"
+-typedef enum logic [2:0] {
++typedef enum logic [3:0] {
+     POLY_IDLE,
+     POLY_LOAD_B,       // second input into the scratch
+     POLY_DECODE,       // program word read
+@@ -262,7 +262,8 @@ typedef enum logic [2:0] {
+     POLY_FETCH_B,      // operand B read
+     POLY_ISSUE,        // start the executor operation (or AUX)
+     POLY_WAIT,         // executor result into the scratch / predicates
+-    POLY_READY         // FAST: the program runs; waiting for the core's next step
++    POLY_READY,        // FAST: the program runs; waiting for the core's next step
++    POLY_LOAD_A        // FAST: FPREM's first input into the scratch (then POLY_LOAD_B)
+ } poly_phase_t;
+ poly_phase_t     poly_phase;
+ logic [6:0]      poly_pc;
+@@ -273,6 +274,8 @@ logic [6:0]      poly_pc;
+ // (uop_done_r). With no program to run (a special operand, a stack fault),
+ // or once the final word has run, the rest go on as soon as control is quiet
+ // after the command (prog_skip_r); the routine's end word waits for that too.
++logic            poly_fprem;               // FAST: the program is FPREM's (its own rounding
++                                           //   and commit; FPU-P5.md 9)
+ logic            uop_done_r;               // the current step is done
+ logic            prog_seen_r;              // the routine's command was dispatched
+ logic            prog_skip_r;              // ...and control is quiet after it
+@@ -399,7 +402,7 @@ wire trans_compute = trans_exec_done && (v2_exec_commit == X87_COMMIT_NONE);
+ wire poly_active = (poly_phase != POLY_IDLE);
+ wire poly_internal = poly_active && !poly_final;
+ wire poly_final_done = v2_exec_math_done && poly_final;
+-wire trans_done = (trans_exec_done && !trans_compute) || poly_final_done;
++wire trans_done = (trans_exec_done && !trans_compute) || (poly_final_done && !poly_fprem);
+ wire trans_inexact = v2_exec_inexact || poly_final_done;
+ wire trans_denormal_operand = v2_exec_denormal_operand ||
+                               (poly_final_done && poly_denormal);
+@@ -407,7 +410,7 @@ x87_reg_t trans_aux;
+ assign trans_aux = poly_final_done ? poly_aux : x87_one();
+ wire math_done = v2_exec_math_done && (fprem_phase == FPREM_IDLE) &&
+                  !(trans_done && fptan_trans_pending) && !fyl2xp1_add_pending &&
+-                 !trans_compute && !poly_internal;
++                 !trans_compute && !poly_internal && !(poly_final_done && poly_fprem);
+ wire math_invalid = v2_exec_invalid;
+ wire math_inexact = trans_inexact;
+ wire [74:0] math_result = v2_exec_result;
+@@ -1914,7 +1917,7 @@ always_comb begin
+     poly_we = 1'b0;
+     poly_waddr = 4'd0;
+     poly_wdata = arith_operand_a;
+-    if (trans_compute) begin
++    if (trans_compute || (poly_phase == POLY_LOAD_A)) begin
+         poly_we = 1'b1;
+     end else if (poly_phase == POLY_LOAD_B) begin
+         poly_we = 1'b1;
+@@ -1950,12 +1953,17 @@ assign poly_opb_read = poly_word.b_const ? poly_const_q : poly_scratch_q;
+ assign poly_opa_read = poly_word.a_const ? poly_const_q : poly_scratch_q;
+ assign poly_round_low3 = x87_integer_low3(v2_exec_result);
+ 
++// (FPREM's program: per the control word, its RND toward zero or, for
++// FPREM1, to nearest, as the FSM's phases below)
+ wire [1:0] executor_rounding_mode =
++    poly_fprem                   ? ((poly_word.op == X87_POLY_OP_RND)
++                                    ? (fprem_nearest ? 2'b00 : 2'b11)
++                                    : control_word[11:10]) :
+     poly_internal                ? 2'b00 :
+     (fprem_phase == FPREM_ROUND) ? (fprem_nearest ? 2'b00 : 2'b11)
+                                  : control_word[11:10];
+ assign shim_rc = executor_rounding_mode;
+-assign shim_pc = poly_internal ? 2'b11 : control_word[9:8];
++assign shim_pc = (poly_internal && !poly_fprem) ? 2'b11 : control_word[9:8];
+ 
+ // (FAST's add and multiply pipelines are the P5 unit's now: x87_p5_pipe)
+ x87_executor #(.FAST(FAST), .FAST_PIPES(1'b0)) executor (
+@@ -2169,6 +2177,7 @@ always_ff @(posedge clk) begin
+         poly_aux <= x87_one();
+         poly_opa <= x87_empty();
+         uop_done_r <= 1'b0;
++        poly_fprem <= 1'b0;
+         prog_seen_r <= 1'b0;
+         prog_skip_r <= 1'b0;
+         fprem_phase <= FPREM_IDLE;
+@@ -3014,6 +3023,7 @@ always_ff @(posedge clk) begin
+         if (FAST && prog_seen_r && quiet_issue && !uop_exec)
+             prog_skip_r <= 1'b1;
+         if (trans_compute) begin
++            poly_fprem <= 1'b0;
+             poly_phase <= POLY_LOAD_B;
+             poly_pc <= trans_atan2 ? X87_POLY_ENTRY_ATAN : X87_POLY_ENTRY_SINCOS;
+             poly_quadrant <= 2'd0;
+@@ -3027,6 +3037,7 @@ always_ff @(posedge clk) begin
+             command_complete_pulse <= 1'b0;
+         end
+         case (poly_phase)
++            POLY_LOAD_A: poly_phase <= POLY_LOAD_B;
+             POLY_LOAD_B: poly_phase <= FAST ? POLY_READY : POLY_DECODE;
+             POLY_DECODE: begin
+                 if (!FAST)
+@@ -3094,6 +3105,19 @@ always_ff @(posedge clk) begin
+                         poly_phase <= POLY_IDLE;
+                         if (FAST)
+                             uop_done_r <= 1'b1;
++                        // (FPREM: the remainder and C0/C3/C1, as the FSM's
++                        // FPREM_SUBTRACT; no exceptions, as there)
++                        if (poly_fprem) begin
++                            poly_fprem <= 1'b0;
++                            status_flags[14] <= fprem_quotient_bits[1]; // C3 = Q1
++                            status_flags[10] <= 1'b0;                   // Complete
++                            status_flags[9] <= fprem_quotient_bits[0]; // C1 = Q0
++                            status_flags[8] <= fprem_quotient_bits[2]; // C0 = Q2
++                            result_write_index <= st0_index;
++                            result_write_raw <= x87_to_m80(v2_exec_result);
++                            result_write_pending <= 1'b1;
++                            command_complete_pulse <= 1'b0;
++                        end
+                     end else begin
+                         if (poly_word.op == X87_POLY_OP_CMP) begin
+                             if (poly_word.setp == X87_POLY_SETP_SWAP)
+@@ -3101,6 +3125,8 @@ always_ff @(posedge clk) begin
+                             else if (!v2_compare_less)
+                                 poly_id <= poly_id + 2'd1;
+                         end
++                        if (poly_fprem && (poly_word.op == X87_POLY_OP_RND))
++                            fprem_quotient_bits <= x87_integer_low3(v2_exec_result);
+                         if (poly_word.op == X87_POLY_OP_RND)
+                             poly_quadrant <= v2_exec_result.sign
+                                 ? 2'd0 - poly_round_low3[1:0]
+@@ -3253,7 +3279,8 @@ always_ff @(posedge clk) begin
+ 
+             if (FAST && ((command_decode.action == X87_CMD_TRIG) ||
+                          (command_decode.action == X87_CMD_FPTAN) ||
+-                         (command_decode.action == X87_CMD_FPATAN)))
++                         (command_decode.action == X87_CMD_FPATAN) ||
++                         (command_decode.action == X87_CMD_FPREM)))
+                 prog_seen_r <= 1'b1;
+             case (command_decode.action)
+                 X87_CMD_FNINIT: begin
+@@ -3581,12 +3608,19 @@ always_ff @(posedge clk) begin
+                         fprem_nearest <= command_decode.argument[0]; // FPREM1
+                         arith_operand_a <= stack_read_data_a;
+                         arith_operand_b <= stack_read_data_b;
+-                        v2_exec_op <= X87_ARITH_DIV;
+-                        v2_exec_owner <= EXEC_MATH;
+-                        v2_exec_size <= 2'd0;
+-                        v2_exec_transfer <= 64'h0;
+-                        v2_exec_pending <= 1'b1;
+-                        fprem_phase <= FPREM_DIVIDE;
++                        if (FAST) begin
++                            // (its program, stepped by the core: ST0 and
++                            // ST1 into the scratch, then POLY_READY)
++                            poly_fprem <= 1'b1;
++                            poly_phase <= POLY_LOAD_A;
++                        end else begin
++                            v2_exec_op <= X87_ARITH_DIV;
++                            v2_exec_owner <= EXEC_MATH;
++                            v2_exec_size <= 2'd0;
++                            v2_exec_transfer <= 64'h0;
++                            v2_exec_pending <= 1'b1;
++                            fprem_phase <= FPREM_DIVIDE;
++                        end
+                     end
+                 end
+                 X87_CMD_TRIG: begin                    // FSIN / FCOS
+diff --git a/x87/x87_poly_rom.svh b/x87/x87_poly_rom.svh
+index dcc053c..38157ea 100644
+--- a/x87/x87_poly_rom.svh
++++ b/x87/x87_poly_rom.svh
+@@ -29,6 +29,7 @@ localparam logic [1:0] X87_POLY_SETP_ID2 = 2'd3;
+ localparam int X87_POLY_WORD_BITS = 34;
+ localparam logic [6:0] X87_POLY_ENTRY_SINCOS = 7'd0;
+ localparam logic [6:0] X87_POLY_ENTRY_ATAN = 7'd56;
++localparam logic [6:0] X87_POLY_ENTRY_FPREM = 7'd103;
+ 
+ function automatic logic [33:0] x87_poly_word(input logic [6:0] address);
+     case (address)
+@@ -135,6 +136,10 @@ function automatic logic [33:0] x87_poly_word(input logic [6:0] address);
+         7'd100: return 34'h12f4101c8; // SUB HIC0,S -> R [QC]
+         7'd101: return 34'h041aa42bc; // MUL R,ONE -> T1 [YNEG] final
+         7'd102: return 34'h0418a4280; // MUL R,ONE -> T1 [ALWAYS] final
++        7'd103: return 34'h180002580; // DIV IN_A,IN_B -> T [ALWAYS]
++        7'd104: return 34'h205800100; // RND T -> N [ALWAYS]
++        7'd105: return 34'h001002580; // MUL N,IN_B -> T [ALWAYS]
++        7'd106: return 34'h140016280; // SUB IN_A,T -> T1 [ALWAYS] final
+         default: return '0;
+     endcase
+ endfunction
+diff --git a/z486.sv b/z486.sv
+index d44af5b..0deab8d 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -791,15 +791,22 @@ wire [11:0] x87_d2_fmt16 = (i_bus.entry_point == 12'hB21) ? 12'hC00 :
+                            (i_bus.entry_point == 12'hB67) ? 12'hC60 :
+                            (i_bus.entry_point == 12'hBB9) ? 12'hCC0 : 12'h000;
+ wire       x87_d2_to16 = !i_bus.data32 && (x87_d2_fmt16 != 12'h000);
+-// P5: FPTAN, FSINCOS, FSIN, FCOS and FPATAN run their x87 program in the core
+-// microcode (FPU-P5.md 9): the register overlay (BE4) switches to the
+-// program's routine in D2, where the FOP enters the unit's queue at issue as
+-// any register form's and the routine's words then step the program
++// P5: FPTAN, FSINCOS, FSIN, FCOS, FPATAN, FPREM and FPREM1 run their x87
++// program in the core microcode (FPU-P5.md 9): the register overlay (BE4)
++// switches to the program's routine in D2, where the FOP enters the unit's
++// queue at issue as any register form's and the routine's words then step
++// the program
+ wire       x87_d2_trans_at = (i_bus.modrm == 8'hF3);
++wire       x87_d2_trans_pr = (i_bus.modrm == 8'hF5) || (i_bus.modrm == 8'hF8);
+ wire       x87_d2_trans_sc = (i_bus.modrm == 8'hF2) || (i_bus.modrm == 8'hFB) ||
+                              (i_bus.modrm == 8'hFE) || (i_bus.modrm == 8'hFF);
+ wire       x87_d2_trans = (P5 != 0) && (i_bus.entry_point == 12'hBE4) && (i_bus.opcode == 8'hD9) &&
+-                          (x87_d2_trans_at || x87_d2_trans_sc);
++                          (x87_d2_trans_at || x87_d2_trans_pr || x87_d2_trans_sc);
++// (the D2 and the executing instruction is one of the routines)
++wire       x87_prog_d2 = (i_bus.entry_point == UADDR_X87_TRANS_SC) ||
++                         (i_bus.entry_point == UADDR_X87_TRANS_AT) ||
++                         (i_bus.entry_point == UADDR_X87_TRANS_PR);
++wire       x87_prog_i;        // (assigned below i's declaration)
+ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                           !x87_cr0_hold &&
+                           ((x87_d2_routine && (x87_d2_fallback != i_bus.entry_point)) ||
+@@ -807,7 +814,8 @@ wire       x87_d2_switch = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_
+                            (!x87_d2_routine && !x87_careful_hold && (x87_d2_to16 || x87_d2_trans)));
+ wire [11:0] x87_d2_target = x87_d2_routine ? x87_d2_fallback : x87_d2_mf ? 12'h3BD :
+                             !x87_d2_trans ? x87_d2_fmt16 :
+-                            x87_d2_trans_at ? UADDR_X87_TRANS_AT : UADDR_X87_TRANS_SC;
++                            x87_d2_trans_at ? UADDR_X87_TRANS_AT :
++                            x87_d2_trans_pr ? UADDR_X87_TRANS_PR : UADDR_X87_TRANS_SC;
+ wire       x87_d2_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
+                         (((x87_st1 || x87_st2 || x87_sw1 || x87_cw1 || x87_st16) && !x87_store_idle) ||
+                          ((x87_sv2 || x87_rs2) && !(x87_sv2_ready && x87_rc_quiet)));
+@@ -861,8 +869,7 @@ always @(posedge clk)
+ // (the x87 program routines' first word: the unit must have taken the FOP)
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) &&
+-        ((i.entry_point == UADDR_X87_TRANS_SC) || (i.entry_point == UADDR_X87_TRANS_AT)) &&
+-        !x87_direct_reg_taken)
++        x87_prog_i && !x87_direct_reg_taken)
+         $fatal(1, "P5 x87 program routine issued but its FOP not taken by the x87 unit");
+ always @(posedge clk)
+     if (reset_n && uc_exec && i_first && (P5 != 0) && (i.entry_point == 12'hB16) &&
+@@ -1001,6 +1008,9 @@ wire       decq_has_jmp_call; // D1/D2 holds a JMP/CALL rel (halt speculative pr
+ dec_entry_t pb_next_instr;    // Instruction entering the D2 skeleton from D1
+ ea_dec_t    skel_load_ea_dec; // Its EA decode, latched by the Address Unit
+ dec_entry_t i;                // Current instruction (latched at i_issue; written far below)
++assign x87_prog_i = (i.entry_point == UADDR_X87_TRANS_SC) ||
++                    (i.entry_point == UADDR_X87_TRANS_AT) ||
++                    (i.entry_point == UADDR_X87_TRANS_PR);
+ // (the CR0 writers' x87 hold in D2: see x87_d2_err above)
+ assign x87_cr0_hold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_d2_esc &&
+                           uc_active && i.has_0f &&
+@@ -1518,8 +1528,7 @@ hardwired_control hardwired_control_inst (
+     .x87_direct_candidate(x87_direct_candidate),
+     .p5_x87((P5 != 0) && ENABLE_X87 && !x87_off),
+     // (not the x87 program routines: their words go on, FPU-P5.md 9)
+-    .x87_reg_go(x87_direct_reg_go && (i_bus.entry_point != UADDR_X87_TRANS_SC) &&
+-                (i_bus.entry_point != UADDR_X87_TRANS_AT)),
++    .x87_reg_go(x87_direct_reg_go && !x87_prog_d2),
+     // (dead only in the clock its command leaves: a held word must stay,
+     // and the x87 hold does not freeze the ROM output register)
+     .x87_reg_slot((P5 != 0) && i_first && x87_direct_reg_taken && x87_direct_cmd_free &&
+@@ -2925,7 +2934,7 @@ microsequencer #(.X87_SIDE((P5 != 0) && ENABLE_X87)) microsequencer_inst (
+     // gone to the x87, then ends it.
+     // (not the x87 program routines: their words go on, FPU-P5.md 9)
+     .x87_reg_rni((P5 != 0) && i_first && (i.ucode_action == RECIPE_ACTION_X87_OVERLAY) &&
+-                 (i.entry_point != UADDR_X87_TRANS_SC) && (i.entry_point != UADDR_X87_TRANS_AT) &&
++                 !x87_prog_i &&
+                  (x87_direct_reg_taken ||
+                   (x87_direct_load_taken &&
+                    ((i.entry_point == 12'h9C5) || (i.entry_point == 12'hA2A) ||

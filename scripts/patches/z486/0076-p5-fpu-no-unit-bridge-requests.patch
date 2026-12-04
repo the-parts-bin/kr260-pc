@@ -1,0 +1,90 @@
+P5 only: the x87 unit makes no bridge requests (docs/FPU-P5.md 8.6, D5,
+first part).
+
+A register form the unit takes waits in D2 until control's issue port can
+take its FOP (z486.sv x87_d2_reghold: rc_ready, the port's registered
+readiness and the FOP's kind, and rc_quiet), instead of posting its command
+through the bridge when the port was busy. With the value stores always
+handed over directly and the save streams and status reads answered
+through control's ports, the unit itself no longer uses the bridge in the
+P5 build: simulation checks it (no command, read or data-port write of its
+own), and that a register form always enters control's issue port. The
+core's own forms take up to half a clock more.
+
+diff --git a/z486.sv b/z486.sv
+index 23ea65c..4974564 100644
+--- a/z486.sv
++++ b/z486.sv
+@@ -769,6 +769,13 @@ wire       x87_d2_ld = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_cand
+                        !CR0[3] && !CR0[2] && !x87_off && x87_queue_safe &&
+                        (i_bus.mem_seg < 4'd6) && seg_flat_rd[i_bus.mem_seg[2:0]];
+ wire       x87_d2_ldhold = (P5 != 0) && ENABLE_X87 && d2_resident && x87_d2_esc && x87_ld_busy;
++// D5: a register form the unit takes waits in D2 until control's issue port
++// can take its FOP (never through the bridge)
++wire       x87_rc_ready;
++wire       x87_d2_regf = (P5 != 0) && ENABLE_X87 && d2_resident && x87_direct_candidate &&
++                         (i_bus.modrm[7:6] == 2'b11) && (i_bus.opcode != 8'h9B) &&
++                         !((i_bus.opcode == 8'hDF) && (i_bus.modrm[7:3] == 5'b11100));
++wire       x87_d2_reghold = x87_d2_regf && !(x87_rc_ready && x87_rc_quiet);
+ // synthesis translate_off
+ // (the one-word store overlay has no fallback: the unit must have taken it)
+ always @(posedge clk)
+@@ -807,7 +814,8 @@ wire       d2_ready_base = d2_payload_ready && !stall &&
+                        throttle_release_cycle) && !any_fault_issue &&
+                       !(i_rni && tf_trap_pending && !single_step) &&
+                       !interrupt_at_boundary && !q_flush_ns && dbg_issue_ok &&
+-                      !d2_vipt_ea_hazard && !x87_d2_switch && !x87_d2_hold && !x87_d2_ldhold;
++                      !d2_vipt_ea_hazard && !x87_d2_switch && !x87_d2_hold && !x87_d2_ldhold &&
++                      !x87_d2_reghold;
+ assign     d2_ready = d2_ready_base &&
+                       !vipt_load_replay_r.valid && !vipt_load_slow_busy &&
+                       (!d2_vipt_candidate || d2_vipt_load) &&
+@@ -932,7 +940,7 @@ wire       x87_d2_b1 = (P5 != 0) && ENABLE_X87 && !x87_off && !i_bus.has_0f &&
+                         ((i_bus.opcode == 8'hDD) &&
+                          ((i_bus.modrm[5:3] == 3'd2) || (i_bus.modrm[5:3] == 3'd3))));
+ wire       pb_load_ready = (!x87_direct_candidate || x87_d2_b1) && !d2_vipt_ea_hazard &&
+-    !(x87_d2_esc && x87_ld_busy) &&
++    !(x87_d2_esc && x87_ld_busy) && !x87_d2_reghold &&
+     (!vipt_load_ex_r.valid || d2_vipt_candidate ||
+      (vipt_load_ex_probed_r && !vipt_load_ex_r.is_alu)) &&
+     (!d2_vipt_rmw_candidate ||
+@@ -3485,6 +3493,7 @@ x87_unit #(.ENABLE_X87(ENABLE_X87), .FAST(P5 != 0)) x87 (
+     .ptr_fcs(x87_ptr_fcs),
+     .ptr_fdp(x87_ptr_fdp),
+     .sv2_ready(x87_sv2_ready),
++    .rc_ready(x87_rc_ready),
+     .direct_rs2(x87_rs2),
+     .rs_ptr_we(x87_rs_ptr_we),
+     .debug_state(dbg_x87_state),
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 6f4a8f2..2ef05cc 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -84,6 +84,8 @@ module x87_unit #(
+     input  logic [31:0] ptr_fcs,
+     input  logic [31:0] ptr_fdp,
+     output logic        sv2_ready,          // ...would launch now (D2 holds it until then)
++    output logic        rc_ready,           // FAST: a register form would enter control's queue
++                                            //   at issue now (D2 holds it until then: D5)
+     input  logic        direct_rs2,         // FAST: the D2 restore is the P5 stream overlay (FRSTOR,
+                                             //   FLDENV: 32-bit protected format, no routine)
+     output logic  [3:0] rs_ptr_we,          // ...the dword handed over now (OPR_R) is FIP (0), FCS
+@@ -346,6 +348,18 @@ assign rc_hand_now = FAST && direct_launch && (direct_reg_go || (sv_go && direct
+                                                (rs_go && direct_rs2)) && rc_quiet &&
+                      bridge_drained && !cancel;
+ assign sv2_ready = FAST && rc_now_ready && bridge_drained && (st_state == ST_IDLE) && !dcmd_pending_r;
++assign rc_ready = FAST && rc_now_ready && bridge_drained && !dcmd_pending_r;
++// synthesis translate_off
++// (D5: with FAST the unit itself never uses the bridge: commands enter
++// control at issue, results and stream words go through its ports)
++always @(posedge clk)
++    if (reset_n && FAST && (own_cmd || own_read || own_dwr_br))
++        $fatal(1, "P5 x87 unit request through the bridge (cmd %b read %b dwr %b)", own_cmd, own_read, own_dwr_br);
++// (D5: with FAST a register form never posts its command through the bridge)
++always @(posedge clk)
++    if (reset_n && FAST && direct_launch && direct_reg_go && !rc_take_now && !cancel)
++        $fatal(1, "P5 register form launched without control's issue port");
++// synthesis translate_on
+ assign rc_take_now = rc_hand_now && rc_now_ready;
+ assign st_hand_now = FAST && direct_launch && direct_hand_now && st_go && !direct_status &&
+                      queue_safe && bridge_drained && !cancel;

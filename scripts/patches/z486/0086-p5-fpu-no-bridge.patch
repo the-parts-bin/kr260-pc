@@ -1,0 +1,116 @@
+P5 only: no x87 bridge (docs/FPU-P5.md 8.6, D5).
+
+The Pentium-like CPU's x87 makes no port cycles: commands enter control's
+queue at issue, results, stream words and status reads go through
+control's ports, careful mode replaces the routines, and CR0.EM/TS fault
+before any port cycle (simulation checks both). So the x87 unit has no
+bridge with FAST: its outputs are tied off (nothing posted, idle, no port
+cycle answered, no command, word or read into control), and synthesis
+prunes the bridge and the port protocol behind it. The 486 keeps its
+bridge. tb_protected_mode's x87 stall counters read the unit's br_idle in
+place of the bridge's state.
+
+diff --git a/tests/tb_protected_mode.sv b/tests/tb_protected_mode.sv
+index d406360..f7bcdd4 100644
+--- a/tests/tb_protected_mode.sv
++++ b/tests/tb_protected_mode.sv
+@@ -477,11 +477,11 @@ module tb_protected_mode #(
+                         x87_event_window_mem += dut.stall_mem;
+                         x87_event_window_port +=
+                             dut.stall_mem &&
+-                            ((dut.x87.gen_x87.bridge.state != 0) ||
++                            (!dut.x87.br_idle ||
+                              dut.dcache_req_is_x87);
+                         x87_event_window_guest_mem +=
+                             dut.stall_mem &&
+-                            (dut.x87.gen_x87.bridge.state == 0) &&
++                            dut.x87.br_idle &&
+                             !dut.dcache_req_is_x87;
+                         x87_event_window_wio += dut.stall_wio;
+                         x87_event_window_direct += dut.stall_x87_direct;
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 5a516c0..ff76ef8 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -474,32 +474,55 @@ if (ENABLE_X87) begin : gen_x87
+                             ((sv_idx >= 5'd3) && (sv_idx <= 5'd6)) ? sv_ptr : store_opr_raw;
+     assign store_opr_raw = sw_hit ? {16'h0, st_cw_r ? ctl_cw_now : ctl_status_now} :
+                             pf_hit ? pf_data_r : rd_data;
+-    x87_bridge bridge (
+-        .clk(clk), .reset(!reset_n),
+-        .req_valid(own_cmd || own_read || own_dwr_br || (!dcmd_sel && req_valid)),
+-        // (FAST: paging's reads too, the ESC routines' FNSAVE/FNSTENV
+-        // streams and status reads: completed with the x87's answer, in the
+-        // dispatch cycle when control has the word, not a cycle later)
+-        .req_fast(FAST && !own_cmd && (own_read || (!dcmd_sel && req_valid && !req_write))),
+-        .req_chain(FAST && own_cmd),
+-        .take_cmd(br_take_cmd),
+-        .abort(FAST && tx_abort),
+-        .req_data_port(own_cmd ? 1'b0 : own_dwr_br ? 1'b1 : own_read ? !st_status_r : req_data_port),
+-        .req_write(own_cmd || own_dwr_br || (!dcmd_sel && req_write)),
+-        .req_be(own_cmd ? 4'h3 : own_dwr_br ? 4'hF : own_read ? (st_status_r ? 4'h3 : 4'hF) : req_be),
+-        .req_wdata(own_cmd ? {21'd0, direct_fop} : own_dwr_br ? split_rdata : req_wdata),
+-        .req_accepted(br_accepted), .req_complete(br_complete),
+-        .req_read_complete(br_read_complete), .req_rdata(br_rdata),
+-        .posted_pending(posted_pending), .idle(br_idle),
+-        .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
+-        .word_in_valid(word_in_valid), .word_in_be(word_in_be),
+-        .word_in_data(word_in_data), .word_in_ready(word_in_ready),
+-        .read_req_valid(read_req_valid),
+-        .read_req_data_port(read_req_data_port), .read_req_be(read_req_be),
+-        .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
+-        .read_resp_data(read_resp_data),
+-        .read_now_valid(read_now_valid), .read_now_data(read_now_data)
+-    );
++    if (FAST) begin : g_no_bridge
++        // D5 (FPU-P5.md 8.6): the Pentium-like CPU has no bridge. Commands
++        // enter control's queue at issue, results and stream words go
++        // through its ports, and no x87 port cycle comes from paging (the
++        // routines left, CR0.EM/TS, fault first; z486.sv checks it in
++        // simulation): nothing posted, never busy, no port cycle answered.
++        assign br_accepted = 1'b0;
++        assign br_complete = 1'b0;
++        assign br_read_complete = 1'b0;
++        assign br_rdata = 32'h0;
++        assign posted_pending = 1'b0;
++        assign br_idle = 1'b1;
++        assign br_take_cmd = 1'b1;
++        assign cmd_valid = 1'b0;
++        assign cmd_fop = 11'h0;
++        assign word_in_valid = 1'b0;
++        assign word_in_be = 4'h0;
++        assign word_in_data = 32'h0;
++        assign read_req_valid = 1'b0;
++        assign read_req_data_port = 1'b0;
++        assign read_req_be = 4'h0;
++    end else begin : g_bridge
++        x87_bridge bridge (
++            .clk(clk), .reset(!reset_n),
++            .req_valid(own_cmd || own_read || own_dwr_br || (!dcmd_sel && req_valid)),
++            // (FAST: paging's reads too, the ESC routines' FNSAVE/FNSTENV
++            // streams and status reads: completed with the x87's answer, in the
++            // dispatch cycle when control has the word, not a cycle later)
++            .req_fast(FAST && !own_cmd && (own_read || (!dcmd_sel && req_valid && !req_write))),
++            .req_chain(FAST && own_cmd),
++            .take_cmd(br_take_cmd),
++            .abort(FAST && tx_abort),
++            .req_data_port(own_cmd ? 1'b0 : own_dwr_br ? 1'b1 : own_read ? !st_status_r : req_data_port),
++            .req_write(own_cmd || own_dwr_br || (!dcmd_sel && req_write)),
++            .req_be(own_cmd ? 4'h3 : own_dwr_br ? 4'hF : own_read ? (st_status_r ? 4'h3 : 4'hF) : req_be),
++            .req_wdata(own_cmd ? {21'd0, direct_fop} : own_dwr_br ? split_rdata : req_wdata),
++            .req_accepted(br_accepted), .req_complete(br_complete),
++            .req_read_complete(br_read_complete), .req_rdata(br_rdata),
++            .posted_pending(posted_pending), .idle(br_idle),
++            .cmd_valid(cmd_valid), .cmd_fop(cmd_fop), .cmd_ready(cmd_ready),
++            .word_in_valid(word_in_valid), .word_in_be(word_in_be),
++            .word_in_data(word_in_data), .word_in_ready(word_in_ready),
++            .read_req_valid(read_req_valid),
++            .read_req_data_port(read_req_data_port), .read_req_be(read_req_be),
++            .read_req_ready(read_req_ready), .read_resp_valid(read_resp_valid),
++            .read_resp_data(read_resp_data),
++            .read_now_valid(read_now_valid), .read_now_data(read_now_data)
++        );
++    end
+ 
+     x87_control #(.FAST(FAST)) control (
+         .clk(clk), .reset(!reset_n), .tx_abort(tx_abort), .tx_commit(direct_launch),

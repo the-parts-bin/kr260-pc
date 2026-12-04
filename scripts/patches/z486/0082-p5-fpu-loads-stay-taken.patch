@@ -1,0 +1,27 @@
+P5 only: a load the unit took counts as taken until its instruction ends
+(fixes 0066).
+
+The overlay's first word falls back to the 386 routine when the unit has
+not taken the form (x87_direct_taken). For a load that was direct_active,
+which clears when the operand goes to control: a D2-probed load does not
+hold its word, and FLDCW's operand goes as soon as control takes it, so
+when another stall delayed the word past that point it found the load "not
+taken" and fell back, running the load again through the routine. The
+taken flag includes direct_ld_r, which stays for the whole instruction.
+
+diff --git a/x87/x87_unit.sv b/x87/x87_unit.sv
+index 72394ea..9949ba8 100644
+--- a/x87/x87_unit.sv
++++ b/x87/x87_unit.sv
+@@ -302,7 +302,10 @@ wire         dcmd_sel = dcmd_pending_r || st_sel || st_read_req || pf_read_req |
+                         (direct_rs_r && store_word && !rs_done_r);
+ wire         own_cmd = dcmd_pending_r || st_cmd;     // a command write (F8)
+ wire         own_read = !dread_ok && ((st_read_req && !st_read_issued_r) || (pf_read_req && !pf_issued_r));
+-assign direct_taken = direct_active || direct_reg_r || direct_st_r || direct_ld64_r || direct_wait_r ||
++// (direct_ld_r too: a D2-probed load does not hold its word, so its operand
++// may have gone, and direct_active with it, before the word executes)
++assign direct_taken = direct_active || direct_ld_r || direct_reg_r || direct_st_r || direct_ld64_r ||
++                      direct_wait_r ||
+                       direct_rs_r;
+ wire         ld64_valid = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_go && bridge_drained;
+ wire         ld64_hold = direct_ld64_r && ld64_hi_r && !ld64_done_r && store_word &&
